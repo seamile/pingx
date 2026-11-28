@@ -17,6 +17,8 @@ struct TraceData {
     max_hops: u8,
     size: usize,
     rows: Vec<TraceDataRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fallback_target: Option<TraceDataNode>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -103,7 +105,7 @@ mod platform {
 
     const PROBES_PER_HOP: usize = 3;
     const SEND_WINDOW: usize = 8 * PROBES_PER_HOP;
-    const LOCATION_MAX_WIDTH: usize = 48;
+    const LOCATION_MAX_WIDTH: usize = 24;
     const IP_MAX_WIDTH: usize = 48;
     const ICMP_TIME_EXCEEDED_V4: u8 = 11;
     const ICMP_TIME_EXCEEDED_V6: u8 = 3;
@@ -154,6 +156,7 @@ mod platform {
         deadline: Instant,
         reply: Option<(IpAddr, Duration, ReplyKind)>,
         cancelled: bool,
+        direct: bool,
         reservation: Option<Socket>,
     }
 
@@ -178,6 +181,17 @@ mod platform {
             size: usize,
             rows: &[Row],
         ) -> Self {
+            Self::from_rows_with_fallback(target_name, target, max_hops, size, rows, None)
+        }
+
+        fn from_rows_with_fallback(
+            target_name: String,
+            target: IpAddr,
+            max_hops: u8,
+            size: usize,
+            rows: &[Row],
+            fallback_target: Option<&Node>,
+        ) -> Self {
             Self {
                 target_name,
                 target,
@@ -187,41 +201,47 @@ mod platform {
                     .iter()
                     .map(|row| TraceDataRow {
                         ttl: row.ttl,
-                        nodes: row
-                            .nodes
-                            .iter()
-                            .map(|node| TraceDataNode {
-                                ip: node.ip,
-                                rtt_ns: (node.rtts.iter().sum::<Duration>()
-                                    / node.rtts.len() as u32)
-                                    .as_nanos()
-                                    .min(u64::MAX as u128)
-                                    as u64,
-                                error: node.error,
-                            })
-                            .collect(),
+                        nodes: row.nodes.iter().map(TraceDataNode::from_node).collect(),
                     })
                     .collect(),
+                fallback_target: fallback_target.map(TraceDataNode::from_node),
             }
         }
 
         #[cfg(target_os = "macos")]
-        fn into_rows(self) -> Vec<Row> {
-            self.rows
+        fn into_rows_and_fallback(self) -> (Vec<Row>, Option<Node>) {
+            let rows = self
+                .rows
                 .into_iter()
                 .map(|row| Row {
                     ttl: row.ttl,
-                    nodes: row
-                        .nodes
-                        .into_iter()
-                        .map(|node| Node {
-                            ip: node.ip,
-                            rtts: vec![Duration::from_nanos(node.rtt_ns)],
-                            error: node.error,
-                        })
-                        .collect(),
+                    nodes: row.nodes.into_iter().map(Node::from_trace_data).collect(),
                 })
-                .collect()
+                .collect();
+            (rows, self.fallback_target.map(Node::from_trace_data))
+        }
+    }
+
+    impl TraceDataNode {
+        fn from_node(node: &Node) -> Self {
+            Self {
+                ip: node.ip,
+                rtt_ns: (node.rtts.iter().sum::<Duration>() / node.rtts.len() as u32)
+                    .as_nanos()
+                    .min(u64::MAX as u128) as u64,
+                error: node.error,
+            }
+        }
+    }
+
+    impl Node {
+        #[cfg(target_os = "macos")]
+        fn from_trace_data(node: TraceDataNode) -> Self {
+            Self {
+                ip: node.ip,
+                rtts: vec![Duration::from_nanos(node.rtt_ns)],
+                error: node.error,
+            }
         }
     }
 
@@ -230,6 +250,7 @@ mod platform {
         stop_hop: Option<u8>,
         terminal_error: Option<u8>,
         max_sent: u8,
+        fallback_target: Option<Node>,
     }
 
     struct ProbeRequest {
@@ -242,6 +263,7 @@ mod platform {
         payload_size: usize,
         max_hops: u8,
         timeout: Duration,
+        enable_direct_probe: bool,
     }
 
     #[async_trait]
@@ -297,7 +319,9 @@ mod platform {
 
         let (reply_tx, mut reply_rx) = mpsc::channel(128);
         let tcp_seed = crate::probe::tcp_syn::next_sequence();
-        let receiver = spawn_receiver(socket.clone(), target, tcp_seed, reply_tx);
+        let direct_udp_ports =
+            (protocol == TraceProtocol::Udp).then(|| direct_udp_ports(trace_port, max_hops));
+        let receiver = spawn_receiver(socket.clone(), target, tcp_seed, direct_udp_ports, reply_tx);
         let ident = trace_ident();
         let probe_overhead = match protocol {
             TraceProtocol::Icmp => 8,
@@ -321,6 +345,7 @@ mod platform {
                     payload_size,
                     max_hops,
                     timeout,
+                    enable_direct_probe: output != TraceOutput::Json,
                 },
                 &mut reply_rx,
             ),
@@ -331,7 +356,7 @@ mod platform {
         let result = result?;
         let rows = collect_rows(result.probes, result.stop_hop.unwrap_or(result.max_sent));
         match output {
-            TraceOutput::Human => render(&rows).await,
+            TraceOutput::Human => render(&rows, result.fallback_target.as_ref()).await,
             TraceOutput::Json => output_trace_json(
                 &cli,
                 &TraceData::from_rows(spec.host, target, max_hops, size, &rows),
@@ -341,8 +366,13 @@ mod platform {
             #[cfg(target_os = "macos")]
             TraceOutput::HelperData => println!(
                 "{}",
-                serde_json::to_string(&TraceData::from_rows(
-                    spec.host, target, max_hops, size, &rows,
+                serde_json::to_string(&TraceData::from_rows_with_fallback(
+                    spec.host,
+                    target,
+                    max_hops,
+                    size,
+                    &rows,
+                    result.fallback_target.as_ref(),
                 ))?
             ),
         }
@@ -386,12 +416,14 @@ mod platform {
             payload_size,
             max_hops,
             timeout,
+            enable_direct_probe,
         } = request;
         let mut probes = HashMap::<u16, Probe>::new();
         let mut sequence = 1u16;
         let mut next_ttl = 1u16;
         let mut stop_hops = BTreeMap::<u8, ReplyKind>::new();
         let mut terminal_error = None::<u8>;
+        let mut direct_probes_sent = false;
 
         loop {
             let now = Instant::now();
@@ -405,46 +437,17 @@ mod platform {
                 let ttl = u8::try_from(next_ttl).expect("max-hops is limited to u8");
                 for _ in 0..PROBES_PER_HOP {
                     let seq = next_sequence(&mut sequence, &probes);
-                    let (token, packet, reservation) = match protocol {
-                        TraceProtocol::Icmp => {
-                            let token = port_for(seq, protocol, base_port);
-                            (
-                                token,
-                                ProbePacket::Icmp(
-                                    IcmpPacket::new_request(
-                                        target.is_ipv6(),
-                                        ident,
-                                        token,
-                                        vec![0; payload_size],
-                                    )
-                                    .encode(),
-                                ),
-                                None,
-                            )
-                        }
-                        TraceProtocol::Udp => {
-                            let token = port_for(seq, protocol, base_port);
-                            let mut payload = vec![0; payload_size.max(4)];
-                            payload[..4].copy_from_slice(&udp_probe_marker(ident, token));
-                            (token, ProbePacket::Udp(payload, token), None)
-                        }
-                        TraceProtocol::Tcp => {
-                            let reservation = crate::probe::tcp_syn::reserve_source_port(local)?;
-                            let token = reservation
-                                .local_addr()?
-                                .as_socket()
-                                .ok_or_else(|| {
-                                    io::Error::other("local TCP source port unavailable")
-                                })?
-                                .port();
-                            let sequence = tcp_probe_sequence(tcp_seed, token);
-                            (
-                                token,
-                                ProbePacket::Tcp(vec![0; payload_size], token, sequence),
-                                Some(reservation),
-                            )
-                        }
-                    };
+                    let (token, packet, reservation) = prepare_probe(
+                        target,
+                        local,
+                        ident,
+                        tcp_seed,
+                        protocol,
+                        seq,
+                        base_port,
+                        payload_size,
+                        None,
+                    )?;
                     probes.insert(
                         seq,
                         Probe {
@@ -454,6 +457,7 @@ mod platform {
                             deadline: Instant::now(),
                             reply: None,
                             cancelled: false,
+                            direct: false,
                             reservation,
                         },
                     );
@@ -468,6 +472,54 @@ mod platform {
                     }
                 }
                 next_ttl += 1;
+            }
+
+            if enable_direct_probe
+                && !direct_probes_sent
+                && stop_hop.is_none()
+                && next_ttl > u16::from(max_hops)
+            {
+                direct_probes_sent = true;
+                if let Some(direct_ttl) = direct_probe_ttl(max_hops) {
+                    let direct_udp_ports = (protocol == TraceProtocol::Udp)
+                        .then(|| direct_udp_ports(base_port, max_hops));
+                    for index in 0..PROBES_PER_HOP {
+                        let seq = next_sequence(&mut sequence, &probes);
+                        let (token, packet, reservation) = prepare_probe(
+                            target,
+                            local,
+                            ident,
+                            tcp_seed,
+                            protocol,
+                            seq,
+                            base_port,
+                            payload_size,
+                            direct_udp_ports.map(|ports| ports[index]),
+                        )?;
+                        probes.insert(
+                            seq,
+                            Probe {
+                                ttl: direct_ttl,
+                                token,
+                                started: Instant::now(),
+                                deadline: Instant::now(),
+                                reply: None,
+                                cancelled: false,
+                                direct: true,
+                                reservation,
+                            },
+                        );
+                        sender.send_probe(packet, target, direct_ttl).await?;
+                        let sent_at = Instant::now();
+                        let deadline = sent_at
+                            .checked_add(timeout)
+                            .ok_or_else(|| anyhow::anyhow!("traceroute timeout is too large"))?;
+                        if let Some(probe) = probes.get_mut(&seq) {
+                            probe.started = sent_at;
+                            probe.deadline = deadline;
+                        }
+                    }
+                }
             }
 
             if stop_hop.is_some() && pending_for_hop(&probes, stop_hop).is_none() {
@@ -513,16 +565,19 @@ mod platform {
                         })
                     {
                         let reply_ttl = probe.ttl;
+                        let direct = probe.direct;
                         let rtt = reply_rtt(probe.started, reply);
                         probe.reservation.take();
                         probe.reply = Some((reply.ip, rtt, reply.kind));
-                        if reply.kind == ReplyKind::Reached {
-                            stop_hops.entry(reply_ttl).or_insert(ReplyKind::Reached);
-                            cancel_higher_ttls(&mut probes, reply_ttl);
-                        } else if let ReplyKind::Unreachable(code) = reply.kind {
-                            terminal_error = Some(code);
-                            stop_hops.entry(reply_ttl).or_insert(ReplyKind::Unreachable(code));
-                            cancel_higher_ttls(&mut probes, reply_ttl);
+                        if !direct {
+                            if reply.kind == ReplyKind::Reached {
+                                stop_hops.entry(reply_ttl).or_insert(ReplyKind::Reached);
+                                cancel_higher_ttls(&mut probes, reply_ttl);
+                            } else if let ReplyKind::Unreachable(code) = reply.kind {
+                                terminal_error = Some(code);
+                                stop_hops.entry(reply_ttl).or_insert(ReplyKind::Unreachable(code));
+                                cancel_higher_ttls(&mut probes, reply_ttl);
+                            }
                         }
                     }
                 }
@@ -530,12 +585,23 @@ mod platform {
             }
         }
 
-        let max_sent = probes.values().map(|p| p.ttl).max().unwrap_or(0);
+        let max_sent = probes
+            .values()
+            .filter(|probe| !probe.direct)
+            .map(|probe| probe.ttl)
+            .max()
+            .unwrap_or(0);
+        let fallback_target = if stop_hops.is_empty() && terminal_error.is_none() {
+            collect_fallback_target(&probes, target)
+        } else {
+            None
+        };
         Ok(ProbeRun {
             probes,
             stop_hop: stop_hops.keys().next().copied(),
             terminal_error,
             max_sent,
+            fallback_target,
         })
     }
 
@@ -557,7 +623,7 @@ mod platform {
         let hop = target_hop?;
         probes
             .values()
-            .any(|p| p.ttl <= hop && is_probe_active(p, now))
+            .any(|p| !p.direct && p.ttl <= hop && is_probe_active(p, now))
             .then_some(())
     }
 
@@ -598,6 +664,85 @@ mod platform {
             TraceProtocol::Icmp => sequence,
             TraceProtocol::Udp => base.wrapping_add(sequence - 1),
             TraceProtocol::Tcp => unreachable!("TCP probes reserve an ephemeral source port"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_probe(
+        target: IpAddr,
+        local: IpAddr,
+        ident: u16,
+        tcp_seed: u32,
+        protocol: TraceProtocol,
+        sequence: u16,
+        base_port: u16,
+        payload_size: usize,
+        udp_port: Option<u16>,
+    ) -> io::Result<(u16, ProbePacket, Option<Socket>)> {
+        match protocol {
+            TraceProtocol::Icmp => Ok((
+                sequence,
+                ProbePacket::Icmp(
+                    IcmpPacket::new_request(
+                        target.is_ipv6(),
+                        ident,
+                        sequence,
+                        vec![0; payload_size],
+                    )
+                    .encode(),
+                ),
+                None,
+            )),
+            TraceProtocol::Udp => {
+                let token = udp_port.unwrap_or_else(|| port_for(sequence, protocol, base_port));
+                let mut payload = vec![0; payload_size.max(4)];
+                payload[..4].copy_from_slice(&udp_probe_marker(ident, token));
+                Ok((token, ProbePacket::Udp(payload, token), None))
+            }
+            TraceProtocol::Tcp => {
+                let reservation = crate::probe::tcp_syn::reserve_source_port(local)?;
+                let token = reservation
+                    .local_addr()?
+                    .as_socket()
+                    .ok_or_else(|| io::Error::other("local TCP source port unavailable"))?
+                    .port();
+                let sequence = tcp_probe_sequence(tcp_seed, token);
+                Ok((
+                    token,
+                    ProbePacket::Tcp(vec![0; payload_size], token, sequence),
+                    Some(reservation),
+                ))
+            }
+        }
+    }
+
+    fn direct_udp_ports(base_port: u16, max_hops: u8) -> [u16; PROBES_PER_HOP] {
+        let normal_start = u32::from(base_port);
+        let normal_end = normal_start + u32::from(max_hops) * PROBES_PER_HOP as u32;
+        let mut ports = [0u16; PROBES_PER_HOP];
+        let mut count = 0;
+        for port in (1..=u16::MAX).rev() {
+            let value = u32::from(port);
+            if value >= normal_start && value < normal_end {
+                continue;
+            }
+            ports[count] = port;
+            count += 1;
+            if count == ports.len() {
+                break;
+            }
+        }
+        debug_assert_eq!(count, ports.len());
+        ports
+    }
+
+    fn direct_probe_ttl(max_hops: u8) -> Option<u8> {
+        if max_hops == u8::MAX {
+            None
+        } else if max_hops < 64 {
+            Some(64)
+        } else {
+            Some(u8::MAX)
         }
     }
 
@@ -1444,6 +1589,7 @@ mod platform {
         socket: Arc<TraceSocket>,
         target: IpAddr,
         tcp_seed: u32,
+        direct_udp_ports: Option<[u16; PROBES_PER_HOP]>,
         tx: mpsc::Sender<Reply>,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
@@ -1524,7 +1670,7 @@ mod platform {
                                 target,
                             )
                         } else {
-                            parse_reply(
+                            parse_reply_with_ports(
                                 &data,
                                 from,
                                 target,
@@ -1532,10 +1678,11 @@ mod platform {
                                 socket.trace_port,
                                 tcp_seed,
                                 received_at,
+                                direct_udp_ports.as_ref(),
                             )
                         };
                         #[cfg(not(target_os = "linux"))]
-                        let reply = parse_reply(
+                        let reply = parse_reply_with_ports(
                             &data,
                             from,
                             target,
@@ -1543,6 +1690,7 @@ mod platform {
                             socket.trace_port,
                             tcp_seed,
                             received_at,
+                            direct_udp_ports.as_ref(),
                         );
                         if socket.protocol == TraceProtocol::Tcp
                             && from == target
@@ -1573,7 +1721,7 @@ mod platform {
         for ttl in 1..=max_ttl {
             let hop: Vec<_> = probes
                 .values()
-                .filter(|p| p.ttl == ttl && !p.cancelled)
+                .filter(|p| !p.direct && p.ttl == ttl && !p.cancelled)
                 .collect();
             let mut grouped = BTreeMap::<IpAddr, (Vec<Duration>, Option<u8>)>::new();
             for probe in &hop {
@@ -1597,24 +1745,57 @@ mod platform {
         rows
     }
 
+    fn collect_fallback_target(probes: &HashMap<u16, Probe>, target: IpAddr) -> Option<Node> {
+        let mut rtts: Vec<_> = probes
+            .values()
+            .filter(|probe| probe.direct && !probe.cancelled)
+            .filter_map(|probe| match probe.reply {
+                Some((ip, rtt, ReplyKind::Reached)) if ip == target => Some(rtt),
+                _ => None,
+            })
+            .collect();
+        if rtts.is_empty() {
+            return None;
+        }
+        rtts.sort_unstable();
+        Some(Node {
+            ip: target,
+            rtts,
+            error: None,
+        })
+    }
+
     fn reply_rtt(started: Instant, reply: Reply) -> Duration {
         reply.received_at.saturating_duration_since(started)
     }
 
-    fn location_for(geo: Option<&GeoIpManager>, ip: IpAddr) -> String {
+    fn location_for(geo: Option<&GeoIpManager>, ip: IpAddr) -> (String, String, String) {
         if is_internal_ip(ip) {
-            return "Internal node".to_string();
+            return (
+                "Internal node".to_string(),
+                "-".to_string(),
+                "-".to_string(),
+            );
         }
-        geo.and_then(|geo| geo.lookup(ip))
-            .map(|record| {
-                [record.city, record.region, record.country]
-                    .into_iter()
-                    .filter(|part| !part.is_empty() && part != "-")
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .filter(|location| !location.is_empty())
-            .unwrap_or_else(|| "-".to_string())
+        geo.and_then(|geo| geo.lookup(ip)).map_or_else(
+            || ("-".to_string(), "-".to_string(), "-".to_string()),
+            |record| {
+                (
+                    location_part(record.city),
+                    location_part(record.region),
+                    location_part(record.country),
+                )
+            },
+        )
+    }
+
+    fn location_part(value: String) -> String {
+        let value = value.trim();
+        if value.is_empty() || value == "-" {
+            "-".to_string()
+        } else {
+            value.to_string()
+        }
     }
 
     fn is_internal_ip(ip: IpAddr) -> bool {
@@ -1637,6 +1818,7 @@ mod platform {
         }
     }
 
+    #[cfg(test)]
     fn parse_reply(
         data: &[u8],
         from: IpAddr,
@@ -1645,6 +1827,29 @@ mod platform {
         trace_port: u16,
         tcp_seed: u32,
         received_at: Instant,
+    ) -> Option<Reply> {
+        parse_reply_with_ports(
+            data,
+            from,
+            target,
+            protocol,
+            trace_port,
+            tcp_seed,
+            received_at,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn parse_reply_with_ports(
+        data: &[u8],
+        from: IpAddr,
+        target: IpAddr,
+        protocol: TraceProtocol,
+        trace_port: u16,
+        tcp_seed: u32,
+        received_at: Instant,
+        direct_udp_ports: Option<&[u16; PROBES_PER_HOP]>,
     ) -> Option<Reply> {
         match protocol {
             TraceProtocol::Icmp if target.is_ipv6() => {
@@ -1659,6 +1864,7 @@ mod platform {
                         target,
                         17,
                         trace_port,
+                        direct_udp_ports,
                         tcp_seed,
                         received_at,
                     )
@@ -1669,6 +1875,7 @@ mod platform {
                         target,
                         17,
                         trace_port,
+                        direct_udp_ports,
                         tcp_seed,
                         received_at,
                     )
@@ -1830,7 +2037,16 @@ mod platform {
                 });
             }
         }
-        parse_icmp_probe_reply_v4(data, from, target, 6, trace_port, tcp_seed, received_at)
+        parse_icmp_probe_reply_v4(
+            data,
+            from,
+            target,
+            6,
+            trace_port,
+            None,
+            tcp_seed,
+            received_at,
+        )
     }
 
     fn tcp_reset_fields(
@@ -1900,15 +2116,34 @@ mod platform {
                 });
             }
         }
-        parse_icmp_probe_reply_v6(data, from, target, 6, trace_port, tcp_seed, received_at)
+        parse_icmp_probe_reply_v6(
+            data,
+            from,
+            target,
+            6,
+            trace_port,
+            None,
+            tcp_seed,
+            received_at,
+        )
     }
 
+    fn valid_udp_port(
+        port: u16,
+        trace_port: u16,
+        direct_udp_ports: Option<&[u16; PROBES_PER_HOP]>,
+    ) -> bool {
+        port >= trace_port || direct_udp_ports.is_some_and(|ports| ports.contains(&port))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn parse_icmp_probe_reply_v4(
         data: &[u8],
         from: IpAddr,
         target: IpAddr,
         protocol: u8,
         trace_port: u16,
+        direct_udp_ports: Option<&[u16; PROBES_PER_HOP]>,
         tcp_seed: u32,
         received_at: Instant,
     ) -> Option<Reply> {
@@ -1938,7 +2173,12 @@ mod platform {
         }
         let l4 = &embedded[inner_ihl..];
         let token = match protocol {
-            17 if u16::from_be_bytes([l4[2], l4[3]]) >= trace_port => {
+            17 if valid_udp_port(
+                u16::from_be_bytes([l4[2], l4[3]]),
+                trace_port,
+                direct_udp_ports,
+            ) =>
+            {
                 u16::from_be_bytes([l4[2], l4[3]])
             }
             6 if u16::from_be_bytes([l4[2], l4[3]]) == trace_port => {
@@ -1970,12 +2210,14 @@ mod platform {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn parse_icmp_probe_reply_v6(
         data: &[u8],
         from: IpAddr,
         target: IpAddr,
         protocol: u8,
         trace_port: u16,
+        direct_udp_ports: Option<&[u16; PROBES_PER_HOP]>,
         tcp_seed: u32,
         received_at: Instant,
     ) -> Option<Reply> {
@@ -2002,7 +2244,9 @@ mod platform {
         let destination_port = u16::from_be_bytes([l4[2], l4[3]]);
         let token = match protocol {
             6 if destination_port == trace_port => source_port,
-            17 if destination_port >= trace_port => destination_port,
+            17 if valid_udp_port(destination_port, trace_port, direct_udp_ports) => {
+                destination_port
+            }
             _ => return None,
         };
         if protocol == 6
@@ -2143,7 +2387,7 @@ mod platform {
         (next_header == protocol).then_some(offset)
     }
 
-    async fn render(rows: &[Row]) {
+    async fn render(rows: &[Row], fallback_target: Option<&Node>) {
         let geo = match GeoIpManager::new() {
             Ok(manager) => Some(manager),
             Err(e) => {
@@ -2152,7 +2396,7 @@ mod platform {
             }
         };
         let geo_missing = geo.as_ref().is_none_or(|geo| !geo.has_databases());
-        let mut output = render_rows(rows, geo.as_ref());
+        let mut output = render_rows(rows, geo.as_ref(), fallback_target);
         if geo_missing {
             output.push('\n');
             output.push('\n');
@@ -2164,7 +2408,7 @@ mod platform {
     #[cfg(target_os = "macos")]
     pub(super) async fn render_trace_data(data: &str) -> Result<String> {
         let data: TraceData = serde_json::from_str(data)?;
-        let rows = data.clone().into_rows();
+        let (rows, fallback_target) = data.clone().into_rows_and_fallback();
         let geo = match GeoIpManager::new() {
             Ok(manager) => Some(manager),
             Err(error) => {
@@ -2176,7 +2420,7 @@ mod platform {
         let mut output = format!(
             "{}\n{}",
             styled_trace_header(&data.target_name, data.target, data.max_hops, data.size),
-            render_rows(&rows, geo.as_ref())
+            render_rows(&rows, geo.as_ref(), fallback_target.as_ref())
         );
         if geo_missing {
             output.push('\n');
@@ -2186,96 +2430,116 @@ mod platform {
         Ok(output)
     }
 
-    fn render_rows(rows: &[Row], geo: Option<&GeoIpManager>) -> String {
+    fn render_rows(
+        rows: &[Row],
+        geo: Option<&GeoIpManager>,
+        fallback_target: Option<&Node>,
+    ) -> String {
         let mut cells = Vec::with_capacity(rows.len());
         for row in rows {
             if row.nodes.is_empty() {
-                cells.push((
+                cells.push([
                     row.ttl.to_string(),
                     "*".to_string(),
-                    "-".to_string(),
                     "*".to_string(),
-                ));
+                    "-".to_string(),
+                    "-".to_string(),
+                    "-".to_string(),
+                ]);
                 continue;
             }
             for (index, node) in row.nodes.iter().enumerate() {
-                let location = location_for(geo, node.ip);
+                let (city, region, country) = location_for(geo, node.ip);
                 let avg = node.rtts.iter().sum::<Duration>() / node.rtts.len() as u32;
                 let error = node
                     .error
                     .map(|code| format!(" (error {})", code))
                     .unwrap_or_default();
                 let rtt = format!("{:.3} ms{}", avg.as_secs_f64() * 1000.0, error);
-                cells.push((
+                cells.push([
                     if index == 0 {
                         row.ttl.to_string()
                     } else {
                         String::new()
                     },
                     node.ip.to_string(),
-                    location,
                     rtt,
-                ));
+                    city,
+                    region,
+                    country,
+                ]);
             }
+        }
+        if let Some(node) = fallback_target {
+            let (city, region, country) = location_for(geo, node.ip);
+            let avg = node.rtts.iter().sum::<Duration>() / node.rtts.len() as u32;
+            cells.push([
+                "?".to_string(),
+                node.ip.to_string(),
+                format!("{:.3} ms", avg.as_secs_f64() * 1000.0),
+                city,
+                region,
+                country,
+            ]);
         }
         render_table(&cells)
     }
 
-    fn render_table(cells: &[(String, String, String, String)]) -> String {
+    fn render_table(cells: &[[String; 6]]) -> String {
+        const HEADERS: [&str; 6] = ["Hop", "IP", "RTT", "City", "Region", "Country"];
+
         let cells: Vec<_> = cells
             .iter()
-            .map(|(hop, ip, location, rtt)| {
-                (
-                    hop.clone(),
-                    truncate(ip, IP_MAX_WIDTH),
-                    truncate(location, LOCATION_MAX_WIDTH),
-                    rtt.clone(),
-                )
+            .map(|cell| {
+                [
+                    cell[0].clone(),
+                    truncate(&cell[1], IP_MAX_WIDTH),
+                    cell[2].clone(),
+                    truncate(&cell[3], LOCATION_MAX_WIDTH),
+                    truncate(&cell[4], LOCATION_MAX_WIDTH),
+                    truncate(&cell[5], LOCATION_MAX_WIDTH),
+                ]
             })
             .collect();
-        let width = |index: usize, fallback: usize| {
-            cells
+        let widths: [usize; 6] = std::array::from_fn(|index| {
+            let content = cells
                 .iter()
-                .map(|cell| match index {
-                    0 => UnicodeWidthStr::width(cell.0.as_str()),
-                    1 => UnicodeWidthStr::width(cell.1.as_str()),
-                    2 => UnicodeWidthStr::width(cell.2.as_str()),
-                    _ => UnicodeWidthStr::width(cell.3.as_str()),
-                })
+                .map(|cell| UnicodeWidthStr::width(cell[index].as_str()))
                 .max()
-                .unwrap_or(fallback)
-                .max(fallback)
-        };
-        let widths = [width(0, 3), width(1, 2), width(2, 8), width(3, 3)];
-        let header = [
-            pad_left("Hop", widths[0]),
-            pad_right("IP", widths[1]),
-            pad_right("Location", widths[2]),
-            pad_left("RTT", widths[3]),
-        ];
+                .unwrap_or(0);
+            content.max(UnicodeWidthStr::width(HEADERS[index]))
+        });
+        let header: [String; 6] = std::array::from_fn(|index| {
+            align_cell(HEADERS[index], widths[index], index == 0 || index == 2)
+        });
         let mut lines = vec![
             header
-                .each_ref()
+                .iter()
                 .map(|cell| cell.bold().to_string())
+                .collect::<Vec<_>>()
                 .join(" | "),
-            format!(
-                "{}+{}+{}+{}",
-                "-".repeat(widths[0] + 1),
-                "-".repeat(widths[1] + 2),
-                "-".repeat(widths[2] + 2),
-                "-".repeat(widths[3] + 2)
-            ),
+            widths
+                .iter()
+                .enumerate()
+                .map(|(index, width)| "-".repeat(width + if index == 0 { 1 } else { 2 }))
+                .collect::<Vec<_>>()
+                .join("+"),
         ];
-        for (hop, ip, location, rtt) in &cells {
-            lines.push(format!(
-                "{} | {} | {} | {}",
-                pad_left(hop, widths[0]),
-                pad_right(ip, widths[1]),
-                pad_right(location, widths[2]),
-                pad_left(rtt, widths[3])
-            ));
+        for cell in &cells {
+            let row: [String; 6] = std::array::from_fn(|index| {
+                align_cell(&cell[index], widths[index], index == 0 || index == 2)
+            });
+            lines.push(row.join(" | "));
         }
         lines.join("\n")
+    }
+
+    fn align_cell(value: &str, width: usize, right: bool) -> String {
+        if right {
+            pad_left(value, width)
+        } else {
+            pad_right(value, width)
+        }
     }
 
     fn truncate(value: &str, max_width: usize) -> String {
@@ -2360,6 +2624,18 @@ mod platform {
             replies: Vec<Reply>,
             reply_delay: Duration,
         ) -> Result<ProbeRun> {
+            run_fake_trace_with_options(sender, max_hops, timeout, replies, reply_delay, false)
+                .await
+        }
+
+        async fn run_fake_trace_with_options(
+            sender: &TestSender,
+            max_hops: u8,
+            timeout: Duration,
+            replies: Vec<Reply>,
+            reply_delay: Duration,
+            enable_direct_probe: bool,
+        ) -> Result<ProbeRun> {
             let (tx, mut rx) = mpsc::channel(128);
             tokio::spawn(async move {
                 tokio::time::sleep(reply_delay).await;
@@ -2379,6 +2655,7 @@ mod platform {
                     payload_size: 12,
                     max_hops,
                     timeout,
+                    enable_direct_probe,
                 },
                 &mut rx,
             )
@@ -2482,7 +2759,7 @@ mod platform {
             let socket =
                 Arc::new(TraceSocket::new(target, target, TraceProtocol::Udp, base_port).unwrap());
             let (tx, mut rx) = mpsc::channel(8);
-            let receiver = spawn_receiver(socket.clone(), target, TCP_SEED, tx);
+            let receiver = spawn_receiver(socket.clone(), target, TCP_SEED, None, tx);
             let result = run_probes(
                 socket.as_ref(),
                 ProbeRequest {
@@ -2495,6 +2772,7 @@ mod platform {
                     payload_size: 4,
                     max_hops: 1,
                     timeout: Duration::from_secs(1),
+                    enable_direct_probe: false,
                 },
                 &mut rx,
             )
@@ -2628,6 +2906,28 @@ mod platform {
                 )
                 .is_none()
             );
+
+            let embedded_direct =
+                ipv4_transport_packet(target, target, 17, &udp_header(49000, 65532));
+            let direct_packet = ipv4_packet(
+                target,
+                Ipv4Addr::LOCALHOST,
+                &icmp_error(ICMP_DEST_UNREACH_V4, 3, &embedded_direct),
+            );
+            let direct_ports = [65532, 65531, 65530];
+            let reply = parse_reply_with_ports(
+                &direct_packet,
+                IpAddr::V4(target),
+                IpAddr::V4(target),
+                TraceProtocol::Udp,
+                65533,
+                TCP_SEED,
+                Instant::now(),
+                Some(&direct_ports),
+            )
+            .unwrap();
+            assert_eq!(reply.token, 65532);
+            assert_eq!(reply.kind, ReplyKind::Reached);
 
             let packet = ipv4_packet(
                 target,
@@ -3098,6 +3398,7 @@ mod platform {
                         deadline: now + Duration::from_secs(1),
                         reply: Some((IpAddr::V4(ip), Duration::from_millis(rtt), ReplyKind::Hop)),
                         cancelled: false,
+                        direct: false,
                         reservation: None,
                     },
                 );
@@ -3114,7 +3415,7 @@ mod platform {
         fn missing_location_is_a_placeholder() {
             assert_eq!(
                 location_for(None, IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
-                "-"
+                ("-".to_string(), "-".to_string(), "-".to_string())
             );
         }
 
@@ -3127,19 +3428,40 @@ mod platform {
                 Ipv4Addr::new(192, 168, 1, 1),
                 Ipv4Addr::LOCALHOST,
             ] {
-                assert_eq!(location_for(None, IpAddr::from(ip)), "Internal node");
+                assert_eq!(
+                    location_for(None, IpAddr::from(ip)),
+                    (
+                        "Internal node".to_string(),
+                        "-".to_string(),
+                        "-".to_string()
+                    )
+                );
             }
             assert_eq!(
                 location_for(None, IpAddr::V6(Ipv6Addr::LOCALHOST)),
-                "Internal node"
+                (
+                    "Internal node".to_string(),
+                    "-".to_string(),
+                    "-".to_string()
+                )
             );
             for ip in [
                 Ipv4Addr::new(1, 1, 1, 1),
                 Ipv4Addr::new(172, 15, 255, 255),
                 Ipv4Addr::new(172, 32, 0, 1),
             ] {
-                assert_eq!(location_for(None, IpAddr::from(ip)), "-");
+                assert_eq!(
+                    location_for(None, IpAddr::from(ip)),
+                    ("-".to_string(), "-".to_string(), "-".to_string())
+                );
             }
+        }
+
+        #[test]
+        fn empty_or_dash_location_parts_are_placeholders() {
+            assert_eq!(location_part(String::new()), "-");
+            assert_eq!(location_part(" - ".to_string()), "-");
+            assert_eq!(location_part("Tokyo".to_string()), "Tokyo");
         }
 
         #[test]
@@ -3148,12 +3470,13 @@ mod platform {
                 ttl: 1,
                 nodes: Vec::new(),
             }];
-            let rendered = render_rows(&rows, None);
+            let rendered = render_rows(&rows, None, None);
             let lines: Vec<_> = rendered.lines().collect();
             assert!(lines[2].contains("1"));
             let columns: Vec<_> = lines[2].split('|').map(str::trim).collect();
             assert_eq!(columns[1], "*");
-            assert_eq!(columns[3], "*");
+            assert_eq!(columns[2], "*");
+            assert_eq!(columns[3..], ["-", "-", "-"]);
         }
 
         #[test]
@@ -3197,6 +3520,29 @@ mod platform {
             assert_eq!(value["rows"][1]["nodes"][0]["rtt_ns"], 4_000_000);
             assert!(value["rows"][1]["nodes"][0]["error"].is_null());
             assert_eq!(value["rows"][1]["nodes"][1]["error"], 3);
+            assert!(value.get("fallback_target").is_none());
+        }
+
+        #[test]
+        fn trace_json_includes_fallback_target_when_present() {
+            let fallback = Node {
+                ip: "198.51.100.1".parse().unwrap(),
+                rtts: vec![Duration::from_millis(4), Duration::from_millis(6)],
+                error: None,
+            };
+            let value = serde_json::to_value(TraceData::from_rows_with_fallback(
+                "example.com".to_string(),
+                "198.51.100.1".parse().unwrap(),
+                2,
+                40,
+                &[],
+                Some(&fallback),
+            ))
+            .unwrap();
+
+            assert_eq!(value["fallback_target"]["ip"], "198.51.100.1");
+            assert_eq!(value["fallback_target"]["rtt_ns"], 5_000_000);
+            assert!(value["fallback_target"]["error"].is_null());
         }
 
         #[test]
@@ -3274,7 +3620,8 @@ mod platform {
             ))
             .unwrap();
             let decoded: TraceData = serde_json::from_str(&encoded).unwrap();
-            let decoded = decoded.into_rows();
+            let (decoded, fallback_target) = decoded.into_rows_and_fallback();
+            assert!(fallback_target.is_none());
             assert_eq!(decoded[0].ttl, 2);
             assert_eq!(
                 decoded[0].nodes[0].ip,
@@ -3282,6 +3629,30 @@ mod platform {
             );
             assert_eq!(decoded[0].nodes[0].rtts, [Duration::from_millis(4)]);
             assert_eq!(decoded[0].nodes[1].error, Some(3));
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn helper_trace_data_preserves_fallback_target() {
+            let fallback = Node {
+                ip: "198.51.100.1".parse().unwrap(),
+                rtts: vec![Duration::from_millis(4), Duration::from_millis(6)],
+                error: None,
+            };
+            let encoded = serde_json::to_string(&TraceData::from_rows_with_fallback(
+                "example.com".to_string(),
+                "198.51.100.1".parse().unwrap(),
+                2,
+                40,
+                &[],
+                Some(&fallback),
+            ))
+            .unwrap();
+            let decoded: TraceData = serde_json::from_str(&encoded).unwrap();
+            let (rows, fallback_target) = decoded.into_rows_and_fallback();
+
+            assert!(rows.is_empty());
+            assert_eq!(fallback_target.unwrap().rtts, [Duration::from_millis(5)]);
         }
 
         #[test]
@@ -3326,6 +3697,7 @@ mod platform {
                         deadline: now + Duration::from_secs(1),
                         reply: None,
                         cancelled: false,
+                        direct: false,
                         reservation: None,
                     },
                 );
@@ -3343,6 +3715,7 @@ mod platform {
                 deadline: now - Duration::from_millis(1),
                 reply: None,
                 cancelled: false,
+                direct: false,
                 reservation: None,
             };
             assert!(!is_probe_active(&probe, now));
@@ -3359,6 +3732,7 @@ mod platform {
                 deadline: now + Duration::from_secs(1),
                 reply: None,
                 cancelled: false,
+                direct: false,
                 reservation: None,
             };
             let mut probes = HashMap::from([(1, probe(3)), (2, probe(2)), (3, probe(1))]);
@@ -3371,7 +3745,7 @@ mod platform {
         #[tokio::test]
         async fn full_trace_pipelines_and_stops_after_target() {
             let sender = TestSender::default();
-            let result = run_fake_trace(
+            let result = run_fake_trace_with_options(
                 &sender,
                 64,
                 Duration::from_millis(30),
@@ -3384,6 +3758,7 @@ mod platform {
                     received_at: Instant::now() + Duration::from_millis(1),
                 }],
                 Duration::from_millis(10),
+                true,
             )
             .await
             .unwrap();
@@ -3397,6 +3772,7 @@ mod platform {
             assert_eq!(result.stop_hop, Some(3));
             assert_eq!(result.terminal_error, None);
             assert_eq!(result.max_sent, 8);
+            assert!(result.fallback_target.is_none());
         }
 
         #[tokio::test]
@@ -3444,6 +3820,131 @@ mod platform {
         }
 
         #[tokio::test]
+        async fn direct_probe_collects_target_rtt_after_max_hops() {
+            let sender = TestSender::default();
+            let target = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            let replies = [7, 8, 9]
+                .into_iter()
+                .map(|sequence| Reply {
+                    sequence,
+                    token: trace_ident(),
+                    destination: None,
+                    ip: target,
+                    kind: ReplyKind::Reached,
+                    received_at: Instant::now() + Duration::from_millis(5),
+                })
+                .collect();
+            let result = run_fake_trace_with_options(
+                &sender,
+                2,
+                Duration::from_millis(100),
+                replies,
+                Duration::from_millis(1),
+                true,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(sender.sent_ttls(), [1, 1, 1, 2, 2, 2, 64, 64, 64]);
+            assert_eq!(result.stop_hop, None);
+            assert_eq!(result.terminal_error, None);
+            assert_eq!(result.max_sent, 2);
+            let fallback = result.fallback_target.expect("reachable target row");
+            assert_eq!(fallback.ip, target);
+            assert_eq!(fallback.rtts.len(), 3);
+            assert!(result.probes.values().filter(|probe| probe.direct).count() == 3);
+        }
+
+        #[tokio::test]
+        async fn direct_probe_results_are_ignored_when_normal_trace_reaches_target() {
+            let sender = TestSender::default();
+            let target = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            let result = run_fake_trace_with_options(
+                &sender,
+                2,
+                Duration::from_millis(50),
+                vec![
+                    Reply {
+                        sequence: 7,
+                        token: trace_ident(),
+                        destination: None,
+                        ip: target,
+                        kind: ReplyKind::Reached,
+                        received_at: Instant::now() + Duration::from_millis(1),
+                    },
+                    Reply {
+                        sequence: 3,
+                        token: trace_ident(),
+                        destination: None,
+                        ip: target,
+                        kind: ReplyKind::Reached,
+                        received_at: Instant::now() + Duration::from_millis(2),
+                    },
+                ],
+                Duration::from_millis(5),
+                true,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(sender.sent_ttls(), [1, 1, 1, 2, 2, 2, 64, 64, 64]);
+            assert_eq!(result.stop_hop, Some(1));
+            assert!(result.fallback_target.is_none());
+        }
+
+        #[tokio::test]
+        async fn direct_probe_ignores_non_reached_replies() {
+            let sender = TestSender::default();
+            let target = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            let result = run_fake_trace_with_options(
+                &sender,
+                1,
+                Duration::from_millis(20),
+                vec![
+                    Reply {
+                        sequence: 4,
+                        token: trace_ident(),
+                        destination: None,
+                        ip: target,
+                        kind: ReplyKind::Hop,
+                        received_at: Instant::now() + Duration::from_millis(1),
+                    },
+                    Reply {
+                        sequence: 5,
+                        token: trace_ident(),
+                        destination: None,
+                        ip: target,
+                        kind: ReplyKind::Unreachable(3),
+                        received_at: Instant::now() + Duration::from_millis(1),
+                    },
+                ],
+                Duration::from_millis(1),
+                true,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(sender.sent_ttls(), [1, 1, 1, 64, 64, 64]);
+            assert_eq!(result.stop_hop, None);
+            assert_eq!(result.terminal_error, None);
+            assert!(result.fallback_target.is_none());
+        }
+
+        #[test]
+        fn direct_probe_ttl_and_udp_ports_stay_outside_the_normal_range() {
+            assert_eq!(direct_probe_ttl(1), Some(64));
+            assert_eq!(direct_probe_ttl(63), Some(64));
+            assert_eq!(direct_probe_ttl(64), Some(u8::MAX));
+            assert_eq!(direct_probe_ttl(254), Some(u8::MAX));
+            assert_eq!(direct_probe_ttl(255), None);
+
+            let ports = direct_udp_ports(65533, 1);
+            assert_eq!(ports, [65532, 65531, 65530]);
+            assert!(ports.iter().all(|port| !(65533..=65535).contains(port)));
+            assert!(validate_udp_port_range(65533, 1).is_ok());
+        }
+
+        #[tokio::test]
         async fn trace_interruption_reports_that_no_rows_were_rendered() {
             let outcome = run_until_interrupted(
                 std::future::pending::<Result<()>>(),
@@ -3485,6 +3986,7 @@ mod platform {
                         payload_size: 4,
                         max_hops: 1,
                         timeout: Duration::from_millis(20),
+                        enable_direct_probe: false,
                     },
                     &mut rx,
                 )
@@ -3552,12 +4054,14 @@ mod platform {
 
         #[test]
         fn table_pads_cjk_by_terminal_width() {
-            let cells = [(
+            let cells = [[
                 "1".to_string(),
                 "1.1.1.1".to_string(),
-                "东京".to_string(),
                 "1.000 ms".to_string(),
-            )];
+                "东京".to_string(),
+                "-".to_string(),
+                "-".to_string(),
+            ]];
             let table = render_table(&cells);
             let lines: Vec<_> = table.lines().collect();
             assert_eq!(
@@ -3606,26 +4110,37 @@ mod platform {
 
         #[test]
         fn styled_header_does_not_break_table_alignment() {
-            let cells = [(
+            let cells = [[
                 "1".to_string(),
                 "1.1.1.1".to_string(),
-                "Tokyo".to_string(),
                 "1.000 ms".to_string(),
-            )];
+                "Tokyo".to_string(),
+                "-".to_string(),
+                "-".to_string(),
+            ]];
             let table = render_table(&cells);
             let lines: Vec<_> = table.lines().collect();
-            assert_eq!(strip_style(lines[0]), "Hop | IP      | Location |      RTT");
+            assert_eq!(
+                strip_style(lines[0])
+                    .split('|')
+                    .map(str::trim)
+                    .collect::<Vec<_>>(),
+                ["Hop", "IP", "RTT", "City", "Region", "Country"]
+            );
+            assert_eq!(lines[1].chars().filter(|&ch| ch == '+').count(), 5);
         }
 
         #[test]
         fn long_cells_are_truncated_without_breaking_alignment() {
-            let location = "城".repeat(LOCATION_MAX_WIDTH);
-            let cells = (
+            let location = "城".repeat(LOCATION_MAX_WIDTH + 1);
+            let cells = [
                 "1".to_string(),
                 "1.1.1.1".to_string(),
-                location,
                 "1.000 ms".to_string(),
-            );
+                location.clone(),
+                location.clone(),
+                location,
+            ];
             let table = render_table(&[cells]);
             let lines: Vec<_> = table.lines().collect();
             assert_eq!(
@@ -3633,6 +4148,28 @@ mod platform {
                 UnicodeWidthStr::width(strip_style(lines[2]).as_str())
             );
             assert!(UnicodeWidthStr::width(strip_style(lines[2]).as_str()) < 160);
+        }
+
+        #[test]
+        fn fallback_target_is_rendered_with_a_question_mark_hop() {
+            let fallback = Node {
+                ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                rtts: vec![Duration::from_millis(2), Duration::from_millis(4)],
+                error: None,
+            };
+            let table = render_rows(&[], None, Some(&fallback));
+            let lines: Vec<_> = table.lines().collect();
+            let row = strip_style(lines[2]);
+            let columns: Vec<_> = row.split('|').map(str::trim).collect();
+
+            assert_eq!(
+                columns,
+                ["?", "127.0.0.1", "3.000 ms", "Internal node", "-", "-"]
+            );
+            assert_eq!(
+                UnicodeWidthStr::width(strip_style(lines[0]).as_str()),
+                UnicodeWidthStr::width(strip_style(lines[2]).as_str())
+            );
         }
 
         fn strip_style(value: &str) -> String {
@@ -3675,12 +4212,14 @@ mod platform {
                 },
             ];
 
-            let table = render_rows(&rows, None);
+            let table = render_rows(&rows, None, None);
             let lines: Vec<_> = table.lines().collect();
             assert_eq!(lines.len(), 6);
-            assert!(lines[0].contains("Hop") && lines[0].contains("Location"));
+            assert!(lines[0].contains("Hop") && lines[0].contains("City"));
+            assert!(lines[0].contains("Region") && lines[0].contains("Country"));
             assert!(!lines[0].contains("Host"));
-            assert_eq!(lines[1].chars().filter(|&ch| ch == '+').count(), 3);
+            assert!(!lines[0].contains("Location"));
+            assert_eq!(lines[1].chars().filter(|&ch| ch == '+').count(), 5);
             assert!(lines[2].contains("1 | 192.0.2.1"));
             assert!(lines[3].starts_with("    | 192.0.2.2"));
             assert!(lines[4].contains("2 | 192.0.2.2") && lines[4].contains("5.500 ms"));

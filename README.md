@@ -169,7 +169,9 @@ Minimum total packet lengths: ICMP 28/48 bytes (IPv4/IPv6), UDP 32/52 bytes, TCP
 
 Unlike some system `traceroute` builds that default to UDP, PingX defaults `-R HOST` to ICMP. An explicit `-U` changes both `HOST` and `HOST:PORT` to UDP; with `-U HOST:PORT`, the port is the UDP destination port.
 
-Each hop is probed three times. The probe stream runs concurrently across hops and stops sending higher TTLs after the target replies. Each displayed RTT is the average of matching replies, and a fully unanswered hop shows `*` in both the IP and RTT columns. A hop answered by multiple nodes gets one row per node, each with its own location. Private, loopback, link-local, and IPv6 unique-local addresses show `Internal node` in the Location column. Long values are truncated to keep the table aligned. The default probe packet is 40 bytes for IPv4 and 60 bytes for IPv6; `-s` overrides the total IP packet size for ICMP and UDP.
+Each hop is probed three times. The probe stream runs concurrently across hops and stops sending higher TTLs after the target replies. Each displayed RTT is the average of matching replies, and a fully unanswered hop shows `*` in both the IP and RTT columns. Traceroute tables are ordered `Hop | IP | RTT | City | Region | Country`. A hop answered by multiple nodes gets one row per node, each with its own location. Private, loopback, link-local, and IPv6 unique-local addresses show `Internal node` in the City column and `-` in the Region and Country columns. Long values are truncated to keep the table aligned. The default probe packet is 40 bytes for IPv4 and 60 bytes for IPv6; `-s` overrides the total IP packet size for ICMP and UDP.
+
+If the target is not reached within `--max-hops`, PingX concurrently sends three direct target probes with the active traceroute protocol after the hop limit is exhausted. When the target answers, the table ends with one additional row whose Hop value is `?`; its RTT is the average of the successful direct responses. The command still exits with status `1` and keeps the `target was not reached within N hops` error.
 
 On Linux, ICMP and TCP traceroute require `CAP_NET_RAW`; UDP traceroute reads ICMP errors from the socket error queue and does not require RAW privileges. On macOS, traceroute modes use a privileged RAW socket; a normal user reaches it through the installed helper. On Windows, all traceroute modes require an Administrator terminal and the WinDivert runtime beside `pingx.exe`. During traceroute, GeoIP annotations use the existing IP2Location database and show `-` when no location is available; the database is never downloaded automatically by traceroute.
 
@@ -417,7 +419,9 @@ pingx -R -U 1.1.1.1:33434
 
 部分系统的 `traceroute` 默认使用 UDP，而 PingX 的 `-R HOST` 默认使用 ICMP。显式指定 `-U` 后，`HOST` 和 `HOST:PORT` 都改用 UDP；`-U HOST:PORT` 中的端口即 UDP 目标端口。
 
-每一跳发送三次探测。不同 TTL 使用流水线并发发送，收到目标回复后不再发送更高 TTL。每个显示值是对应响应的平均 RTT；整跳无响应时在 IP 和 RTT 列显示 `*`。同一跳若收到多个节点的回复，每个节点单独一行，并分别显示位置。私有地址、回环地址、链路本地地址和 IPv6 唯一本地地址在 Location 列显示 `Internal node`。过长内容会截断以保持表格对齐。默认探测包为 40 字节 IPv4 或 60 字节 IPv6；`-s`可覆盖 ICMP/UDP 的 IP 报文总长度。最小总长度：ICMP 为 28/48 字节（IPv4/IPv6），UDP 为 32/52 字节，TCP 为 40/60 字节。TCP 路由追踪包长固定，显式传入其他值会报错。
+每一跳发送三次探测。不同 TTL 使用流水线并发发送，收到目标回复后不再发送更高 TTL。每个显示值是对应响应的平均 RTT；整跳无响应时在 IP 和 RTT 列显示 `*`。路由追踪表格按 `Hop | IP | RTT | City | Region | Country` 排列。同一跳若收到多个节点的回复，每个节点单独一行，并分别显示位置。私有地址、回环地址、链路本地地址和 IPv6 唯一本地地址在 City 列显示 `Internal node`，Region 和 Country 列显示 `-`。过长内容会截断以保持表格对齐。默认探测包为 40 字节 IPv4 或 60 字节 IPv6；`-s`可覆盖 ICMP/UDP 的 IP 报文总长度。最小总长度：ICMP 为 28/48 字节（IPv4/IPv6），UDP 为 32/52 字节，TCP 为 40/60 字节。TCP 路由追踪包长固定，显式传入其他值会报错。
+
+如果未在 `--max-hops` 内到达目标，PingX 会在跳数耗尽后使用当前路由追踪协议并发发送三次目标直连探测。目标有响应时，表格末尾会追加一行 Hop 为 `?` 的目标行，RTT 为这些成功直连响应的平均值；命令仍然以状态码 `1` 结束，并保留 `target was not reached within N hops` 错误信息。
 
 Linux 的 ICMP/TCP 路由追踪需要 `CAP_NET_RAW`；UDP 路径从 socket 错误队列读取 ICMP 错误，不需要 RAW 权限。macOS 的路由追踪使用特权 RAW socket，普通用户通过已安装的 helper 使用。Windows 的所有路由追踪模式需要管理员终端，并将 WinDivert 运行文件放在 `pingx.exe` 同目录。路由追踪中的位置信息复用现有 IP2Location 数据库，查询不到时显示 `-`；路由追踪不会自动下载数据库。
 
