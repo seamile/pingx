@@ -30,6 +30,8 @@ Ping Options:
   -s <SIZE>                 ICMP/UDP payload size, in bytes [default: 56]
   -W <TIMEOUT>              Response timeout, in seconds [default: 1.0]
       --json[=<FILE>]       Output JSON to stdout, or to FILE with --json=FILE
+      --tui                  Open the interactive terminal interface
+      --no-tui               Disable the configured TUI
 
 Traceroute Options:
   -R, --traceroute          Trace the route to one target

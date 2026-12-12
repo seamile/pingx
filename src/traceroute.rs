@@ -1,4 +1,6 @@
 use crate::cli::Cli;
+#[cfg(target_os = "macos")]
+use anyhow::Context;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -6,6 +8,7 @@ use serde::{Deserialize, Serialize};
 enum TraceOutput {
     Human,
     Json,
+    Tui,
     #[cfg(target_os = "macos")]
     HelperData,
 }
@@ -49,7 +52,34 @@ impl TraceSession {
         } else {
             TraceOutput::Human
         };
-        run_trace(self.cli.clone(), output).await
+        run_trace(self.cli.clone(), output, None, None).await
+    }
+
+    pub async fn run_tui(&self) -> Result<()> {
+        let (update_tx, update_rx) = tokio::sync::mpsc::channel(128);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let cli = self.cli.clone();
+        let task = tokio::spawn(async move {
+            run_trace(cli, TraceOutput::Tui, Some(update_tx), Some(cancel_rx)).await
+        });
+        crate::tui::run_trace(update_rx, task, cancel_tx).await
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn run_tui_worker(&self) -> Result<()> {
+        use std::io::Write;
+        let (update_tx, mut update_rx) = tokio::sync::mpsc::channel(128);
+        let cli = self.cli.clone();
+        let task =
+            tokio::spawn(
+                async move { run_trace(cli, TraceOutput::Tui, Some(update_tx), None).await },
+            );
+        while let Some(event) = update_rx.recv().await {
+            println!("{}", serde_json::to_string(&event)?);
+            std::io::stdout().flush()?;
+        }
+        task.await.context("join TUI traceroute worker")??;
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]
@@ -59,7 +89,7 @@ impl TraceSession {
         } else {
             TraceOutput::HelperData
         };
-        run_trace(self.cli.clone(), output).await
+        run_trace(self.cli.clone(), output, None, None).await
     }
 }
 
@@ -69,7 +99,12 @@ pub(crate) async fn render_trace_data(data: &str) -> Result<String> {
 }
 
 #[cfg(not(any(unix, windows)))]
-async fn run_trace(_cli: Cli, _output: TraceOutput) -> Result<()> {
+async fn run_trace(
+    _cli: Cli,
+    _output: TraceOutput,
+    _updates: Option<tokio::sync::mpsc::Sender<crate::tui::TuiEvent>>,
+    _cancel: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<()> {
     Err(anyhow::anyhow!(
         "traceroute mode is not supported on this platform"
     ))
@@ -267,7 +302,7 @@ mod platform {
     }
 
     #[async_trait]
-    trait ProbeSender {
+    trait ProbeSender: Send + Sync {
         async fn send_probe(&self, probe: ProbePacket, target: IpAddr, ttl: u8) -> io::Result<()>;
     }
 
@@ -278,7 +313,12 @@ mod platform {
         Tcp(Vec<u8>, u16, u32),
     }
 
-    pub(super) async fn run_trace(cli: Cli, output: TraceOutput) -> Result<()> {
+    pub(super) async fn run_trace(
+        cli: Cli,
+        output: TraceOutput,
+        updates: Option<mpsc::Sender<crate::tui::TuiEvent>>,
+        mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<()> {
         let spec = cli.trace_target()?;
         let (protocol, trace_port) = match spec.protocol {
             ProbeProtocol::Icmp => (TraceProtocol::Icmp, 33434),
@@ -310,6 +350,23 @@ mod platform {
         let local = crate::probe::tcp_syn::local_address_for(target)?;
         let socket = Arc::new(TraceSocket::new(local, target, protocol, trace_port)?);
 
+        if let Some(updates) = &updates {
+            updates
+                .send(crate::tui::TuiEvent::TraceSetup {
+                    target: spec.host.clone(),
+                    target_ip: target.to_string(),
+                    protocol: match protocol {
+                        TraceProtocol::Icmp => "ICMP",
+                        TraceProtocol::Tcp => "TCP",
+                        TraceProtocol::Udp => "UDP",
+                    }
+                    .to_string(),
+                    max_hops,
+                })
+                .await
+                .ok();
+        }
+
         if output == TraceOutput::Human {
             println!(
                 "{}",
@@ -339,29 +396,43 @@ mod platform {
             .checked_sub(if target.is_ipv4() { 20 } else { 40 })
             .and_then(|value| value.checked_sub(probe_overhead))
             .ok_or_else(|| anyhow::anyhow!("traceroute packet size is too small"))?;
-        let result = run_until_interrupted(
-            run_probes(
-                socket.as_ref(),
-                ProbeRequest {
-                    target,
-                    local,
-                    ident,
-                    tcp_seed,
-                    protocol,
-                    base_port: trace_port,
-                    payload_size,
-                    max_hops,
-                    timeout,
-                    enable_direct_probe: output != TraceOutput::Json,
-                },
-                &mut reply_rx,
-            ),
-            tokio::signal::ctrl_c(),
-        )
-        .await;
+        let probe_run = run_probes(
+            socket.as_ref(),
+            ProbeRequest {
+                target,
+                local,
+                ident,
+                tcp_seed,
+                protocol,
+                base_port: trace_port,
+                payload_size,
+                max_hops,
+                timeout,
+                enable_direct_probe: output != TraceOutput::Json,
+            },
+            &mut reply_rx,
+            updates.as_ref(),
+        );
+        let result = if let Some(cancel) = cancel.as_mut() {
+            tokio::select! {
+                result = probe_run => result,
+                changed = cancel.changed() => {
+                    changed?;
+                    receiver.abort();
+                    return Ok(());
+                }
+                signal = tokio::signal::ctrl_c() => {
+                    signal?;
+                    receiver.abort();
+                    return Ok(());
+                }
+            }
+        } else {
+            run_until_interrupted(probe_run, tokio::signal::ctrl_c()).await
+        };
         receiver.abort();
         let result = result?;
-        let rows = collect_rows(result.probes, result.stop_hop.unwrap_or(result.max_sent));
+        let rows = collect_rows(&result.probes, result.stop_hop.unwrap_or(result.max_sent));
         match output {
             TraceOutput::Human => render(&rows, result.fallback_target.as_ref()).await,
             TraceOutput::Json => output_trace_json(
@@ -370,6 +441,7 @@ mod platform {
                 result.stop_hop,
                 result.terminal_error,
             )?,
+            TraceOutput::Tui => {}
             #[cfg(target_os = "macos")]
             TraceOutput::HelperData => println!(
                 "{}",
@@ -412,6 +484,7 @@ mod platform {
         sender: &dyn ProbeSender,
         request: ProbeRequest,
         reply_rx: &mut mpsc::Receiver<Reply>,
+        updates: Option<&mpsc::Sender<crate::tui::TuiEvent>>,
     ) -> Result<ProbeRun> {
         let ProbeRequest {
             target,
@@ -431,9 +504,12 @@ mod platform {
         let mut stop_hops = BTreeMap::<u8, ReplyKind>::new();
         let mut terminal_error = None::<u8>;
         let mut direct_probes_sent = false;
+        let mut last_active = 0usize;
+        let geo = updates.and_then(|_| GeoIpManager::new().ok());
 
         loop {
             let now = Instant::now();
+            let mut changed = false;
             let stop_hop = stop_hops.keys().next().copied();
             while can_send(
                 next_ttl,
@@ -479,6 +555,7 @@ mod platform {
                     }
                 }
                 next_ttl += 1;
+                changed = true;
             }
 
             while let Ok(reply) = reply_rx.try_recv() {
@@ -489,6 +566,7 @@ mod platform {
                     &mut stop_hops,
                     &mut terminal_error,
                 );
+                changed = true;
             }
             let stop_hop = stop_hops.keys().next().copied();
 
@@ -556,6 +634,14 @@ mod platform {
                     probe.reservation.take();
                 }
             }
+            let active = active_probe_count(&probes, now);
+            if active < last_active {
+                changed = true;
+            }
+            last_active = active;
+            if changed {
+                send_trace_update(updates, &probes, &geo).await;
+            }
             let wait = probes
                 .values()
                 .filter(|p| !p.cancelled && p.reply.is_none() && p.deadline > now)
@@ -573,6 +659,7 @@ mod platform {
                             &mut stop_hops,
                             &mut terminal_error,
                         );
+                        send_trace_update(updates, &probes, &geo).await;
                     }
                 }
                 _ = tokio::time::sleep(wait) => {}
@@ -585,6 +672,7 @@ mod platform {
             .map(|probe| probe.ttl)
             .max()
             .unwrap_or(0);
+        send_trace_update(updates, &probes, &geo).await;
         let fallback_target = if stop_hops.is_empty() && terminal_error.is_none() {
             collect_fallback_target(&probes, target)
         } else {
@@ -597,6 +685,51 @@ mod platform {
             max_sent,
             fallback_target,
         })
+    }
+
+    async fn send_trace_update(
+        updates: Option<&mpsc::Sender<crate::tui::TuiEvent>>,
+        probes: &HashMap<u16, Probe>,
+        geo: &Option<GeoIpManager>,
+    ) {
+        let Some(updates) = updates else {
+            return;
+        };
+        let sent_hops = probes
+            .values()
+            .filter(|probe| !probe.direct)
+            .map(|probe| probe.ttl)
+            .max()
+            .unwrap_or(0);
+        let hops = collect_rows(probes, sent_hops)
+            .into_iter()
+            .map(|row| crate::tui::TuiTraceHop {
+                ttl: row.ttl,
+                nodes: row
+                    .nodes
+                    .into_iter()
+                    .map(|node| {
+                        let (latitude, longitude) = geo
+                            .as_ref()
+                            .and_then(|geo| geo.lookup_coordinates(node.ip))
+                            .map_or((None, None), |(latitude, longitude)| {
+                                (Some(latitude), Some(longitude))
+                            });
+                        crate::tui::TuiTraceNode {
+                            ip: node.ip.to_string(),
+                            rtt_ms: node.rtts.iter().map(Duration::as_secs_f64).sum::<f64>()
+                                * 1000.0
+                                / node.rtts.len().max(1) as f64,
+                            latitude,
+                            longitude,
+                        }
+                    })
+                    .collect(),
+            })
+            .collect();
+        let _ = updates
+            .send(crate::tui::TuiEvent::TraceUpdate { hops, sent_hops })
+            .await;
     }
 
     fn process_reply(
@@ -1785,7 +1918,7 @@ mod platform {
         })
     }
 
-    fn collect_rows(probes: HashMap<u16, Probe>, max_ttl: u8) -> Vec<Row> {
+    fn collect_rows(probes: &HashMap<u16, Probe>, max_ttl: u8) -> Vec<Row> {
         let mut rows = Vec::new();
         for ttl in 1..=max_ttl {
             let hop: Vec<_> = probes
@@ -2744,6 +2877,7 @@ mod platform {
                     enable_direct_probe,
                 },
                 &mut rx,
+                None,
             )
             .await
         }
@@ -2861,6 +2995,7 @@ mod platform {
                     enable_direct_probe: false,
                 },
                 &mut rx,
+                None,
             )
             .await;
             receiver.abort();
@@ -3557,7 +3692,7 @@ mod platform {
                     },
                 );
             }
-            let rows = collect_rows(probes, 1);
+            let rows = collect_rows(&probes, 1);
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].nodes.len(), 2);
             assert_eq!(rows[0].nodes[0].rtts.len(), 2);
@@ -3930,6 +4065,59 @@ mod platform {
         }
 
         #[tokio::test]
+        async fn tui_receives_hop_updates_before_trace_completion() {
+            let sender = TestSender::default();
+            let (reply_tx, mut reply_rx) = mpsc::channel(16);
+            let (updates_tx, mut updates_rx) = mpsc::channel(16);
+            let run = run_probes(
+                &sender,
+                ProbeRequest {
+                    target: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    local: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    ident: trace_ident(),
+                    tcp_seed: TCP_SEED,
+                    protocol: TraceProtocol::Icmp,
+                    base_port: 33434,
+                    payload_size: 12,
+                    max_hops: 2,
+                    timeout: Duration::from_secs(1),
+                    enable_direct_probe: false,
+                },
+                &mut reply_rx,
+                Some(&updates_tx),
+            );
+            tokio::pin!(run);
+
+            let initial = tokio::select! {
+                update = updates_rx.recv() => update.unwrap(),
+                _ = &mut run => panic!("trace ended before the first update"),
+            };
+            assert!(matches!(
+                initial,
+                crate::tui::TuiEvent::TraceUpdate { sent_hops: 2, .. }
+            ));
+            reply_tx
+                .send(Reply {
+                    sequence: 1,
+                    token: trace_ident(),
+                    destination: None,
+                    ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                    kind: ReplyKind::Hop,
+                    received_at: Instant::now(),
+                })
+                .await
+                .unwrap();
+            let update = tokio::select! {
+                update = updates_rx.recv() => update.unwrap(),
+                _ = &mut run => panic!("trace ended before the reply update"),
+            };
+            let crate::tui::TuiEvent::TraceUpdate { hops, .. } = update else {
+                panic!("expected a hop update");
+            };
+            assert_eq!(hops[0].nodes[0].ip, "192.0.2.1");
+        }
+
+        #[tokio::test]
         async fn full_trace_reports_terminal_unreachable() {
             let sender = TestSender::default();
             let result = run_fake_trace(
@@ -4179,6 +4367,7 @@ mod platform {
                         enable_direct_probe: false,
                     },
                     &mut rx,
+                    None,
                 )
                 .await
                 .unwrap();

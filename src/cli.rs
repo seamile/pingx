@@ -179,6 +179,14 @@ pub struct Cli {
     )]
     pub json: Option<Option<String>>,
 
+    /// Open the interactive terminal interface.
+    #[arg(long, conflicts_with = "no_tui", help_heading = "Common Options")]
+    pub tui: bool,
+
+    /// Disable the interactive terminal interface configured in config.toml.
+    #[arg(long, help_heading = "Common Options")]
+    pub no_tui: bool,
+
     /// Trace the route to a single IPv4, IPv6, or domain target.
     #[arg(
         short = 'R',

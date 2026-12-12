@@ -7,6 +7,7 @@ mod pinger;
 mod probe;
 mod session;
 mod traceroute;
+mod tui;
 mod utils;
 #[cfg(windows)]
 mod windivert;
@@ -40,7 +41,42 @@ async fn main() {
         return;
     }
 
-    let args = Cli::parse_from(raw_args);
+    let mut args = Cli::parse_from(raw_args);
+
+    let config = match config::ConfigManager::new() {
+        Ok(manager) => manager.config,
+        Err(error) => {
+            eprintln!("pingx: Failed to read configuration: {error:#}");
+            std::process::exit(1);
+        }
+    };
+    let explicit_tui = args.tui;
+    let tui_enabled = if args.json.is_some() || args.no_tui {
+        false
+    } else {
+        explicit_tui || config.tui
+    };
+
+    if explicit_tui && tui_enabled && (args.geo || args.fetch_geo) {
+        eprintln!("pingx: TUI is not available in GeoIP modes");
+        std::process::exit(2);
+    }
+    if explicit_tui && args.quiet && !args.traceroute && args.json.is_none() {
+        eprintln!("pingx: --tui cannot be combined with quiet Ping mode (-q)");
+        std::process::exit(2);
+    }
+    let interactive_terminal = std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && std::io::IsTerminal::is_terminal(&std::io::stdout());
+    if tui_enabled && !interactive_terminal && explicit_tui {
+        eprintln!("pingx: --tui requires an interactive terminal");
+        std::process::exit(2);
+    }
+    let tui_enabled = tui_enabled
+        && interactive_terminal
+        && !args.geo
+        && !args.fetch_geo
+        && (!args.quiet || args.traceroute);
+    args.tui = tui_enabled;
 
     #[cfg(windows)]
     if args.interface.is_some() {
@@ -78,7 +114,12 @@ async fn main() {
             std::process::exit(1);
         }
         let session = traceroute::TraceSession::new(args);
-        if let Err(e) = session.run().await {
+        let result = if tui_enabled {
+            session.run_tui().await
+        } else {
+            session.run().await
+        };
+        if let Err(e) = result {
             eprintln!("pingx: {}", e);
             std::process::exit(1);
         }
@@ -174,8 +215,13 @@ async fn main() {
     }
 
     let session = Session::new(args);
+    let result = if tui_enabled {
+        session.run_tui().await
+    } else {
+        session.run().await
+    };
 
-    if let Err(e) = session.run().await {
+    if let Err(e) = result {
         eprintln!("pingx: {}", e);
         std::process::exit(1);
     }

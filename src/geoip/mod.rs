@@ -259,6 +259,23 @@ impl GeoIpManager {
             longitude: r.longitude.unwrap_or(0.0),
         })
     }
+
+    pub fn lookup_coordinates(&self, ip: IpAddr) -> Option<(f64, f64)> {
+        let record = match ip {
+            IpAddr::V4(_) => self.db_v4.as_ref()?.ip_lookup(ip).ok()?,
+            IpAddr::V6(_) => self.db_v6.as_ref()?.ip_lookup(ip).ok()?,
+        };
+        let Record::LocationDb(record) = record else {
+            return None;
+        };
+        let latitude = f64::from(record.latitude?);
+        let longitude = f64::from(record.longitude?);
+        (latitude.is_finite()
+            && longitude.is_finite()
+            && (-90.0..=90.0).contains(&latitude)
+            && (-180.0..=180.0).contains(&longitude))
+        .then_some((latitude, longitude))
+    }
 }
 
 impl GeoIpManager {

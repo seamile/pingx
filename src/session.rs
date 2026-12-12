@@ -1,6 +1,8 @@
 use crate::cli::Cli;
 use crate::pinger::Pinger;
 use crate::utils::{IpVersion, resolve_host};
+#[cfg(target_os = "macos")]
+use anyhow::Context;
 use anyhow::Result;
 use colored::*;
 use serde::Serialize;
@@ -314,15 +316,49 @@ impl Session {
     }
 
     pub async fn run(&self) -> Result<()> {
-        self.run_impl(true).await
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        self.run_impl(true, None, cancel_rx).await?;
+        drop(cancel_tx);
+        Ok(())
+    }
+
+    pub async fn run_tui(&self) -> Result<()> {
+        let (update_tx, update_rx) = tokio::sync::mpsc::channel(128);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let session = Self::new(self.cli.clone());
+        let task =
+            tokio::spawn(async move { session.run_impl(false, Some(update_tx), cancel_rx).await });
+        crate::tui::run_ping(update_rx, task, cancel_tx).await
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn run_tui_worker(&self) -> Result<()> {
+        use std::io::Write;
+        let (update_tx, mut update_rx) = tokio::sync::mpsc::channel(128);
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let session = Self::new(self.cli.clone());
+        let task =
+            tokio::spawn(async move { session.run_impl(false, Some(update_tx), cancel_rx).await });
+        while let Some(event) = update_rx.recv().await {
+            println!("{}", serde_json::to_string(&event)?);
+            std::io::stdout().flush()?;
+        }
+        task.await.context("join TUI probe worker")??;
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]
     pub async fn run_json_only(&self) -> Result<()> {
-        self.run_impl(false).await
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        self.run_impl(false, None, cancel_rx).await
     }
 
-    async fn run_impl(&self, show_headers: bool) -> Result<()> {
+    async fn run_impl(
+        &self,
+        show_headers: bool,
+        tui_updates: Option<tokio::sync::mpsc::Sender<crate::tui::TuiEvent>>,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<()> {
         let targets = unique_targets(&self.cli.targets);
         let multi_target = targets.len() > 1;
         let quiet = self.cli.quiet;
@@ -415,7 +451,7 @@ impl Session {
                             target_addr,
                         ));
 
-                        if show_headers && !json_stdout {
+                        if show_headers && !json_stdout && tui_updates.is_none() {
                             Self::print_header(
                                 target_string,
                                 target_addr,
@@ -465,12 +501,35 @@ impl Session {
             return Ok(());
         }
 
+        if let Some(updates) = &tui_updates {
+            let protocol = target_protocols
+                .get(&pingers[0].target)
+                .map(crate::cli::Protocol::name)
+                .unwrap_or("ICMP")
+                .to_string();
+            let addresses = stats
+                .iter()
+                .map(|stats| stats._address.to_string())
+                .collect();
+            updates
+                .send(crate::tui::TuiEvent::PingSetup {
+                    target: targets.join(", "),
+                    protocol,
+                    addresses,
+                    interval_secs: self.cli.interval.as_secs_f64(),
+                })
+                .await
+                .ok();
+        }
+
         let mut interval = tokio::time::interval(self.cli.interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let count = self.cli.count;
         let mut scheduler = ProbeScheduler::new(pingers.len());
         let probe_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_PROBES));
         let mut tasks = JoinSet::new();
+        let session_started = std::time::Instant::now();
+        let mut sent_at = vec![HashMap::<u64, std::time::Instant>::new(); pingers.len()];
 
         let (stop_tx, mut stop_rx) = tokio::sync::mpsc::channel(1);
         tokio::spawn(async move {
@@ -496,6 +555,9 @@ impl Session {
                             break;
                         };
                         let seq = scheduler.next_sequence(index);
+                        if tui_updates.is_some() {
+                            sent_at[index].insert(seq, std::time::Instant::now());
+                        }
                         let pinger = pingers[index].pinger.clone();
                         stats[index].record_sent(seq);
                         scheduler.record_sent(index);
@@ -532,7 +594,28 @@ impl Session {
                     match joined {
                         Ok((index, result, permit)) => {
                             stats[index].update(&result);
-                            if !quiet && !json_stdout {
+                            if let Some(updates) = &tui_updates {
+                                let (avg_ms, mdev_ms, jitter_ms) = stats[index]
+                                    .rtt_metrics()
+                                    .map(|(_, _, avg, mdev, jitter)| (Some(avg), Some(mdev), Some(jitter)))
+                                    .unwrap_or((None, None, None));
+                                let elapsed = sent_at[index]
+                                    .remove(&result.seq)
+                                    .map(|started| started.duration_since(session_started).as_secs_f64())
+                                    .unwrap_or_else(|| session_started.elapsed().as_secs_f64());
+                                updates.send(crate::tui::TuiEvent::PingProbe {
+                                    index,
+                                    sequence: result.seq,
+                                    elapsed,
+                                    rtt_ms: matches!(&result.status, ProbeStatus::Success(_)).then_some(result.rtt.as_secs_f64() * 1000.0),
+                                    sent: stats[index].transmitted,
+                                    received: stats[index].received,
+                                    avg_ms,
+                                    mdev_ms,
+                                    jitter_ms,
+                                }).await.ok();
+                            }
+                            if !quiet && !json_stdout && tui_updates.is_none() {
                                 let protocol = target_protocols
                                     .get(&result.target)
                                     .unwrap_or(&crate::cli::Protocol::Icmp);
@@ -551,10 +634,20 @@ impl Session {
                     tasks.abort_all();
                     break;
                 }
+                changed = cancel.changed() => {
+                    if changed.is_ok() && *cancel.borrow() {
+                        tasks.abort_all();
+                        break;
+                    }
+                }
             }
         }
 
         let address_order = address_order(&stats, self.cli.sort);
+
+        if tui_updates.is_some() {
+            return Ok(());
+        }
 
         // JSON Output Logic
         if let Some(json_arg) = &self.cli.json {

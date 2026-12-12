@@ -222,6 +222,10 @@ Traceroute JSON contains `target_name`, the resolved IP in `target`, `max_hops`,
 
 ### Common Options
 
+- `--tui` opens the interactive terminal interface. Set `tui = true` in `~/.config/pingx/config.toml` to enable it by default, or pass `--no-tui` to disable the configured setting for one run.
+- The Ping view retains the latest ten probes per address. The traceroute map updates hop by hop and remains open after probing. Press `q` to close, or `Ctrl+C` to stop probing and inspect the current results.
+- JSON output takes precedence over TUI. A configured TUI automatically falls back to standard output for non-interactive terminals and quiet Ping runs.
+
 - `-c <COUNT>`: Stop after sending count packets to each resolved ICMP/TCP/UDP address.
 - `-i <INTERVAL>`: Wait interval seconds between sending each packet (default 1.0s).
 - `-w <DEADLINE>`: Stop running after deadline seconds.
@@ -469,6 +473,10 @@ pingx -R example.com --json=route.json
 路由追踪 JSON 包含 `target_name`、解析后的目标 IP `target`、`max_hops`、IP 报文总长度 `size` 和 `rows`。每个 `row` 包含 `ttl` 和 `nodes`；每个 `node` 包含 `ip`、平均 `rtt_ns` 和可选的 ICMP 错误码。未到达目标时仅输出错误，不会创建或覆盖结果文件。
 
 ### 常用参数
+
+- `--tui` 打开交互式终端界面。可在 `~/.config/pingx/config.toml` 设置 `tui = true` 作为默认值，或用 `--no-tui` 临时关闭配置中的 TUI。
+- Ping 界面按地址保留最近 10 次探测。traceroute 地图逐跳更新，并在探测完成后保留。按 `q` 关闭界面，按 `Ctrl+C` 停止探测并查看当前结果。
+- JSON 输出优先于 TUI。配置默认启用的 TUI 在非交互终端及 Ping 静默模式下自动回退到普通输出。
 
 - `-c <COUNT>`: 向每个解析到的 ICMP/TCP/UDP 地址发送指定数量的数据包。
 - `-i <INTERVAL>`: 发包间隔（秒），默认 1.0 秒。

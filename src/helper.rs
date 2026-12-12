@@ -105,7 +105,7 @@ mod macos {
     const STATE_DIR: &str = "/Library/Application Support/PingX";
     const STATE_PATH: &str = "/Library/Application Support/PingX/helper.json";
     const SOCKET_PATH: &str = "/var/run/pingx-helper.sock";
-    const PROTOCOL_VERSION: u16 = 11;
+    const PROTOCOL_VERSION: u16 = 12;
     const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
     const MAX_REQUEST: usize = 1024 * 1024;
     const MAX_RESPONSE: usize = 4 * 1024 * 1024;
@@ -148,6 +148,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
         Status { allowed_uid: u32 },
         Output { stream: OutputStream, data: String },
         TraceData { data: String },
+        TuiData { data: String },
         Exit { code: i32 },
         Error(String),
     }
@@ -187,6 +188,8 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
         json: bool,
         json_file: bool,
         #[serde(default)]
+        tui: bool,
+        #[serde(default)]
         color: bool,
     }
 
@@ -203,6 +206,8 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
         max_hops: u8,
         json: bool,
         json_file: bool,
+        #[serde(default)]
+        tui: bool,
     }
 
     #[derive(Debug, Deserialize, Serialize)]
@@ -250,6 +255,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 max_hops: cli.max_hops,
                 json: cli.json.is_some(),
                 json_file: cli.json.as_ref().is_some_and(Option::is_some),
+                tui: cli.tui,
             })));
         }
 
@@ -290,6 +296,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
             udp: cli.udp,
             json: cli.json.is_some(),
             json_file: cli.json.as_ref().is_some_and(Option::is_some),
+            tui: cli.tui,
             color: colored::control::SHOULD_COLORIZE.should_colorize(),
         })))
     }
@@ -430,6 +437,8 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 fetch_geo: false,
                 // The root worker must never write to a caller-selected path.
                 json: self.json.then_some(None),
+                tui: self.tui,
+                no_tui: false,
                 traceroute: false,
                 max_hops: crate::cli::DEFAULT_TRACEROUTE_MAX_HOPS,
             }
@@ -461,6 +470,8 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 fetch_geo: false,
                 // The root worker must never write to a caller-selected path.
                 json: self.json.then_some(None),
+                tui: self.tui,
+                no_tui: false,
                 traceroute: true,
                 max_hops: self.max_hops,
             }
@@ -550,6 +561,38 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
     }
 
     async fn run_client(operation: Operation, json_path: Option<PathBuf>) -> Result<i32> {
+        if operation_uses_tui(&operation) {
+            let (update_tx, update_rx) = tokio::sync::mpsc::channel(128);
+            let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+            let task_operation = operation.clone();
+            let task = tokio::spawn(async move {
+                let code = run_client_protocol(
+                    task_operation,
+                    json_path,
+                    Some(update_tx),
+                    Some(cancel_rx),
+                )
+                .await?;
+                anyhow::ensure!(
+                    code == 0 || code == 130,
+                    "helper probe failed (exit {code})"
+                );
+                Ok(code)
+            });
+            return match operation {
+                Operation::Ping(_) => crate::tui::run_ping(update_rx, task, cancel_tx).await,
+                Operation::Trace(_) => crate::tui::run_trace(update_rx, task, cancel_tx).await,
+            };
+        }
+        run_client_protocol(operation, json_path, None, None).await
+    }
+
+    async fn run_client_protocol(
+        operation: Operation,
+        json_path: Option<PathBuf>,
+        updates: Option<tokio::sync::mpsc::Sender<crate::tui::TuiEvent>>,
+        mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<i32> {
         validate_operation(&operation)?;
         let json_file_requested = operation_requests_json_file(&operation);
         anyhow::ensure!(
@@ -575,11 +618,19 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
         let mut interrupt_deadline = None;
         loop {
             tokio::select! {
-                signal = tokio::signal::ctrl_c(), if !interrupted => {
+                signal = tokio::signal::ctrl_c(), if !interrupted && cancel.is_none() => {
                     signal?;
                     write_frame(&mut writer, &ClientControl::Cancel).await?;
                     interrupted = true;
                     interrupt_deadline = Some(tokio::time::Instant::now() + INTERRUPT_GRACE);
+                }
+                changed = async { cancel.as_mut().expect("enabled when a TUI cancellation receiver exists").changed().await }, if !interrupted && cancel.is_some() => {
+                    changed?;
+                    if *cancel.as_ref().expect("TUI cancellation receiver exists").borrow() {
+                        write_frame(&mut writer, &ClientControl::Cancel).await?;
+                        interrupted = true;
+                        interrupt_deadline = Some(tokio::time::Instant::now() + INTERRUPT_GRACE);
+                    }
                 }
                 _ = tokio::time::sleep_until(
                     interrupt_deadline.unwrap_or_else(tokio::time::Instant::now)
@@ -617,6 +668,13 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                         },
                         ResponseResult::TraceData { data } => {
                             println!("{}", crate::traceroute::render_trace_data(&data).await?);
+                        }
+                        ResponseResult::TuiData { data } => {
+                            let event: crate::tui::TuiEvent = serde_json::from_str(&data)
+                                .context("decode TUI update from PingX helper")?;
+                            if let Some(updates) = &updates {
+                                updates.send(event).await.ok();
+                            }
                         }
                         ResponseResult::Exit { code } => {
                             if code == 0 && json_file_requested
@@ -675,7 +733,15 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
             parsed.quiet = true;
         }
         crate::utils::set_bind_interface(parsed.interface.clone());
-        if traceroute {
+        if parsed.tui {
+            if traceroute {
+                crate::traceroute::TraceSession::new(parsed)
+                    .run_tui_worker()
+                    .await
+            } else {
+                crate::session::Session::new(parsed).run_tui_worker().await
+            }
+        } else if traceroute {
             crate::traceroute::TraceSession::new(parsed)
                 .run_helper_data()
                 .await
@@ -1052,6 +1118,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
         mut child: tokio::process::Child,
     ) -> Result<Option<i32>> {
         let trace_data_response = uses_trace_data_response(&operation);
+        let tui_data_response = operation_uses_tui(&operation);
         let mut input = child
             .stdin
             .take()
@@ -1104,7 +1171,9 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                                 writer,
                                 &Response {
                                     protocol_version: PROTOCOL_VERSION,
-                                    result: if stream == OutputStream::Stdout && trace_data_response {
+                                    result: if stream == OutputStream::Stdout && tui_data_response {
+                                        ResponseResult::TuiData { data }
+                                    } else if stream == OutputStream::Stdout && trace_data_response {
                                         ResponseResult::TraceData { data }
                                     } else {
                                         ResponseResult::Output { stream, data }
@@ -1141,6 +1210,13 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
             operation,
             Operation::Trace(TraceOperation { json: false, .. })
         )
+    }
+
+    fn operation_uses_tui(operation: &Operation) -> bool {
+        match operation {
+            Operation::Ping(ping) => ping.tui,
+            Operation::Trace(trace) => trace.tui,
+        }
     }
 
     async fn forward_output<R>(
@@ -1590,6 +1666,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 udp: false,
                 json: true,
                 json_file: true,
+                tui: false,
                 color: true,
             }
         }
@@ -1607,6 +1684,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 max_hops: crate::cli::DEFAULT_TRACEROUTE_MAX_HOPS,
                 json,
                 json_file,
+                tui: false,
             }
         }
 
@@ -1633,6 +1711,8 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 geo: false,
                 fetch_geo: false,
                 json: None,
+                tui: false,
+                no_tui: false,
                 traceroute: false,
                 max_hops: crate::cli::DEFAULT_TRACEROUTE_MAX_HOPS,
             }
@@ -2011,6 +2091,55 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
             .expect("disconnect should stop the worker promptly")
             .unwrap();
             assert_eq!(result, None);
+        }
+
+        #[tokio::test]
+        async fn tui_worker_output_is_forwarded_as_structured_events() {
+            let mut ping = ping_operation();
+            ping.json = false;
+            ping.json_file = false;
+            ping.tui = true;
+            let mut trace = trace_operation(false, false);
+            trace.tui = true;
+
+            for operation in [Operation::Ping(ping), Operation::Trace(trace)] {
+                let child = tokio::process::Command::new("/bin/sh")
+                    .args([
+                        "-c",
+                        "cat >/dev/null; printf '%s\\n' '{\"TraceUpdate\":{\"hops\":[],\"sent_hops\":0}}'",
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap();
+                let (client, server) = UnixStream::pair().unwrap();
+                let (server_reader, mut server_writer) = server.into_split();
+                let task = tokio::spawn(async move {
+                    run_operation_with_child(
+                        operation,
+                        &mut BufReader::new(server_reader),
+                        &mut server_writer,
+                        child,
+                    )
+                    .await
+                });
+                let (client_reader, _client_writer) = client.into_split();
+                let response =
+                    read_frame::<Response>(&mut BufReader::new(client_reader), MAX_RESPONSE)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let ResponseResult::TuiData { data } = response.result else {
+                    panic!("expected a TUI event");
+                };
+                assert!(matches!(
+                    serde_json::from_str::<crate::tui::TuiEvent>(&data).unwrap(),
+                    crate::tui::TuiEvent::TraceUpdate { sent_hops: 0, .. }
+                ));
+                assert_eq!(task.await.unwrap().unwrap(), Some(0));
+            }
         }
 
         #[tokio::test]

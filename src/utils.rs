@@ -777,6 +777,8 @@ mod tests {
             geo: false,
             fetch_geo: false,
             json: None,
+            tui: false,
+            no_tui: false,
             interface: None,
             traceroute: false,
             udp: false,

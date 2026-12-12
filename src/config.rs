@@ -7,6 +7,8 @@ pub struct Config {
     pub token: Option<String>,
     pub ipv4_db: Option<String>,
     pub ipv6_db: Option<String>,
+    #[serde(default)]
+    pub tui: bool,
 }
 
 pub struct ConfigManager {
@@ -61,6 +63,7 @@ mod tests {
         assert!(config.token.is_none());
         assert!(config.ipv4_db.is_none());
         assert!(config.ipv6_db.is_none());
+        assert!(!config.tui);
     }
 
     #[test]
@@ -69,6 +72,7 @@ mod tests {
             token: Some("test_token".to_string()),
             ipv4_db: Some("v4.bin".to_string()),
             ipv6_db: None,
+            tui: true,
         };
 
         let toml_str = toml::to_string(&config).unwrap();
@@ -80,5 +84,12 @@ mod tests {
         assert_eq!(loaded.token, Some("test_token".to_string()));
         assert_eq!(loaded.ipv4_db, Some("v4.bin".to_string()));
         assert_eq!(loaded.ipv6_db, None);
+        assert!(loaded.tui);
+    }
+
+    #[test]
+    fn old_config_without_tui_keeps_tui_disabled() {
+        let loaded: Config = toml::from_str("token = \"old\"\n").unwrap();
+        assert!(!loaded.tui);
     }
 }
