@@ -696,12 +696,25 @@ mod platform {
         let Some(updates) = updates else {
             return;
         };
-        let sent_hops = probes
+        let max_sent = probes
             .values()
             .filter(|probe| !probe.direct)
             .map(|probe| probe.ttl)
             .max()
             .unwrap_or(0);
+        let terminal_hop = probes
+            .values()
+            .filter(|probe| {
+                !probe.cancelled
+                    && !probe.direct
+                    && matches!(
+                        probe.reply,
+                        Some((_, _, ReplyKind::Reached | ReplyKind::Unreachable(_)))
+                    )
+            })
+            .map(|probe| probe.ttl)
+            .min();
+        let sent_hops = terminal_hop.map_or(max_sent, |ttl| ttl.min(max_sent));
         let reached = probes.values().any(|probe| {
             !probe.cancelled
                 && !probe.direct
@@ -4185,6 +4198,51 @@ mod platform {
             assert!(endpoint.is_none());
             assert!(hops[0].nodes[0].destination);
             assert!(is_internal_ip(target));
+        }
+
+        #[tokio::test]
+        async fn tui_update_stops_at_the_terminal_hop() {
+            let target = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            let now = Instant::now();
+            let probe = |sequence, ttl, reply, cancelled| Probe {
+                ttl,
+                token: sequence,
+                started: now,
+                deadline: now + Duration::from_secs(1),
+                reply,
+                cancelled,
+                direct: false,
+                reservation: None,
+            };
+            let probes = HashMap::from([
+                (
+                    1,
+                    probe(
+                        1,
+                        12,
+                        Some((target, Duration::from_millis(5), ReplyKind::Reached)),
+                        false,
+                    ),
+                ),
+                (2, probe(2, 13, None, true)),
+                (3, probe(3, 14, None, true)),
+                (4, probe(4, 15, None, true)),
+            ]);
+            let (tx, mut rx) = mpsc::channel(4);
+            send_trace_update(Some(&tx), &probes, &None, target).await;
+            let crate::tui::TuiEvent::TraceUpdate {
+                hops,
+                sent_hops,
+                endpoint,
+            } = rx.recv().await.unwrap()
+            else {
+                panic!("missing update");
+            };
+            assert_eq!(sent_hops, 12);
+            assert_eq!(hops.len(), 12);
+            assert_eq!(hops[11].nodes[0].ip, target.to_string());
+            assert!(hops[11].nodes[0].destination);
+            assert!(endpoint.is_none());
         }
 
         #[tokio::test]

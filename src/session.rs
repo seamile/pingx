@@ -548,6 +548,8 @@ impl Session {
                     protocol,
                     addresses,
                     interval_secs: self.cli.interval.as_secs_f64(),
+                    count: self.cli.count,
+                    deadline_secs: self.cli.deadline.map(|deadline| deadline.as_secs_f64()),
                 })
                 .await
                 .ok();

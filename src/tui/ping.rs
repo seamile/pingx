@@ -7,14 +7,14 @@ use ratatui::widgets::canvas::{Canvas, Line as CanvasLine, Points};
 use ratatui::widgets::{List, ListItem, ListState, Paragraph};
 
 const COLORS: [Color; 8] = [
-    PRIMARY,
-    SUCCESS,
-    WARNING,
-    Color::Rgb(173, 151, 196),
-    Color::Rgb(106, 183, 190),
-    Color::Rgb(199, 151, 157),
-    Color::Rgb(157, 175, 124),
-    Color::Rgb(185, 166, 140),
+    Color::Rgb(0, 80, 255),
+    Color::Rgb(0, 200, 0),
+    Color::Rgb(255, 230, 0),
+    Color::Rgb(255, 0, 0),
+    Color::Rgb(160, 0, 255),
+    Color::Rgb(0, 255, 255),
+    Color::Rgb(255, 128, 0),
+    Color::Rgb(255, 0, 200),
 ];
 
 type Segment = Vec<(f64, f64)>;
@@ -24,22 +24,7 @@ fn color(index: usize) -> Color {
     if let Some(color) = COLORS.get(index) {
         return *color;
     }
-    let hue = (index as f64 * 0.618_033_988_75).fract() * 6.0;
-    let chroma = 0.28;
-    let secondary = chroma * (1.0 - (hue.rem_euclid(2.0) - 1.0).abs());
-    let (red, green, blue) = match hue as u8 {
-        0 => (chroma, secondary, 0.0),
-        1 => (secondary, chroma, 0.0),
-        2 => (0.0, chroma, secondary),
-        3 => (0.0, secondary, chroma),
-        4 => (secondary, 0.0, chroma),
-        _ => (chroma, 0.0, secondary),
-    };
-    Color::Rgb(
-        ((red + 0.5) * 255.0) as u8,
-        ((green + 0.5) * 255.0) as u8,
-        ((blue + 0.5) * 255.0) as u8,
-    )
+    Color::Indexed((index + 16) as u8)
 }
 
 pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
@@ -50,22 +35,40 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
         Constraint::Length(3),
     ])
     .split(area);
-    frame.render_widget(
-        Paragraph::new(format!(
-            "PINGX  PING  {}  {}  {}",
-            state.target, state.protocol, state.status
-        ))
-        .block(panel("")),
+    let elapsed = state
+        .started_at
+        .filter(|_| state.status == "Probing")
+        .map(|started| started.elapsed().as_secs_f64() * 1000.0)
+        .unwrap_or(state.elapsed_ms);
+    let mut details = vec![state.protocol.clone()];
+    details.push(format!("-i {:.2}s", state.interval_secs));
+    if let Some(deadline) = state.deadline_secs {
+        details.push(format!("-w {deadline}"));
+    }
+    if let Some(count) = state.count {
+        details.push(format!("-c {count}"));
+    }
+    draw_header(
+        frame,
         sections[0],
+        "PING",
+        &details,
+        &state.status,
+        Some(format!("time {:.3} s", elapsed / 1000.0)),
     );
     let body =
         Layout::horizontal([Constraint::Min(0), Constraint::Percentage(27)]).split(sections[1]);
-    let mut items = vec![ListItem::new("all").style(Style::default().fg(TEXT))];
-    items.extend(state.addresses.iter().enumerate().map(|(index, address)| {
-        ListItem::new(truncate(address, body[1].width.saturating_sub(2)))
-            .style(Style::default().fg(color(index)))
-    }));
-    let mut selection = ListState::default().with_selected(Some(state.selected));
+    let items = state
+        .addresses
+        .iter()
+        .enumerate()
+        .map(|(index, address)| {
+            ListItem::new(truncate(address, body[1].width.saturating_sub(2)))
+                .style(Style::default().fg(color(index)))
+        })
+        .collect::<Vec<_>>();
+    let mut selection =
+        ListState::default().with_selected((!state.show_all).then_some(state.selected));
     frame.render_stateful_widget(
         List::new(items).block(panel("Targets")).highlight_style(
             Style::default()
@@ -75,36 +78,34 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
         body[1],
         &mut selection,
     );
-    let selected = state.selected.checked_sub(1);
     let large = large_statistics(body[0]);
-    let stats_height = if selected.is_none() {
-        0
-    } else if large {
-        11
-    } else {
-        5
-    };
+    let stats_height = if large { 7 } else { 4 };
     let content =
         Layout::vertical([Constraint::Min(0), Constraint::Length(stats_height)]).split(body[0]);
     draw_chart(frame, state, content[0]);
-    if let Some(stats) = selected.and_then(|index| state.stats.get(index)) {
-        draw_statistics(frame, *stats, content[1], large);
-    }
-    frame.render_widget(
-        Paragraph::new(format!(
-            "↑/↓ select target   q quit   Ctrl+C stop   -i {:.2}s",
-            state.interval_secs
-        ))
-        .block(panel("")),
+    let stats = if state.show_all {
+        all_statistics(&state.stats)
+    } else {
+        state.stats.get(state.selected).copied().unwrap_or_default()
+    };
+    draw_statistics(frame, stats, content[1], large, state.show_all);
+    draw_footer(
+        frame,
         sections[2],
+        &[
+            ("↑/↓", "select target"),
+            ("a", "toggle all"),
+            ("q/esc", "quit"),
+            ("Ctrl+C", "stop"),
+        ],
     );
 }
 
 fn window(state: &PingState) -> (u64, u64) {
-    let latest = if state.selected == 0 {
+    let latest = if state.show_all {
         state.latest.iter().copied().max().unwrap_or(0)
     } else {
-        state.latest.get(state.selected - 1).copied().unwrap_or(0)
+        state.latest.get(state.selected).copied().unwrap_or(0)
     };
     let first = latest.saturating_sub(29).max(1);
     (first, first.saturating_add(29))
@@ -116,7 +117,7 @@ fn visible_series(state: &PingState) -> Series {
         .samples
         .iter()
         .enumerate()
-        .filter(|(index, _)| state.selected == 0 || *index + 1 == state.selected)
+        .filter(|(index, _)| state.show_all || *index == state.selected)
         .map(|(index, samples)| {
             let mut segments = Vec::new();
             let mut segment = Vec::new();
@@ -308,10 +309,32 @@ fn metric(value: Option<f64>) -> String {
 }
 
 fn large_statistics(area: Rect) -> bool {
-    area.width >= 68 && area.height >= 20
+    area.width >= 90 && area.height >= 14
 }
 
-fn draw_statistics(frame: &mut Frame, stats: TuiPingStats, area: Rect, large: bool) {
+fn all_statistics(stats: &[TuiPingStats]) -> TuiPingStats {
+    TuiPingStats {
+        sent: stats.iter().map(|stats| stats.sent).sum(),
+        received: stats.iter().map(|stats| stats.received).sum(),
+        min_ms: stats
+            .iter()
+            .filter_map(|stats| stats.min_ms)
+            .reduce(f64::min),
+        max_ms: stats
+            .iter()
+            .filter_map(|stats| stats.max_ms)
+            .reduce(f64::max),
+        ..Default::default()
+    }
+}
+
+fn draw_statistics(
+    frame: &mut Frame,
+    stats: TuiPingStats,
+    area: Rect,
+    large: bool,
+    show_all: bool,
+) {
     let block = panel("Statistics");
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -320,90 +343,85 @@ fn draw_statistics(frame: &mut Frame, stats: TuiPingStats, area: Rect, large: bo
     } else {
         stats.sent.saturating_sub(stats.received) as f64 * 100.0 / stats.sent as f64
     };
-    if !large {
-        let columns = Layout::horizontal([
-            Constraint::Percentage(30),
-            Constraint::Percentage(35),
-            Constraint::Percentage(35),
-        ])
-        .split(inner);
-        let lines = [
-            format!(
-                "send {}\nrecv {}\nloss {loss:.1} %",
-                stats.sent, stats.received
-            ),
-            format!(
-                "min {}\nmax {}\navg {}",
-                metric(stats.min_ms),
-                metric(stats.max_ms),
-                metric(stats.avg_ms)
-            ),
-            format!(
-                "time {:.0} ms\njitter {}\nmdev {}",
-                stats.time_ms,
-                metric(stats.jitter_ms),
-                metric(stats.mdev_ms)
-            ),
-        ];
-        for (column, text) in columns.iter().zip(lines) {
-            frame.render_widget(Paragraph::new(text), *column);
-        }
-        return;
+    let groups = [
+        (
+            ("send", stats.sent.to_string()),
+            ("recv", stats.received.to_string()),
+            SUCCESS,
+        ),
+        (
+            ("max", metric(stats.max_ms)),
+            ("min", metric(stats.min_ms)),
+            PRIMARY,
+        ),
+        (
+            ("avg", metric(stats.avg_ms)),
+            ("loss", format!("{loss:.1} %")),
+            WARNING,
+        ),
+        (
+            ("jitter", metric(stats.jitter_ms)),
+            ("mdev", metric(stats.mdev_ms)),
+            Color::Rgb(173, 151, 196),
+        ),
+    ];
+    let group_area = if large {
+        Rect { height: 4, ..inner }
+    } else {
+        inner
+    };
+    let groups = if show_all { &groups[..2] } else { &groups[..] };
+    let frame_width = if large { 2 } else { 0 };
+    let columns = Layout::horizontal(
+        groups
+            .iter()
+            .map(|(top, bottom, _)| {
+                let label_width = top.0.width().max(bottom.0.width());
+                let value_width = top.1.width().max(bottom.1.width());
+                Constraint::Min((label_width + 1 + value_width + frame_width) as u16)
+            })
+            .collect::<Vec<_>>(),
+    )
+    .spacing(1)
+    .split(group_area);
+    for (area, (top, bottom, color)) in columns.iter().zip(groups.iter()) {
+        let block = if large { panel("") } else { Block::default() };
+        let label_width = top.0.width().max(bottom.0.width());
+        let value_width = [top.1.width(), bottom.1.width()]
+            .into_iter()
+            .max()
+            .unwrap_or(0);
+        let lines = [top, bottom]
+            .into_iter()
+            .map(|(label, value)| {
+                Line::from(vec![
+                    Span::styled(
+                        format!("{label:<label_width$}"),
+                        Style::default().fg(SECONDARY),
+                    ),
+                    Span::raw(" "),
+                    Span::styled(
+                        format!("{value:>value_width$}"),
+                        Style::default().fg(*color).add_modifier(Modifier::BOLD),
+                    ),
+                ])
+            })
+            .collect::<Vec<_>>();
+        frame.render_widget(Paragraph::new(lines).block(block), *area);
     }
-    let cards = Layout::horizontal([Constraint::Fill(1); 4])
-        .spacing(1)
-        .split(Rect { height: 4, ..inner });
-    for (area, (label, value, color)) in cards.iter().zip([
-        ("send", stats.sent.to_string(), TEXT),
-        ("recv", stats.received.to_string(), SUCCESS),
-        ("loss", format!("{loss:.1} %"), WARNING),
-        ("avg", metric(stats.avg_ms), PRIMARY),
-    ]) {
+    if large {
         frame.render_widget(
-            Paragraph::new(vec![
-                Line::from(label),
-                Line::from(Span::styled(
-                    value,
-                    Style::default().fg(color).add_modifier(Modifier::BOLD),
-                )),
-            ])
-            .block(panel("")),
-            *area,
+            Paragraph::new(Line::styled(
+                "Late replies outside the chart window are included in statistics.",
+                Style::default().fg(SECONDARY),
+            )),
+            Rect {
+                y: inner.y + 4,
+                height: inner.height.saturating_sub(4),
+                ..inner
+            },
         );
     }
-    let metrics = [
-        format!("min {}", metric(stats.min_ms)),
-        format!("avg {}", metric(stats.avg_ms)),
-        format!("max {}", metric(stats.max_ms)),
-        format!("last {}", metric(stats.last_ms)),
-        format!("jitter {}", metric(stats.jitter_ms)),
-        format!("mdev {}", metric(stats.mdev_ms)),
-        format!("time {:.0} ms", stats.time_ms),
-    ];
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    for metric in metrics {
-        if !line.is_empty() && line.len() + 4 + metric.len() > usize::from(inner.width) {
-            lines.push(Line::from(std::mem::take(&mut line)));
-        }
-        if !line.is_empty() {
-            line.push_str("    ");
-        }
-        line.push_str(&metric);
-    }
-    lines.push(Line::from(line));
-    lines.push(Line::styled(
-        "Late replies outside the chart window are included in statistics.",
-        Style::default().fg(SECONDARY),
-    ));
-    frame.render_widget(
-        Paragraph::new(lines),
-        Rect {
-            y: inner.y + 4,
-            height: inner.height.saturating_sub(4),
-            ..inner
-        },
-    );
 }
 
 #[cfg(test)]
@@ -422,6 +440,8 @@ mod tests {
                     "example.com (1.2.3.5)".into(),
                 ],
                 interval_secs: 1.0,
+                count: Some(20),
+                deadline_secs: Some(30.0),
             },
         );
         state
@@ -441,7 +461,8 @@ mod tests {
             vec![12, 17, 22, 27, 32, 37]
         );
         assert_eq!(y_bounds(&visible_series(&state)), [10.0, 60.0]);
-        state.selected = 2;
+        state.show_all = false;
+        state.selected = 1;
         assert_eq!(window(&state), (1, 30));
         assert_eq!(y_bounds(&visible_series(&state)), [10.0, 30.0]);
     }
@@ -513,8 +534,46 @@ mod tests {
     }
 
     #[test]
+    fn selection_switches_between_all_and_addresses() {
+        let mut state = state();
+        assert!(state.show_all);
+        update_ping(&mut state, TuiEvent::Navigate(1));
+        assert!(!state.show_all);
+        assert_eq!(state.selected, 0);
+        update_ping(&mut state, TuiEvent::Navigate(1));
+        assert_eq!(state.selected, 1);
+        update_ping(&mut state, TuiEvent::Navigate(1));
+        assert_eq!(state.selected, 1);
+        update_ping(&mut state, TuiEvent::ToggleAll);
+        assert!(state.show_all);
+        update_ping(&mut state, TuiEvent::ToggleAll);
+        assert!(!state.show_all);
+        assert_eq!(state.selected, 1);
+    }
+
+    #[test]
     fn rounded_english_panels_and_both_statistics_layouts() {
         let mut state = state();
+        state.stats[0] = TuiPingStats {
+            sent: 128,
+            received: 126,
+            min_ms: Some(38.1),
+            max_ms: Some(72.0),
+            avg_ms: Some(52.8),
+            mdev_ms: Some(3.245),
+            jitter_ms: Some(6.4),
+            time_ms: 128_000.0,
+            ..Default::default()
+        };
+        state.elapsed_ms = 128_000.0;
+        state.stats[1] = TuiPingStats {
+            sent: 2,
+            received: 1,
+            min_ms: Some(20.0),
+            max_ms: Some(90.0),
+            ..Default::default()
+        };
+        update_ping(&mut state, TuiEvent::Finished(None));
         let mut all_terminal = Terminal::new(ratatui::backend::TestBackend::new(160, 50)).unwrap();
         all_terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
         let all_text: String = all_terminal
@@ -524,26 +583,99 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(!all_text.contains("Statistics"));
+        assert!(all_text.contains(" Statistics "));
+        assert!(all_text.contains("send"));
+        assert!(all_text.contains("recv"));
+        assert!(all_text.contains("max"));
+        assert!(all_text.contains("min"));
+        assert!(!all_text.contains("avg"));
+        assert!(!all_text.contains("loss"));
+        assert!(!all_text.contains("jitter"));
+        assert!(!all_text.contains("mdev"));
+        let body_text: String = (3..47)
+            .flat_map(|row| (0..160).map(move |column| (column, row)))
+            .map(|(column, row)| all_terminal.backend().buffer()[(column, row)].symbol())
+            .collect();
+        assert!(!body_text.contains("all"));
+        assert!(!all_text.contains("PINGX"));
+        let all_header: String = (0..160)
+            .map(|column| all_terminal.backend().buffer()[(column, 1)].symbol())
+            .collect();
+        assert!(!all_header.contains("example.com"));
+        assert!(all_header.contains("-i 1.00s"));
+        assert!(all_header.contains("-w 30"));
+        assert!(all_header.contains("-c 20"));
+        assert!(
+            all_header.ends_with(&format!("time {:.3} s │", state.elapsed_ms / 1000.0)),
+            "unexpected header: {all_header:?}"
+        );
+        assert_eq!(all_statistics(&state.stats).sent, 130);
+        assert_eq!(all_statistics(&state.stats).received, 127);
+        assert_eq!(all_statistics(&state.stats).min_ms, Some(20.0));
+        assert_eq!(all_statistics(&state.stats).max_ms, Some(90.0));
 
+        state.show_all = false;
         state.selected = 1;
-        for (width, height, large) in [(160, 50, true), (90, 28, false)] {
+        for (width, height) in [(160, 50), (60, 20)] {
             let mut terminal =
                 Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
             terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
             let buffer = terminal.backend().buffer();
             let text: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
-            assert!(text.contains("Statistics"));
+            assert!(text.contains(" Statistics "));
             assert!(text.contains("send"));
+            assert!(text.contains("recv"));
+            assert!(text.contains("max"));
+            assert!(text.contains("min"));
+            assert!(text.contains("avg"));
+            assert!(text.contains("loss"));
             assert!(text.contains("jitter"));
+            assert!(text.contains("mdev"));
+            assert!(!text.contains("last 50.000"));
             assert!(text.contains('╭'));
-            assert_eq!(text.contains("Late replies outside"), large);
             assert!(!text.contains("探测"));
-            let label = buffer
+            let header: String = (0..buffer.area.width)
+                .map(|column| buffer[(column, 1)].symbol())
+                .collect();
+            assert!(!header.contains("PINGX"));
+            assert!(header.contains("PING"));
+            assert!(!header.contains("example.com"));
+            assert!(
+                header.ends_with(&format!("time {:.3} s │", state.elapsed_ms / 1000.0)),
+                "unexpected header: {header:?}"
+            );
+            assert!(buffer.content().iter().any(|cell| cell.symbol() == "P"
+                && cell.fg == PRIMARY
+                && cell.modifier.contains(Modifier::BOLD)));
+            assert!(buffer.content().iter().any(|cell| cell.fg == color(1)));
+        }
+
+        for (area, large) in [
+            (Rect::new(0, 0, 100, 7), true),
+            (Rect::new(0, 0, 60, 4), false),
+        ] {
+            let mut terminal =
+                Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
+            terminal
+                .draw(|frame| draw_statistics(frame, state.stats[0], area, large, false))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let text: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+            assert_eq!(text.matches('╭').count(), if large { 5 } else { 1 });
+            assert_eq!(
+                text.contains("Late replies outside the chart window"),
+                large
+            );
+            let value = buffer
                 .content()
                 .iter()
-                .find(|cell| cell.symbol() == "e" && cell.fg == color(0));
-            assert!(label.is_some());
+                .find(|cell| cell.symbol() == "1" && cell.fg == SUCCESS)
+                .expect("send value uses the group color");
+            assert!(value.modifier.contains(Modifier::BOLD));
+            let line = (0..area.width)
+                .map(|column| buffer[(column, if large { 2 } else { 1 })].symbol())
+                .collect::<String>();
+            assert!(line.contains("send 128"));
         }
     }
 
@@ -551,6 +683,20 @@ mod tests {
     fn address_colors_remain_distinct_beyond_the_base_palette() {
         let colors: std::collections::HashSet<_> = (0..64).map(color).collect();
         assert_eq!(colors.len(), 64);
-        assert_eq!(color(0), PRIMARY);
+        for left in 0..COLORS.len() {
+            for right in left + 1..COLORS.len() {
+                let (
+                    Color::Rgb(left_red, left_green, left_blue),
+                    Color::Rgb(right_red, right_green, right_blue),
+                ) = (color(left), color(right))
+                else {
+                    unreachable!()
+                };
+                let distance = (f64::from(left_red) - f64::from(right_red)).powi(2)
+                    + (f64::from(left_green) - f64::from(right_green)).powi(2)
+                    + (f64::from(left_blue) - f64::from(right_blue)).powi(2);
+                assert!(distance.sqrt() >= 90.0);
+            }
+        }
     }
 }

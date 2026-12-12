@@ -1,13 +1,14 @@
 use anyhow::{Context, Result};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
-use ratatui::widgets::{Block, BorderType, Borders};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph};
 use ratatui::{Frame, Terminal};
 use std::collections::BTreeMap;
 use std::io::{self, Stdout};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -25,17 +26,31 @@ const TEXT: Color = Color::Rgb(203, 213, 225);
 const SECONDARY: Color = Color::Rgb(137, 151, 168);
 const SUCCESS: Color = Color::Rgb(105, 198, 160);
 const WARNING: Color = Color::Rgb(229, 188, 112);
-const ERROR: Color = Color::Rgb(222, 128, 128);
+const START: Color = Color::Rgb(52, 211, 153);
+const DESTINATION: Color = Color::Rgb(248, 113, 113);
+const INTERMEDIATE: Color = Color::Rgb(250, 204, 21);
+const ROUTE: Color = Color::Rgb(251, 146, 60);
 
 type TuiTerminal = Terminal<CrosstermBackend<Stdout>>;
 
 fn panel(title: impl Into<String>) -> Block<'static> {
-    Block::default()
-        .title(title.into())
+    let title = title.into();
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(BORDER))
-        .style(Style::default().fg(TEXT))
+        .style(Style::default().fg(TEXT));
+    if !title.is_empty() {
+        block = block.title(Line::from(Span::styled(
+            format!(" {title} "),
+            Style::default().add_modifier(Modifier::BOLD),
+        )));
+    }
+    block
+}
+
+fn bar_panel() -> Block<'static> {
+    panel("").padding(Padding::horizontal(1))
 }
 
 fn viewport(area: Rect) -> Rect {
@@ -101,6 +116,64 @@ pub fn ping_target_label(target: &str, address: std::net::IpAddr, address_count:
     }
 }
 
+fn trace_target_label(target: &str, address: &str) -> String {
+    if target.parse::<std::net::IpAddr>().is_ok() {
+        target.to_string()
+    } else {
+        format!("{target} ({address})")
+    }
+}
+
+fn draw_header(
+    frame: &mut Frame,
+    area: Rect,
+    mode: &str,
+    details: &[String],
+    status: &str,
+    right: Option<String>,
+) {
+    let block = bar_panel();
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let right_width = right.as_ref().map(|text| text.width() as u16).unwrap_or(0);
+    let columns =
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(right_width)]).split(inner);
+    let mut spans = vec![Span::styled(
+        mode.to_string(),
+        Style::default().fg(PRIMARY).add_modifier(Modifier::BOLD),
+    )];
+    for detail in details {
+        spans.push(Span::raw(format!("  {detail}")));
+    }
+    spans.push(Span::raw(format!("  {status}")));
+    frame.render_widget(Paragraph::new(Line::from(spans)), columns[0]);
+    if let Some(right) = right {
+        frame.render_widget(
+            Paragraph::new(right).alignment(Alignment::Right),
+            columns[1],
+        );
+    }
+}
+
+fn draw_footer(frame: &mut Frame, area: Rect, shortcuts: &[(&str, &str)]) {
+    let mut spans = Vec::new();
+    for (index, (key, action)) in shortcuts.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw("   "));
+        }
+        spans.push(Span::styled(
+            (*key).to_string(),
+            Style::default().fg(PRIMARY).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(format!(" {action}")));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)).block(bar_panel()), area);
+}
+
+fn is_exit_key(key: KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,6 +204,60 @@ mod tests {
         assert_eq!(truncate("中国abcde", 7), "中国...");
         assert_eq!(truncate("abc", 2), "..");
     }
+
+    #[test]
+    fn panel_titles_are_bold_and_bars_are_padded() {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(30, 9)).unwrap();
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    Paragraph::new("content").block(panel("Title")),
+                    Rect::new(0, 0, 30, 3),
+                );
+                frame.render_widget(
+                    Paragraph::new("content").block(bar_panel()),
+                    Rect::new(0, 3, 30, 3),
+                );
+                draw_footer(
+                    frame,
+                    Rect::new(0, 6, 30, 3),
+                    &[("q/esc", "quit"), ("Ctrl+C", "stop")],
+                );
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let title = (0..30)
+            .map(|column| buffer[(column, 0)].symbol())
+            .collect::<String>();
+        assert!(title.contains(" Title "));
+        assert!(
+            buffer
+                .content()
+                .iter()
+                .any(|cell| cell.symbol() == "T" && cell.modifier.contains(Modifier::BOLD))
+        );
+        assert_eq!(buffer[(1, 4)].symbol(), " ");
+        assert_eq!(buffer[(2, 4)].symbol(), "c");
+        assert!(
+            buffer
+                .content()
+                .iter()
+                .any(|cell| cell.symbol() == "q" && cell.fg == PRIMARY)
+        );
+    }
+
+    #[test]
+    fn escape_and_q_are_exit_keys() {
+        assert!(is_exit_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(is_exit_key(KeyEvent::new(
+            KeyCode::Char('q'),
+            KeyModifiers::NONE
+        )));
+        assert!(!is_exit_key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL
+        )));
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -140,6 +267,10 @@ pub enum TuiEvent {
         protocol: String,
         addresses: Vec<String>,
         interval_secs: f64,
+        #[serde(default)]
+        count: Option<u64>,
+        #[serde(default)]
+        deadline_secs: Option<f64>,
     },
     PingSent {
         index: usize,
@@ -165,6 +296,10 @@ pub enum TuiEvent {
     },
     #[serde(skip)]
     Navigate(i8),
+    #[serde(skip)]
+    ToggleAll,
+    #[serde(skip)]
+    Tick,
     #[serde(skip)]
     Finished(Option<String>),
 }
@@ -200,12 +335,16 @@ pub struct TuiPingStats {
 
 #[derive(Default)]
 struct PingState {
-    target: String,
     protocol: String,
     addresses: Vec<String>,
     selected: usize,
+    show_all: bool,
     interval_secs: f64,
+    count: Option<u64>,
+    deadline_secs: Option<f64>,
     status: String,
+    started_at: Option<Instant>,
+    elapsed_ms: f64,
     samples: Vec<BTreeMap<u64, Option<f64>>>,
     stats: Vec<TuiPingStats>,
     latest: Vec<u64>,
@@ -220,6 +359,7 @@ struct TraceState {
     sent_hops: u8,
     status: String,
     selected: usize,
+    pulse: bool,
     hops: Vec<TuiTraceHop>,
     endpoint: Option<TuiTraceNode>,
     map_cache: std::cell::RefCell<Option<map::MapCache>>,
@@ -272,19 +412,26 @@ pub async fn run_ping<T: Send + 'static>(
 fn update_ping(state: &mut PingState, event: TuiEvent) {
     match event {
         TuiEvent::PingSetup {
-            target,
+            target: _,
             protocol,
             addresses,
             interval_secs,
+            count,
+            deadline_secs,
         } => {
-            state.target = target;
             state.protocol = protocol;
             state.samples = vec![BTreeMap::new(); addresses.len()];
             state.stats = vec![TuiPingStats::default(); addresses.len()];
             state.latest = vec![0; addresses.len()];
             state.addresses = addresses;
+            state.selected = 0;
+            state.show_all = true;
             state.interval_secs = interval_secs;
+            state.count = count;
+            state.deadline_secs = deadline_secs;
             state.status = "Probing".to_string();
+            state.started_at = Some(Instant::now());
+            state.elapsed_ms = 0.0;
         }
         TuiEvent::PingSent {
             index,
@@ -308,12 +455,31 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
             }
         }
         TuiEvent::Navigate(delta) => {
-            state.selected = state
-                .selected
-                .saturating_add_signed(delta as isize)
-                .min(state.addresses.len());
+            if state.addresses.is_empty() {
+                return;
+            }
+            if state.show_all {
+                state.selected = if delta < 0 {
+                    state.addresses.len() - 1
+                } else {
+                    0
+                };
+                state.show_all = false;
+            } else {
+                state.selected = state
+                    .selected
+                    .saturating_add_signed(delta as isize)
+                    .min(state.addresses.len() - 1);
+            }
+        }
+        TuiEvent::ToggleAll => {
+            state.show_all = !state.show_all;
         }
         TuiEvent::Finished(error) => {
+            state.elapsed_ms = state
+                .started_at
+                .map(|started| started.elapsed().as_secs_f64() * 1000.0)
+                .unwrap_or(state.elapsed_ms);
             state.status = error.unwrap_or_else(|| "Finished".to_string());
         }
         _ => {}
@@ -382,6 +548,7 @@ fn update_trace(state: &mut TraceState, event: TuiEvent) {
                 .saturating_add_signed(delta as isize)
                 .min(node_count.saturating_sub(1));
         }
+        TuiEvent::Tick => state.pulse = !state.pulse,
         TuiEvent::Finished(error) => {
             state.status = error.unwrap_or_else(|| "Finished".to_string());
         }
@@ -402,6 +569,7 @@ where
     S: Sized,
 {
     let mut ticker = tokio::time::interval(Duration::from_millis(50));
+    let mut ticks = 0_u8;
     let mut complete = false;
     let mut close_when_complete = false;
     let mut task_result = None;
@@ -424,11 +592,15 @@ where
                 if let Some(update) = update { apply(state, update); }
             }
             _ = ticker.tick() => {
+                ticks = (ticks + 1) % 10;
+                if ticks == 0 {
+                    apply(state, TuiEvent::Tick);
+                }
                 while event::poll(Duration::ZERO).context("poll terminal input")? {
                     if let Event::Key(key) = event::read().context("read terminal input")?
                         && key.kind == KeyEventKind::Press
                     {
-                        if key.code == KeyCode::Char('q') {
+                        if is_exit_key(key) {
                             if complete { break 'ui; }
                             let _ = cancel.send(true);
                             close_when_complete = true;
@@ -436,6 +608,7 @@ where
                             if !complete { let _ = cancel.send(true); }
                         } else {
                             match key.code {
+                                KeyCode::Char('a') => apply(state, TuiEvent::ToggleAll),
                                 KeyCode::Left => apply(state, TuiEvent::Navigate(-1)),
                                 KeyCode::Right => apply(state, TuiEvent::Navigate(1)),
                                 KeyCode::Up => apply(state, TuiEvent::Navigate(-1)),
