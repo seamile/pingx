@@ -105,7 +105,7 @@ mod macos {
     const STATE_DIR: &str = "/Library/Application Support/PingX";
     const STATE_PATH: &str = "/Library/Application Support/PingX/helper.json";
     const SOCKET_PATH: &str = "/var/run/pingx-helper.sock";
-    const PROTOCOL_VERSION: u16 = 12;
+    const PROTOCOL_VERSION: u16 = 13;
     const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
     const MAX_REQUEST: usize = 1024 * 1024;
     const MAX_RESPONSE: usize = 4 * 1024 * 1024;
@@ -2106,7 +2106,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 let child = tokio::process::Command::new("/bin/sh")
                     .args([
                         "-c",
-                        "cat >/dev/null; printf '%s\\n' '{\"TraceUpdate\":{\"hops\":[],\"sent_hops\":0}}'",
+                        "cat >/dev/null; printf '%s\\n' '{\"TraceUpdate\":{\"hops\":[],\"sent_hops\":0,\"endpoint\":null}}'",
                     ])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())

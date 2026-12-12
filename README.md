@@ -223,7 +223,9 @@ Traceroute JSON contains `target_name`, the resolved IP in `target`, `max_hops`,
 ### Common Options
 
 - `--tui` opens the interactive terminal interface. Set `tui = true` in `~/.config/pingx/config.toml` to enable it by default, or pass `--no-tui` to disable the configured setting for one run.
-- The Ping view retains the latest ten probes per address. The traceroute map updates hop by hop and remains open after probing. Press `q` to close, or `Ctrl+C` to stop probing and inspect the current results.
+- The Ping view shows a rolling 30-packet window with smooth latency curves and sequence-number ticks. The right-hand target selector starts at `all`; select an address to inspect its cumulative statistics below the curve. Late replies outside the chart window still contribute to statistics. Multi-address domains show each IP in parentheses.
+- The traceroute map updates hop by hop using embedded Natural Earth 1:50m boundaries. Routes within one country show the whole country; other routes fit the located nodes, including routes across the date line. Internal addresses stay in the hop table. All located IPs are marked, with the fastest located IP per hop forming the path. Green `●` marks the start, blue `○` intermediate nodes, and red `▲` the confirmed destination. A reachable direct-probe destination after the hop limit appears as `?` in the table.
+- Both views use a muted blue theme, rounded borders, and a centered visual 16:10 layout. Terminal pixel dimensions are preferred, with a 1:2 character aspect fallback. Use the arrow keys to select targets or scroll hops. The interface remains open after probing. Press `q` to close, or `Ctrl+C` to stop probing and inspect the current results. The macOS helper protocol is version 13; reinstall the helper with `pingx helper install` when upgrading from an older protocol.
 - JSON output takes precedence over TUI. A configured TUI automatically falls back to standard output for non-interactive terminals and quiet Ping runs.
 
 - `-c <COUNT>`: Stop after sending count packets to each resolved ICMP/TCP/UDP address.
@@ -475,7 +477,9 @@ pingx -R example.com --json=route.json
 ### 常用参数
 
 - `--tui` 打开交互式终端界面。可在 `~/.config/pingx/config.toml` 设置 `tui = true` 作为默认值，或用 `--no-tui` 临时关闭配置中的 TUI。
-- Ping 界面按地址保留最近 10 次探测。traceroute 地图逐跳更新，并在探测完成后保留。按 `q` 关闭界面，按 `Ctrl+C` 停止探测并查看当前结果。
+- Ping 界面按地址显示最近 30 个包的平滑延迟曲线，横轴使用探测序号。右侧目标区默认选中 `all`，选择具体地址后在曲线下方显示累计统计。窗口外迟到的回包仍计入统计，多地址域名在括号中显示对应 IP。
+- traceroute 地图使用内置 Natural Earth 1:50m 国界数据逐跳更新。同国节点展示该国全貌，跨国节点按坐标范围取景，并处理国际日期变更线。内部地址保留在节点表中。全部可定位 IP 都标点，每跳平均延迟最低的可定位 IP 参与连线。绿色 `●` 表示起点、蓝色 `○` 表示中间节点、红色 `▲` 表示确认终点。超出跳数上限后的直连探测若收到目标响应，节点表以 `?` 展示终点。
+- 两种界面均使用英文、低饱和度蓝色主题、圆角框线和居中的视觉 16:10 布局。优先使用终端像素尺寸，无法获取时按字符宽高比 1:2 估算。方向键选择目标或滚动节点，探测完成后保留界面。按 `q` 关闭，按 `Ctrl+C` 停止探测并查看结果。macOS helper 协议升级至 13，从旧协议升级后需执行 `pingx helper install` 重新安装。
 - JSON 输出优先于 TUI。配置默认启用的 TUI 在非交互终端及 Ping 静默模式下自动回退到普通输出。
 
 - `-c <COUNT>`: 向每个解析到的 ICMP/TCP/UDP 地址发送指定数量的数据包。

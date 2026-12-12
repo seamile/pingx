@@ -640,7 +640,7 @@ mod platform {
             }
             last_active = active;
             if changed {
-                send_trace_update(updates, &probes, &geo).await;
+                send_trace_update(updates, &probes, &geo, target).await;
             }
             let wait = probes
                 .values()
@@ -659,7 +659,7 @@ mod platform {
                             &mut stop_hops,
                             &mut terminal_error,
                         );
-                        send_trace_update(updates, &probes, &geo).await;
+                        send_trace_update(updates, &probes, &geo, target).await;
                     }
                 }
                 _ = tokio::time::sleep(wait) => {}
@@ -672,7 +672,7 @@ mod platform {
             .map(|probe| probe.ttl)
             .max()
             .unwrap_or(0);
-        send_trace_update(updates, &probes, &geo).await;
+        send_trace_update(updates, &probes, &geo, target).await;
         let fallback_target = if stop_hops.is_empty() && terminal_error.is_none() {
             collect_fallback_target(&probes, target)
         } else {
@@ -691,6 +691,7 @@ mod platform {
         updates: Option<&mpsc::Sender<crate::tui::TuiEvent>>,
         probes: &HashMap<u16, Probe>,
         geo: &Option<GeoIpManager>,
+        target: IpAddr,
     ) {
         let Some(updates) = updates else {
             return;
@@ -701,6 +702,11 @@ mod platform {
             .map(|probe| probe.ttl)
             .max()
             .unwrap_or(0);
+        let reached = probes.values().any(|probe| {
+            !probe.cancelled
+                && !probe.direct
+                && matches!(probe.reply, Some((ip, _, ReplyKind::Reached)) if ip == target)
+        });
         let hops = collect_rows(probes, sent_hops)
             .into_iter()
             .map(|row| crate::tui::TuiTraceHop {
@@ -708,28 +714,47 @@ mod platform {
                 nodes: row
                     .nodes
                     .into_iter()
-                    .map(|node| {
-                        let (latitude, longitude) = geo
-                            .as_ref()
-                            .and_then(|geo| geo.lookup_coordinates(node.ip))
-                            .map_or((None, None), |(latitude, longitude)| {
-                                (Some(latitude), Some(longitude))
-                            });
-                        crate::tui::TuiTraceNode {
-                            ip: node.ip.to_string(),
-                            rtt_ms: node.rtts.iter().map(Duration::as_secs_f64).sum::<f64>()
-                                * 1000.0
-                                / node.rtts.len().max(1) as f64,
-                            latitude,
-                            longitude,
-                        }
-                    })
+                    .map(|node| tui_trace_node(&node, geo.as_ref(), reached && node.ip == target))
                     .collect(),
             })
             .collect();
+        let has_terminal_reply = probes.values().any(|probe| {
+            !probe.cancelled
+                && !probe.direct
+                && matches!(
+                    probe.reply,
+                    Some((_, _, ReplyKind::Reached | ReplyKind::Unreachable(_)))
+                )
+        });
+        let endpoint = (!has_terminal_reply)
+            .then(|| collect_fallback_target(probes, target))
+            .flatten()
+            .map(|node| tui_trace_node(&node, geo.as_ref(), true));
         let _ = updates
-            .send(crate::tui::TuiEvent::TraceUpdate { hops, sent_hops })
+            .send(crate::tui::TuiEvent::TraceUpdate {
+                hops,
+                sent_hops,
+                endpoint,
+            })
             .await;
+    }
+
+    fn tui_trace_node(
+        node: &Node,
+        geo: Option<&GeoIpManager>,
+        destination: bool,
+    ) -> crate::tui::TuiTraceNode {
+        let external_geo = geo.filter(|_| !is_internal_ip(node.ip));
+        let coordinates = external_geo.and_then(|geo| geo.lookup_coordinates(node.ip));
+        crate::tui::TuiTraceNode {
+            ip: node.ip.to_string(),
+            rtt_ms: node.rtts.iter().map(Duration::as_secs_f64).sum::<f64>() * 1000.0
+                / node.rtts.len().max(1) as f64,
+            latitude: coordinates.map(|point| point.0),
+            longitude: coordinates.map(|point| point.1),
+            country: external_geo.and_then(|geo| geo.country_code(node.ip)),
+            destination,
+        }
     }
 
     fn process_reply(
@@ -4115,6 +4140,51 @@ mod platform {
                 panic!("expected a hop update");
             };
             assert_eq!(hops[0].nodes[0].ip, "192.0.2.1");
+        }
+
+        #[tokio::test]
+        async fn tui_reports_direct_endpoint_and_omits_internal_coordinates() {
+            let target = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            let now = Instant::now();
+            let probe = |direct| Probe {
+                ttl: 1,
+                token: 1,
+                started: now,
+                deadline: now + Duration::from_secs(1),
+                reply: Some((target, Duration::from_micros(2700), ReplyKind::Reached)),
+                cancelled: false,
+                direct,
+                reservation: None,
+            };
+            let (tx, mut rx) = mpsc::channel(4);
+            send_trace_update(Some(&tx), &HashMap::from([(1, probe(true))]), &None, target).await;
+            let crate::tui::TuiEvent::TraceUpdate {
+                endpoint: Some(endpoint),
+                hops,
+                ..
+            } = rx.recv().await.unwrap()
+            else {
+                panic!("missing direct endpoint");
+            };
+            assert!(hops.is_empty());
+            assert!(endpoint.destination);
+            assert_eq!(endpoint.rtt_ms, 2.7);
+            assert_eq!(endpoint.latitude, None);
+            assert_eq!(endpoint.country, None);
+            send_trace_update(
+                Some(&tx),
+                &HashMap::from([(1, probe(false))]),
+                &None,
+                target,
+            )
+            .await;
+            let crate::tui::TuiEvent::TraceUpdate { endpoint, hops, .. } = rx.recv().await.unwrap()
+            else {
+                panic!("missing update");
+            };
+            assert!(endpoint.is_none());
+            assert!(hops[0].nodes[0].destination);
+            assert!(is_internal_ip(target));
         }
 
         #[tokio::test]

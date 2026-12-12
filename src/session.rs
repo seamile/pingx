@@ -86,6 +86,7 @@ mod models {
         rtt_mean_secs: f64,
         rtt_m2_secs: f64,
         last_rtt_secs: Option<f64>,
+        latest_success: Option<(u64, Duration)>,
         jitter_sum_secs: f64,
         jitter_count: u64,
         // Registered on send, removed on settle: bounded by outstanding probes, not total sent.
@@ -109,6 +110,7 @@ mod models {
                 rtt_mean_secs: 0.0,
                 rtt_m2_secs: 0.0,
                 last_rtt_secs: None,
+                latest_success: None,
                 jitter_sum_secs: 0.0,
                 jitter_count: 0,
                 pending_sequences: BTreeSet::new(),
@@ -123,6 +125,12 @@ mod models {
                 ProbeStatus::Success(kind) => {
                     self.received += 1;
                     self.add_rtt(result.rtt);
+                    if self
+                        .latest_success
+                        .is_none_or(|(sequence, _)| result.seq > sequence)
+                    {
+                        self.latest_success = Some((result.seq, result.rtt));
+                    }
                     *self.response_counts.entry(*kind).or_default() += 1;
                 }
                 ProbeStatus::LocalError(_) => self.local_failures += 1,
@@ -169,6 +177,23 @@ mod models {
             };
 
             Some((min, max, avg, mdev, jitter))
+        }
+
+        pub fn tui_stats(&self) -> crate::tui::TuiPingStats {
+            let metrics = self.rtt_metrics();
+            crate::tui::TuiPingStats {
+                sent: self.transmitted,
+                received: self.received,
+                min_ms: metrics.map(|m| m.0),
+                max_ms: metrics.map(|m| m.1),
+                avg_ms: metrics.map(|m| m.2),
+                last_ms: self
+                    .latest_success
+                    .map(|(_, rtt)| rtt.as_secs_f64() * 1000.0),
+                mdev_ms: metrics.map(|m| m.3),
+                jitter_ms: metrics.map(|m| m.4),
+                time_ms: self.start_time.elapsed().as_secs_f64() * 1000.0,
+            }
         }
     }
 }
@@ -509,7 +534,13 @@ impl Session {
                 .to_string();
             let addresses = stats
                 .iter()
-                .map(|stats| stats._address.to_string())
+                .map(|entry| {
+                    let count = stats
+                        .iter()
+                        .filter(|other| other._target == entry._target)
+                        .count();
+                    crate::tui::ping_target_label(&entry._target, entry._address, count)
+                })
                 .collect();
             updates
                 .send(crate::tui::TuiEvent::PingSetup {
@@ -528,8 +559,6 @@ impl Session {
         let mut scheduler = ProbeScheduler::new(pingers.len());
         let probe_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_PROBES));
         let mut tasks = JoinSet::new();
-        let session_started = std::time::Instant::now();
-        let mut sent_at = vec![HashMap::<u64, std::time::Instant>::new(); pingers.len()];
 
         let (stop_tx, mut stop_rx) = tokio::sync::mpsc::channel(1);
         tokio::spawn(async move {
@@ -555,11 +584,15 @@ impl Session {
                             break;
                         };
                         let seq = scheduler.next_sequence(index);
-                        if tui_updates.is_some() {
-                            sent_at[index].insert(seq, std::time::Instant::now());
-                        }
                         let pinger = pingers[index].pinger.clone();
                         stats[index].record_sent(seq);
+                        if let Some(updates) = &tui_updates {
+                            updates.send(crate::tui::TuiEvent::PingSent {
+                                index,
+                                sequence: seq,
+                                stats: stats[index].tui_stats(),
+                            }).await.ok();
+                        }
                         scheduler.record_sent(index);
                         tasks.spawn(async move {
                             let result = pinger.probe(seq).await;
@@ -595,24 +628,11 @@ impl Session {
                         Ok((index, result, permit)) => {
                             stats[index].update(&result);
                             if let Some(updates) = &tui_updates {
-                                let (avg_ms, mdev_ms, jitter_ms) = stats[index]
-                                    .rtt_metrics()
-                                    .map(|(_, _, avg, mdev, jitter)| (Some(avg), Some(mdev), Some(jitter)))
-                                    .unwrap_or((None, None, None));
-                                let elapsed = sent_at[index]
-                                    .remove(&result.seq)
-                                    .map(|started| started.duration_since(session_started).as_secs_f64())
-                                    .unwrap_or_else(|| session_started.elapsed().as_secs_f64());
                                 updates.send(crate::tui::TuiEvent::PingProbe {
                                     index,
                                     sequence: result.seq,
-                                    elapsed,
                                     rtt_ms: matches!(&result.status, ProbeStatus::Success(_)).then_some(result.rtt.as_secs_f64() * 1000.0),
-                                    sent: stats[index].transmitted,
-                                    received: stats[index].received,
-                                    avg_ms,
-                                    mdev_ms,
-                                    jitter_ms,
+                                    stats: stats[index].tui_stats(),
                                 }).await.ok();
                             }
                             if !quiet && !json_stdout && tui_updates.is_none() {
@@ -1423,6 +1443,12 @@ mod tests {
         assert!(!stats.update(&result(1)));
         assert!(!stats.update(&result(2)));
         assert_eq!(stats.received, 2);
+        let snapshot = stats.tui_stats();
+        assert_eq!(snapshot.last_ms, Some(2.0));
+        assert_eq!(snapshot.min_ms, Some(1.0));
+        assert_eq!(snapshot.max_ms, Some(2.0));
+        assert_eq!(snapshot.avg_ms, Some(1.5));
+        assert_eq!(snapshot.sent, 2);
     }
 
     #[test]
