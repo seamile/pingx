@@ -39,7 +39,8 @@ fn panel(title: impl Into<String>) -> Block<'static> {
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(BORDER))
-        .style(Style::default().fg(TEXT));
+        .style(Style::default().fg(TEXT))
+        .padding(Padding::horizontal(1));
     if !title.is_empty() {
         block = block.title(Line::from(Span::styled(
             format!(" {title} "),
@@ -50,7 +51,7 @@ fn panel(title: impl Into<String>) -> Block<'static> {
 }
 
 fn bar_panel() -> Block<'static> {
-    panel("").padding(Padding::horizontal(1))
+    panel("")
 }
 
 fn viewport(area: Rect) -> Rect {
@@ -236,8 +237,12 @@ mod tests {
                 .iter()
                 .any(|cell| cell.symbol() == "T" && cell.modifier.contains(Modifier::BOLD))
         );
+        assert_eq!(buffer[(1, 1)].symbol(), " ");
+        assert_eq!(buffer[(2, 1)].symbol(), "c");
+        assert_eq!(buffer[(28, 1)].symbol(), " ");
         assert_eq!(buffer[(1, 4)].symbol(), " ");
         assert_eq!(buffer[(2, 4)].symbol(), "c");
+        assert_eq!(buffer[(28, 4)].symbol(), " ");
         assert!(
             buffer
                 .content()

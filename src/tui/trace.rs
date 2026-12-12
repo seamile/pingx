@@ -406,10 +406,10 @@ mod tests {
             .map(|y| (0..40).map(|x| buffer[(x, y)].symbol()).collect())
             .collect();
         assert!(lines[2].contains("..."));
-        assert!(lines[2].ends_with("2.700 ms│"));
-        assert!(lines[3].ends_with("152.800 ms│"));
+        assert!(lines[2].ends_with("2.700 ms │"));
+        assert!(lines[3].ends_with("152.800 ms │"));
         assert!(lines[4].contains('?'));
-        assert!(lines[4].ends_with("52.800 ms│"));
+        assert!(lines[4].ends_with("52.800 ms │"));
     }
 
     #[test]
