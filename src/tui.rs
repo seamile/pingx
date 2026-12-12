@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -178,6 +178,7 @@ fn is_exit_key(key: KeyEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::KeyModifiers;
 
     #[test]
     fn visual_aspect_and_resize() {
@@ -219,11 +220,7 @@ mod tests {
                     Paragraph::new("content").block(bar_panel()),
                     Rect::new(0, 3, 30, 3),
                 );
-                draw_footer(
-                    frame,
-                    Rect::new(0, 6, 30, 3),
-                    &[("q/esc", "quit"), ("Ctrl+C", "stop")],
-                );
+                draw_footer(frame, Rect::new(0, 6, 30, 3), &[("q/esc", "quit")]);
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
@@ -249,6 +246,7 @@ mod tests {
                 .iter()
                 .any(|cell| cell.symbol() == "q" && cell.fg == PRIMARY)
         );
+        assert!(!buffer.content().iter().any(|cell| cell.symbol() == "C"));
     }
 
     #[test]
@@ -272,10 +270,6 @@ pub enum TuiEvent {
         protocol: String,
         addresses: Vec<String>,
         interval_secs: f64,
-        #[serde(default)]
-        count: Option<u64>,
-        #[serde(default)]
-        deadline_secs: Option<f64>,
     },
     PingSent {
         index: usize,
@@ -345,8 +339,6 @@ struct PingState {
     selected: usize,
     show_all: bool,
     interval_secs: f64,
-    count: Option<u64>,
-    deadline_secs: Option<f64>,
     status: String,
     started_at: Option<Instant>,
     elapsed_ms: f64,
@@ -421,8 +413,6 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
             protocol,
             addresses,
             interval_secs,
-            count,
-            deadline_secs,
         } => {
             state.protocol = protocol;
             state.samples = vec![BTreeMap::new(); addresses.len()];
@@ -430,10 +420,8 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
             state.latest = vec![0; addresses.len()];
             state.addresses = addresses;
             state.selected = 0;
-            state.show_all = true;
+            state.show_all = state.addresses.len() > 1;
             state.interval_secs = interval_secs;
-            state.count = count;
-            state.deadline_secs = deadline_secs;
             state.status = "Probing".to_string();
             state.started_at = Some(Instant::now());
             state.elapsed_ms = 0.0;
@@ -478,7 +466,9 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
             }
         }
         TuiEvent::ToggleAll => {
-            state.show_all = !state.show_all;
+            if state.addresses.len() > 1 {
+                state.show_all = !state.show_all;
+            }
         }
         TuiEvent::Finished(error) => {
             state.elapsed_ms = state
@@ -609,8 +599,6 @@ where
                             if complete { break 'ui; }
                             let _ = cancel.send(true);
                             close_when_complete = true;
-                        } else if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                            if !complete { let _ = cancel.send(true); }
                         } else {
                             match key.code {
                                 KeyCode::Char('a') => apply(state, TuiEvent::ToggleAll),

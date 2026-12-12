@@ -43,12 +43,6 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
         .unwrap_or(state.elapsed_ms);
     let mut details = vec![state.protocol.clone()];
     details.push(format!("-i {:.2}s", state.interval_secs));
-    if let Some(deadline) = state.deadline_secs {
-        details.push(format!("-w {deadline}"));
-    }
-    if let Some(count) = state.count {
-        details.push(format!("-c {count}"));
-    }
     draw_header(
         frame,
         sections[0],
@@ -87,16 +81,12 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
         state.stats.get(state.selected).copied().unwrap_or_default()
     };
     draw_statistics(frame, stats, content[1], state.show_all);
-    draw_footer(
-        frame,
-        sections[2],
-        &[
-            ("↑/↓", "select target"),
-            ("a", "toggle all"),
-            ("q/esc", "quit"),
-            ("Ctrl+C", "stop"),
-        ],
-    );
+    let mut shortcuts = vec![("↑/↓", "select target")];
+    if state.addresses.len() > 1 {
+        shortcuts.push(("a", "toggle all"));
+    }
+    shortcuts.push(("q/esc", "quit"));
+    draw_footer(frame, sections[2], &shortcuts);
 }
 
 fn window(state: &PingState) -> (u64, u64) {
@@ -434,8 +424,6 @@ mod tests {
                     "example.com (1.2.3.5)".into(),
                 ],
                 interval_secs: 1.0,
-                count: Some(20),
-                deadline_secs: Some(30.0),
             },
         );
         state
@@ -546,6 +534,40 @@ mod tests {
     }
 
     #[test]
+    fn a_single_address_uses_its_target_view_without_all_mode() {
+        let mut state = PingState::default();
+        update_ping(
+            &mut state,
+            TuiEvent::PingSetup {
+                target: "example.com".into(),
+                protocol: "ICMP".into(),
+                addresses: vec!["example.com".into()],
+                interval_secs: 1.0,
+            },
+        );
+        assert!(!state.show_all);
+        assert_eq!(state.selected, 0);
+        update_ping(&mut state, TuiEvent::ToggleAll);
+        assert!(!state.show_all);
+        update_ping(&mut state, TuiEvent::Navigate(1));
+        assert_eq!(state.selected, 0);
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(160, 50)).unwrap();
+        terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("avg"));
+        assert!(text.contains("loss"));
+        assert!(!text.contains("toggle all"));
+        assert!(!text.contains("Ctrl+C"));
+    }
+
+    #[test]
     fn rounded_english_panels_and_both_statistics_layouts() {
         let mut state = state();
         state.stats[0] = TuiPingStats {
@@ -597,8 +619,8 @@ mod tests {
             .collect();
         assert!(!all_header.contains("example.com"));
         assert!(all_header.contains("-i 1.00s"));
-        assert!(all_header.contains("-w 30"));
-        assert!(all_header.contains("-c 20"));
+        assert!(!all_header.contains("-w "));
+        assert!(!all_header.contains("-c "));
         assert!(
             all_header.ends_with(&format!("time {:.3} s │", state.elapsed_ms / 1000.0)),
             "unexpected header: {all_header:?}"

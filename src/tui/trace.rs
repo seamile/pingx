@@ -59,7 +59,7 @@ pub(super) fn draw_trace(frame: &mut Frame, state: &TraceState) {
     draw_footer(
         frame,
         sections[2],
-        &[("↑/↓", "select hop"), ("q/esc", "quit"), ("Ctrl+C", "stop")],
+        &[("↑/↓", "select hop"), ("q/esc", "quit")],
     );
 }
 
@@ -530,5 +530,7 @@ mod tests {
         assert!(buffer.content().iter().any(|cell| cell.symbol() == "T"
             && cell.fg == PRIMARY
             && cell.modifier.contains(Modifier::BOLD)));
+        let text: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+        assert!(!text.contains("Ctrl+C"));
     }
 }

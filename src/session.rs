@@ -335,6 +335,14 @@ impl ProbeScheduler {
     }
 }
 
+fn probe_limits(
+    count: Option<u64>,
+    deadline: Option<Duration>,
+    tui: bool,
+) -> (Option<u64>, Option<Duration>) {
+    if tui { (None, None) } else { (count, deadline) }
+}
+
 impl Session {
     pub fn new(cli: Cli) -> Self {
         Self { cli }
@@ -548,8 +556,6 @@ impl Session {
                     protocol,
                     addresses,
                     interval_secs: self.cli.interval.as_secs_f64(),
-                    count: self.cli.count,
-                    deadline_secs: self.cli.deadline.map(|deadline| deadline.as_secs_f64()),
                 })
                 .await
                 .ok();
@@ -557,7 +563,8 @@ impl Session {
 
         let mut interval = tokio::time::interval(self.cli.interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let count = self.cli.count;
+        let (count, deadline) =
+            probe_limits(self.cli.count, self.cli.deadline, tui_updates.is_some());
         let mut scheduler = ProbeScheduler::new(pingers.len());
         let probe_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_PROBES));
         let mut tasks = JoinSet::new();
@@ -571,12 +578,12 @@ impl Session {
         let mut wait_timeout = Box::pin(tokio::time::sleep(Duration::from_secs(100000000))); // Initial long sleep
         let mut waiting_for_shutdown = false;
 
-        let mut deadline_sleep = if let Some(d) = self.cli.deadline {
+        let mut deadline_sleep = if let Some(d) = deadline {
             Box::pin(tokio::time::sleep(d))
         } else {
             Box::pin(tokio::time::sleep(Duration::from_secs(1000000000))) // Far future
         };
-        let has_deadline = self.cli.deadline.is_some();
+        let has_deadline = deadline.is_some();
 
         loop {
             tokio::select! {
@@ -1722,5 +1729,15 @@ mod tests {
         }
         assert!(scheduler.all_reached(2));
         assert!(scheduler.plan(Some(2), 5).is_empty());
+    }
+
+    #[test]
+    fn tui_ignores_count_and_deadline_limits() {
+        let count = Some(3);
+        let deadline = Some(Duration::from_secs(1));
+
+        assert_eq!(probe_limits(count, deadline, true), (None, None));
+        assert_eq!(probe_limits(count, deadline, false), (count, deadline));
+        assert_eq!(probe_limits(None, None, false), (None, None));
     }
 }
