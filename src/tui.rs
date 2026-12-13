@@ -70,7 +70,7 @@ fn bar_panel() -> Block<'static> {
 }
 
 fn viewport(area: Rect) -> Rect {
-    centered_area(area, cell_dimensions())
+    fitted_area(area, cell_dimensions())
 }
 
 fn draw_minimum_size_notice(frame: &mut Frame) -> bool {
@@ -118,18 +118,13 @@ fn cell_dimensions() -> (f64, f64) {
         .unwrap_or((1.0, 2.0))
 }
 
-fn centered_area(area: Rect, cell: (f64, f64)) -> Rect {
+fn fitted_area(area: Rect, cell: (f64, f64)) -> Rect {
     let ratio = 1.6 * cell.1 / cell.0;
     let width = area
         .width
         .min((f64::from(area.height) * ratio).floor() as u16);
     let height = area.height.min((f64::from(width) / ratio).round() as u16);
-    Rect::new(
-        area.x + (area.width - width) / 2,
-        area.y + (area.height - height) / 2,
-        width,
-        height,
-    )
+    Rect::new(area.x + (area.width - width) / 2, area.y, width, height)
 }
 
 fn truncate(text: &str, width: u16) -> String {
@@ -219,16 +214,20 @@ mod tests {
     #[test]
     fn visual_aspect_and_resize() {
         assert_eq!(
-            centered_area(Rect::new(0, 0, 160, 50), (1.0, 2.0)),
+            fitted_area(Rect::new(0, 0, 160, 50), (1.0, 2.0)),
             Rect::new(0, 0, 160, 50)
         );
         assert_eq!(
-            centered_area(Rect::new(0, 0, 200, 40), (1.0, 2.0)),
+            fitted_area(Rect::new(0, 0, 200, 40), (1.0, 2.0)),
             Rect::new(36, 0, 128, 40)
         );
         assert_eq!(
-            centered_area(Rect::new(0, 0, 100, 50), (10.0, 20.0)),
-            Rect::new(0, 9, 100, 31)
+            fitted_area(Rect::new(0, 0, 100, 50), (10.0, 20.0)),
+            Rect::new(0, 0, 100, 31)
+        );
+        assert_eq!(
+            fitted_area(Rect::new(10, 5, 100, 50), (10.0, 20.0)),
+            Rect::new(10, 5, 100, 31)
         );
     }
 
