@@ -587,6 +587,20 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
         run_client_protocol(operation, json_path, None, None).await
     }
 
+    async fn relay_helper_stderr(
+        data: String,
+        updates: Option<&tokio::sync::mpsc::Sender<crate::tui::TuiEvent>>,
+    ) -> Result<()> {
+        if let Some(updates) = updates {
+            updates.send(crate::tui::TuiEvent::Error(data)).await.ok();
+        } else {
+            let mut output = io::stderr().lock();
+            writeln!(output, "{data}")?;
+            output.flush()?;
+        }
+        Ok(())
+    }
+
     async fn run_client_protocol(
         operation: Operation,
         json_path: Option<PathBuf>,
@@ -660,11 +674,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                                     output.flush()?;
                                 }
                             }
-                            OutputStream::Stderr => {
-                                let mut output = io::stderr().lock();
-                                writeln!(output, "{data}")?;
-                                output.flush()?;
-                            }
+                            OutputStream::Stderr => relay_helper_stderr(data, updates.as_ref()).await?,
                         },
                         ResponseResult::TraceData { data } => {
                             println!("{}", crate::traceroute::render_trace_data(&data).await?);
@@ -2140,6 +2150,24 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 ));
                 assert_eq!(task.await.unwrap().unwrap(), Some(0));
             }
+        }
+
+        #[tokio::test]
+        async fn tui_helper_stderr_is_forwarded_as_an_error_event() {
+            let (updates, mut events) = tokio::sync::mpsc::channel(1);
+
+            relay_helper_stderr(
+                "pingx: IPv6 address provided but -4 used".to_string(),
+                Some(&updates),
+            )
+            .await
+            .unwrap();
+
+            assert!(matches!(
+                events.recv().await,
+                Some(crate::tui::TuiEvent::Error(message))
+                    if message == "pingx: IPv6 address provided but -4 used"
+            ));
         }
 
         #[tokio::test]
