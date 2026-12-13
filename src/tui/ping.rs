@@ -152,7 +152,7 @@ fn x_ticks(first: u64) -> impl Iterator<Item = u64> {
 }
 
 fn draw_chart(frame: &mut Frame, state: &PingState, area: Rect) {
-    let block = panel("Latency · ms · last 30 packets");
+    let block = panel("Latency (ms)");
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let series = visible_series(state);
@@ -678,6 +678,7 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(all_text.contains(" Statistics "));
+        assert!(all_text.contains(" Latency (ms) "));
         assert!(all_text.contains("send"));
         assert!(all_text.contains("recv"));
         assert!(all_text.contains("max"));

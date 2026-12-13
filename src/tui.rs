@@ -21,6 +21,7 @@ use ping::draw_ping;
 use trace::draw_trace;
 
 const PRIMARY: Color = Color::Rgb(127, 166, 201);
+const PANEL_TITLE: Color = Color::Rgb(185, 215, 238);
 const BORDER: Color = Color::Rgb(82, 109, 136);
 const TEXT: Color = Color::Rgb(203, 213, 225);
 const SECONDARY: Color = Color::Rgb(137, 151, 168);
@@ -44,7 +45,9 @@ fn panel(title: impl Into<String>) -> Block<'static> {
     if !title.is_empty() {
         block = block.title(Line::from(Span::styled(
             format!(" {title} "),
-            Style::default().add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(PANEL_TITLE)
+                .add_modifier(Modifier::BOLD),
         )));
     }
     block
@@ -234,6 +237,7 @@ mod tests {
                 .iter()
                 .any(|cell| cell.symbol() == "T" && cell.modifier.contains(Modifier::BOLD))
         );
+        assert_eq!(buffer[(2, 0)].fg, PANEL_TITLE);
         assert_eq!(buffer[(1, 1)].symbol(), " ");
         assert_eq!(buffer[(2, 1)].symbol(), "c");
         assert_eq!(buffer[(28, 1)].symbol(), " ");
