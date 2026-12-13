@@ -1037,45 +1037,42 @@ mod tests {
 
         state.show_all = false;
         state.selected = 1;
-        for (width, height) in [(160, 50)] {
-            let mut terminal =
-                Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
-            terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
-            let buffer = terminal.backend().buffer();
-            let text: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
-            assert!(text.contains("Packets"));
-            assert!(text.contains("Rtt"));
-            assert!(text.contains("Stat"));
-            assert!(text.contains("Wave"));
-            assert!(text.contains("send"));
-            assert!(text.contains("recv"));
-            assert!(text.contains("max"));
-            assert!(text.contains("min"));
-            assert!(text.contains("avg"));
-            assert!(text.contains("loss"));
-            assert!(text.contains("jitter"));
-            assert!(text.contains("mdev"));
-            assert!(!text.contains("last 50.000"));
-            assert!(text.contains('╭'));
-            assert!(!text.contains("探测"));
-            let header: String = (0..buffer.area.width)
-                .map(|column| buffer[(column, 1)].symbol())
-                .collect();
-            assert!(!header.contains("PINGX"));
-            assert!(header.contains("PING"));
-            assert!(!header.contains("example.com"));
-            assert!(
-                header.ends_with(&format!("time {:.3} s │", state.elapsed_ms / 1000.0)),
-                "unexpected header: {header:?}"
-            );
-            assert!(buffer.content().iter().any(|cell| cell.symbol() == "P"
-                && cell.fg == PRIMARY
-                && cell.modifier.contains(Modifier::BOLD)));
-            assert!(buffer.content().iter().any(|cell| cell.fg == color(1)));
-            let titles =
-                ["Packets", "Rtt", "Stat", "Wave"].map(|title| find_text(buffer, title).unwrap());
-            assert!(titles.iter().all(|(_, row)| *row == titles[0].1));
-        }
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(160, 50)).unwrap();
+        terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let text: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("Packets"));
+        assert!(text.contains("Rtt"));
+        assert!(text.contains("Stat"));
+        assert!(text.contains("Wave"));
+        assert!(text.contains("send"));
+        assert!(text.contains("recv"));
+        assert!(text.contains("max"));
+        assert!(text.contains("min"));
+        assert!(text.contains("avg"));
+        assert!(text.contains("loss"));
+        assert!(text.contains("jitter"));
+        assert!(text.contains("mdev"));
+        assert!(!text.contains("last 50.000"));
+        assert!(text.contains('╭'));
+        assert!(!text.contains("探测"));
+        let header: String = (0..buffer.area.width)
+            .map(|column| buffer[(column, 1)].symbol())
+            .collect();
+        assert!(!header.contains("PINGX"));
+        assert!(header.contains("PING"));
+        assert!(!header.contains("example.com"));
+        assert!(
+            header.ends_with(&format!("time {:.3} s │", state.elapsed_ms / 1000.0)),
+            "unexpected header: {header:?}"
+        );
+        assert!(buffer.content().iter().any(|cell| cell.symbol() == "P"
+            && cell.fg == PRIMARY
+            && cell.modifier.contains(Modifier::BOLD)));
+        assert!(buffer.content().iter().any(|cell| cell.fg == color(1)));
+        let titles =
+            ["Packets", "Rtt", "Stat", "Wave"].map(|title| find_text(buffer, title).unwrap());
+        assert!(titles.iter().all(|(_, row)| *row == titles[0].1));
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(60, 20)).unwrap();
         terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
         let text: String = terminal
