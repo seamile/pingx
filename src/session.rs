@@ -343,6 +343,26 @@ fn probe_limits(
     if tui { (None, None) } else { (count, deadline) }
 }
 
+fn tui_protocol_label<'a>(
+    targets: impl IntoIterator<Item = &'a String>,
+    target_protocols: &HashMap<String, crate::cli::Protocol>,
+) -> String {
+    let protocols: HashSet<_> = targets
+        .into_iter()
+        .map(|target| {
+            target_protocols
+                .get(target)
+                .map(crate::cli::Protocol::name)
+                .unwrap_or("ICMP")
+        })
+        .collect();
+    if protocols.len() == 1 {
+        protocols.into_iter().next().unwrap_or("ICMP").to_string()
+    } else {
+        "MIXED".to_string()
+    }
+}
+
 async fn report_error(
     tui_updates: &Option<tokio::sync::mpsc::Sender<crate::tui::TuiEvent>>,
     message: String,
@@ -556,11 +576,10 @@ impl Session {
         }
 
         if let Some(updates) = &tui_updates {
-            let protocol = target_protocols
-                .get(&pingers[0].target)
-                .map(crate::cli::Protocol::name)
-                .unwrap_or("ICMP")
-                .to_string();
+            let protocol = tui_protocol_label(
+                pingers.iter().map(|pinger| &pinger.target),
+                &target_protocols,
+            );
             let addresses = stats
                 .iter()
                 .map(|entry| crate::utils::target_label(&entry._target, entry._address))
@@ -1760,5 +1779,23 @@ mod tests {
         assert_eq!(probe_limits(count, deadline, true), (None, None));
         assert_eq!(probe_limits(count, deadline, false), (count, deadline));
         assert_eq!(probe_limits(None, None, false), (None, None));
+    }
+
+    #[test]
+    fn tui_protocol_label_reports_mixed_targets() {
+        let targets = vec!["example.com".to_string(), "example.com:443".to_string()];
+        let protocols = HashMap::from([
+            ("example.com".to_string(), crate::cli::Protocol::Icmp),
+            (
+                "example.com:443".to_string(),
+                crate::cli::Protocol::Tcp(443),
+            ),
+        ]);
+
+        assert_eq!(
+            tui_protocol_label(targets.iter().take(1), &protocols),
+            "ICMP"
+        );
+        assert_eq!(tui_protocol_label(targets.iter(), &protocols), "MIXED");
     }
 }
