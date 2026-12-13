@@ -103,11 +103,7 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
         selected_position(state)
     };
     let mut selection = ListState::default().with_selected(selected);
-    let target_title = if state.sort_by_quality {
-        "Targets (sort by quality)"
-    } else {
-        "Targets (sort by input)"
-    };
+    let target_title = target_title(body[1].width, state.sort_by_quality);
     frame.render_stateful_widget(
         List::new(items).block(panel(target_title)).highlight_style(
             Style::default()
@@ -381,6 +377,25 @@ fn metric(value: Option<f64>) -> String {
     value
         .map(|value| format!("{value:.3} ms"))
         .unwrap_or_else(|| "-".into())
+}
+
+fn target_title(width: u16, sort_by_quality: bool) -> &'static str {
+    let (full, medium, compact) = if sort_by_quality {
+        (
+            "Targets (sort by quality)",
+            "Targets [QUALITY]",
+            "Sort: QUALITY",
+        )
+    } else {
+        ("Targets (sort by input)", "Targets [INPUT]", "Sort: INPUT")
+    };
+    if u16::try_from(full.width() + 4).is_ok_and(|needed| width >= needed) {
+        full
+    } else if u16::try_from(medium.width() + 4).is_ok_and(|needed| width >= needed) {
+        medium
+    } else {
+        compact
+    }
 }
 
 fn fit_stat_value(value: &str, width: usize) -> String {
@@ -825,6 +840,26 @@ mod tests {
         update_ping(&mut state, TuiEvent::ToggleSort);
         assert!(!state.sort_by_quality);
         assert_eq!(state.display_order, [0, 1]);
+    }
+
+    #[test]
+    fn target_title_keeps_the_sort_mode_visible_at_narrow_widths() {
+        assert_eq!(target_title(160, true), "Targets (sort by quality)");
+        assert_eq!(target_title(27, true), "Targets [QUALITY]");
+        assert_eq!(target_title(20, true), "Sort: QUALITY");
+
+        let mut state = state();
+        state.sort_by_quality = true;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("Targets [QUALITY]"), "{text}");
     }
 
     #[test]
