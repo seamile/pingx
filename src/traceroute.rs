@@ -505,7 +505,22 @@ mod platform {
         let mut terminal_error = None::<u8>;
         let mut direct_probes_sent = false;
         let mut last_active = 0usize;
-        let geo = updates.and_then(|_| GeoIpManager::new().ok());
+        let geo = if let Some(updates) = updates {
+            match GeoIpManager::new() {
+                Ok(geo) => Some(geo),
+                Err(_) => {
+                    updates
+                        .send(crate::tui::TuiEvent::Error(
+                            crate::geoip::missing_database_message().to_string(),
+                        ))
+                        .await
+                        .ok();
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         loop {
             let now = Instant::now();

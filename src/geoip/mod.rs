@@ -301,8 +301,12 @@ pub fn missing_database_note() -> String {
     format!(
         "{}\n{}",
         "Note:".bold().underline().yellow(),
-        "GeoIP database is unavailable; IP location info is omitted.\nRun `pingx --fetch-geo` to download the database and show locations."
+        missing_database_message()
     )
+}
+
+pub fn missing_database_message() -> &'static str {
+    "GeoIP database is unavailable; IP location info is omitted.\nRun `pingx --fetch-geo` to download the database and show locations."
 }
 
 #[derive(Serialize)]
@@ -448,6 +452,7 @@ mod tests {
         assert_eq!(note.lines().count(), 3);
         assert!(note.contains("Note:"));
         assert!(note.contains("--fetch-geo"));
+        assert!(missing_database_message().contains("location info is omitted"));
     }
 
     #[test]
