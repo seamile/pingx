@@ -68,8 +68,8 @@ pub(super) fn selected_position(state: &PingState) -> Option<usize> {
         .position(|&index| index == state.selected)
 }
 
-pub(super) fn quality_order(state: &PingState) -> Vec<usize> {
-    crate::ordering::quality_order(state.addresses.len(), |index| {
+pub(super) fn sort_order(state: &PingState, mode: crate::cli::SortMode) -> Vec<usize> {
+    crate::ordering::sort_order(mode, state.addresses.len(), |index| {
         let stats = state.stats.get(index).copied().unwrap_or_default();
         let loss = loss_percent(
             stats.received,
@@ -120,7 +120,7 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
         selected_position(state)
     };
     let mut selection = ListState::default().with_selected(selected);
-    let target_title = target_title(layout.targets.width, state.sort_by_quality);
+    let target_title = target_title(layout.targets.width, state.sort_mode);
     frame.render_stateful_widget(
         List::new(items).block(panel(target_title)).highlight_style(
             Style::default()
@@ -147,7 +147,7 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
     let mut shortcuts = vec![("↑/↓", "select target")];
     if state.addresses.len() > 1 {
         shortcuts.push(("a", "toggle all"));
-        shortcuts.push(("s", "toggle sort"));
+        shortcuts.push(("s", "cycle sort"));
     }
     shortcuts.push(("q/esc", "quit"));
     draw_footer(frame, layout.footer, &shortcuts);
@@ -387,15 +387,16 @@ fn metric(value: Option<f64>) -> String {
         .unwrap_or_else(|| "-".into())
 }
 
-fn target_title(width: u16, sort_by_quality: bool) -> &'static str {
-    let (full, medium, compact) = if sort_by_quality {
-        (
-            "Targets (sort by quality)",
-            "Targets [QUALITY]",
-            "Sort: QUALITY",
-        )
-    } else {
-        ("Targets (sort by input)", "Targets [INPUT]", "Sort: INPUT")
+fn target_title(width: u16, sort_mode: crate::cli::SortMode) -> &'static str {
+    let (full, medium, compact) = match sort_mode {
+        crate::cli::SortMode::Default => (
+            "Targets (default order)",
+            "Targets [DEFAULT]",
+            "Sort: DEFAULT",
+        ),
+        crate::cli::SortMode::Loss => ("Targets (sort by loss)", "Targets [LOSS]", "Sort: LOSS"),
+        crate::cli::SortMode::Avg => ("Targets (sort by avg)", "Targets [AVG]", "Sort: AVG"),
+        crate::cli::SortMode::Mdev => ("Targets (sort by mdev)", "Targets [MDEV]", "Sort: MDEV"),
     };
     if u16::try_from(full.width() + 4).is_ok_and(|needed| width >= needed) {
         full
@@ -591,7 +592,7 @@ mod tests {
                     "example.com (1.2.3.5)".into(),
                 ],
                 interval_secs: 1.0,
-                sort_by_quality: false,
+                sort_mode: crate::cli::SortMode::Default,
             },
         );
         state
@@ -771,7 +772,7 @@ mod tests {
     }
 
     #[test]
-    fn quality_order_uses_loss_then_avg_then_mdev() {
+    fn each_sort_mode_uses_its_own_precedence() {
         let mut state = state();
         state.addresses = ["slow", "lossy", "jittery", "fast"]
             .map(str::to_string)
@@ -803,11 +804,17 @@ mod tests {
             },
         ];
         state.settled = vec![10; 4];
-        assert_eq!(quality_order(&state), [3, 2, 0, 1]);
+        assert_eq!(
+            sort_order(&state, crate::cli::SortMode::Default),
+            [0, 1, 2, 3]
+        );
+        assert_eq!(sort_order(&state, crate::cli::SortMode::Loss), [3, 2, 0, 1]);
+        assert_eq!(sort_order(&state, crate::cli::SortMode::Avg), [3, 2, 1, 0]);
+        assert_eq!(sort_order(&state, crate::cli::SortMode::Mdev), [1, 0, 3, 2]);
     }
 
     #[test]
-    fn sort_shortcut_toggles_order_and_targets_title() {
+    fn sort_shortcut_cycles_order_and_targets_title() {
         let mut state = state();
         state.stats[0] = TuiPingStats {
             received: 1,
@@ -821,7 +828,7 @@ mod tests {
         };
         state.settled = vec![1, 1];
         update_ping(&mut state, TuiEvent::ToggleSort);
-        assert!(state.sort_by_quality);
+        assert_eq!(state.sort_mode, crate::cli::SortMode::Loss);
         assert_eq!(state.display_order, [1, 0]);
 
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(160, 50)).unwrap();
@@ -833,23 +840,33 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(text.contains("Targets (sort by quality)"));
-        assert!(text.contains("toggle sort"));
+        assert!(text.contains("Targets (sort by loss)"));
+        assert!(text.contains("cycle sort"));
 
         update_ping(&mut state, TuiEvent::ToggleSort);
-        assert!(!state.sort_by_quality);
+        assert_eq!(state.sort_mode, crate::cli::SortMode::Avg);
+        update_ping(&mut state, TuiEvent::ToggleSort);
+        assert_eq!(state.sort_mode, crate::cli::SortMode::Mdev);
+        update_ping(&mut state, TuiEvent::ToggleSort);
+        assert_eq!(state.sort_mode, crate::cli::SortMode::Default);
         assert_eq!(state.display_order, [0, 1]);
     }
 
     #[test]
     fn target_title_keeps_the_sort_mode_visible_at_narrow_widths() {
-        assert_eq!(target_title(160, true), "Targets (sort by quality)");
-        assert_eq!(target_title(27, true), "Targets [QUALITY]");
-        assert_eq!(target_title(20, true), "Sort: QUALITY");
+        assert_eq!(
+            target_title(160, crate::cli::SortMode::Loss),
+            "Targets (sort by loss)"
+        );
+        assert_eq!(
+            target_title(24, crate::cli::SortMode::Loss),
+            "Targets [LOSS]"
+        );
+        assert_eq!(target_title(17, crate::cli::SortMode::Loss), "Sort: LOSS");
 
         let mut state = state();
-        state.sort_by_quality = true;
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        state.sort_mode = crate::cli::SortMode::Loss;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(92, 30)).unwrap();
         terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
         let text: String = terminal
             .backend()
@@ -858,13 +875,13 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(text.contains("Targets [QUALITY]"), "{text}");
+        assert!(text.contains("Targets [LOSS]"), "{text}");
     }
 
     #[test]
-    fn quality_order_refreshes_on_the_one_second_tick() {
+    fn sort_order_refreshes_on_the_one_second_tick() {
         let mut state = state();
-        state.sort_by_quality = true;
+        state.sort_mode = crate::cli::SortMode::Loss;
         state.stats[0] = TuiPingStats {
             received: 1,
             avg_ms: Some(40.0),
@@ -938,7 +955,7 @@ mod tests {
                 protocol: "ICMP".into(),
                 addresses: vec!["example.com".into()],
                 interval_secs: 1.0,
-                sort_by_quality: false,
+                sort_mode: crate::cli::SortMode::Default,
             },
         );
         assert!(!state.show_all);
@@ -960,8 +977,8 @@ mod tests {
         assert!(text.contains("avg"));
         assert!(text.contains("loss"));
         assert!(!text.contains("toggle all"));
-        assert!(!text.contains("toggle sort"));
-        assert!(text.contains("Targets (sort by input)"));
+        assert!(!text.contains("cycle sort"));
+        assert!(text.contains("Targets (default order)"));
         assert!(!text.contains("Ctrl+C"));
     }
 

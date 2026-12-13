@@ -183,7 +183,7 @@ Each TCP probe sends one SYN and never retransmits it, so a single dropped packe
 
 Ping JSON has one target record containing an `addresses` array. Each address entry includes `ip`, `response_counts`, `local_failures`, `network_errors`, and the other per-address statistics. `response_counts` keeps open, closed, UDP reply, UDP Port Unreachable, ICMP, and HTTP outcomes separate instead of collapsing them into one final state. `mdev` is the population standard deviation of RTTs, matching common ping tools.
 
-With `-S` or `--sort`, final statistics are ordered by `loss`, then `avg`, then `mdev`, all ascending. Addresses with no successful RTT are compared last for `avg` and `mdev`. JSON keeps one record per target and sorts its `addresses` array; multiple target records follow the rank of their best address. Results with equal metrics keep their original order. The option affects only Ping; traceroute and GeoIP accept it but ignore it.
+`-S` or `--sort` selects the final statistics order with `default`, `loss`, `avg`, or `mdev`, for example `-S loss` or `--sort=avg`; the mode is required when the option is present, and omitting the option uses `default`. `default` keeps target input order. `loss` compares `loss`, then `avg`, then `mdev`. `avg` compares `avg`, then `loss`, then `mdev`. `mdev` compares `mdev`, then `avg`, then `loss`. All metrics sort ascending, and results that tie on all three metrics keep target input order. Addresses with no successful RTT are compared last for `avg` and `mdev`. JSON keeps one record per target and sorts its `addresses` array; multiple target records follow the rank of their best address. The option affects only Ping; traceroute and GeoIP accept it but ignore it.
 
 ### GeoIP Lookup
 
@@ -223,9 +223,9 @@ Traceroute JSON contains `target_name`, the resolved IP in `target`, `max_hops`,
 ### Common Options
 
 - `--tui` opens the interactive terminal interface. Set `tui = true` in `~/.config/pingx/config.toml` to enable it by default, or pass `--no-tui` to disable the configured setting for one run.
-- The Ping view shows a rolling 30-packet window with smooth latency curves and sequence-number ticks. It ignores `-c` and `-w`, so probing continues until you exit. With multiple probe addresses it starts with every curve visible and shows the `Packets` (`send/recv`) and `Rtt` (`max/min`) panels; use the arrow keys to inspect one address, where the `Stat` (`avg/loss`) and `Wave` (`jitter/mdev`) panels are added, and press `a` to toggle all curves. Press `s` to toggle Targets between `sort by input` and `sort by quality`. Quality sorting uses `loss`, then `avg`, then `mdev`, matching `-S`, and refreshes the displayed order once per second. The Targets title shows the active order. A single probe address uses its target view directly and does not respond to `a`, and its footer omits `s`. The four panels stay in one row when space allows and wrap into two rows when the available width is insufficient. Labels and values align to the left and right edges inside each panel. The interval appears in the title, with elapsed time on the right. Late replies outside the chart window still contribute to statistics. Domains show each resolved IP in parentheses, including domains with only one address.
+- The Ping view shows a rolling 30-packet window with smooth latency curves and sequence-number ticks. It ignores `-c` and `-w`, so probing continues until you exit. With multiple probe addresses it starts with every curve visible and shows the `Packets` (`send/recv`) and `Rtt` (`max/min`) panels; use the arrow keys to inspect one address, where the `Stat` (`avg/loss`) and `Wave` (`jitter/mdev`) panels are added, and press `a` to toggle all curves. Press `s` to cycle Targets through `default`, `loss`, `avg`, and `mdev` order, starting from the `--sort` mode. Each metric mode uses the same precedence as the CLI and refreshes the displayed order once per second. The Targets title shows the active order. A single probe address uses its target view directly and does not respond to `a`, and its footer omits `s`. The four panels stay in one row when space allows and wrap into two rows when the available width is insufficient. Labels and values align to the left and right edges inside each panel. The interval appears in the title, with elapsed time on the right. Late replies outside the chart window still contribute to statistics. Domains show each resolved IP in parentheses, including domains with only one address.
 - The traceroute map updates hop by hop using embedded Natural Earth 1:50m boundaries and stops at the hop that reaches the target. Routes within one country show the whole country; other routes fit the located nodes, including routes across the date line. Internal addresses stay in the hop table. All located IPs are marked, with the fastest located IP per hop forming the path and the target IP preferred in the final hop. Green `●` marks the start, yellow `●` intermediate nodes, and red `▲` the confirmed destination. A new moving dash starts every second and travels from the start to the destination. The selected hop blinks and emits same-colored ripple rings on the map. A reachable direct-probe destination after the hop limit appears as `?` in the table.
-- Both views use a muted blue theme, rounded borders, bold panel titles, and a centered visual 16:10 layout. Terminal pixel dimensions are preferred, with a 1:2 character aspect fallback. Use the arrow keys or mouse to select targets or scroll hops. In traceroute, clicking a map node selects the earliest matching Hops row when several nodes share a location. Selected Targets and Hops rows use reverse video. The interface remains open after probing. Press `q` or `Esc` to close. The macOS helper protocol is version 13; reinstall the helper with `pingx helper install` when upgrading from an older protocol.
+- Both views use a muted blue theme, rounded borders, bold panel titles, and a centered visual 16:10 layout. Terminal pixel dimensions are preferred, with a 1:2 character aspect fallback. Use the arrow keys or mouse to select targets or scroll hops. In traceroute, clicking a map node selects the earliest matching Hops row when several nodes share a location. Selected Targets and Hops rows use reverse video. The interface remains open after probing. Press `q` or `Esc` to close. The macOS helper protocol is version 14; reinstall the helper with `pingx helper install` when upgrading from an older protocol.
 - TUI errors appear in a top-right notification bar that dismisses automatically after five seconds.
 - JSON output takes precedence over TUI. A configured TUI automatically falls back to standard output for non-interactive terminals and quiet Ping runs.
 
@@ -241,7 +241,7 @@ Traceroute JSON contains `target_name`, the resolved IP in `target`, `max_hops`,
 - `HOST:PORT`: TCP target port, or UDP port when `-U` is set; use `[IPv6]:PORT` for IPv6.
 - `-I <IFACE>`: Bind DNS, probes, HTTP, and GeoIP downloads to a Unix network interface (e.g., `en0`, `eth0`, `utun1`); unavailable on Windows.
 - `-q`: Suppress per-probe output but keep the startup header and final statistics.
-- `-S` / `--sort`: Sort final Ping results by `loss`, then `avg`, then `mdev`, all ascending. In TUI mode this selects network-quality order initially, and `s` toggles it.
+- `-S` / `--sort <MODE>`: Sort final Ping results with `default`, `loss`, `avg`, or `mdev` precedence. The mode is required when the option is present, omitting the option uses `default`, and `s` cycles the TUI order.
 - `-D`: Prefix each Ping probe result with its print time, like Linux `ping -D`.
 - `--ts-fmt <FORMAT>`: Timestamp format used with `-D`: `unix` (default) or `iso`.
 - `--json`: Write JSON to stdout. `--json=FILE` writes it to `FILE` instead.
@@ -478,9 +478,9 @@ pingx -R example.com --json=route.json
 ### 常用参数
 
 - `--tui` 打开交互式终端界面。可在 `~/.config/pingx/config.toml` 设置 `tui = true` 作为默认值，或用 `--no-tui` 临时关闭配置中的 TUI。
-- Ping 界面按地址显示最近 30 个包的平滑延迟曲线，横轴使用探测序号。TUI 会忽略 `-c` 和 `-w`，探测持续到主动退出。参与探测的地址多于一个时，默认显示全部曲线，并展示 `Packets`（`send/recv`）和 `Rtt`（`max/min`）面板；方向键可查看单个地址，此时增加 `Stat`（`avg/loss`）和 `Wave`（`jitter/mdev`）面板，按 `a` 切换全部曲线。按 `s` 可在 `sort by input` 和 `sort by quality` 之间切换。网络质量排序依次比较 `loss`、`avg`、`mdev`，与 `-S` 规则一致，显示顺序每秒刷新一次。Targets 标题会显示当前排序方式。只有一个探测地址时直接显示该目标视图，不响应 `a`，底部也不显示 `s`。四个面板在空间充足时显示在一行，宽度不足时拆成两行。每个面板内的名称和数值分别按左右边界对齐。间隔参数显示在标题中，持续时间靠右显示。窗口外迟到的回包仍计入统计，域名会始终在括号中显示解析后的 IP，即使只有一个地址。
+- Ping 界面按地址显示最近 30 个包的平滑延迟曲线，横轴使用探测序号。TUI 会忽略 `-c` 和 `-w`，探测持续到主动退出。参与探测的地址多于一个时，默认显示全部曲线，并展示 `Packets`（`send/recv`）和 `Rtt`（`max/min`）面板；方向键可查看单个地址，此时增加 `Stat`（`avg/loss`）和 `Wave`（`jitter/mdev`）面板，按 `a` 切换全部曲线。按 `s` 会在 `default`、`loss`、`avg`、`mdev` 之间循环，初始顺序来自 `--sort`。各指标模式的优先级与 CLI 一致，显示顺序每秒刷新一次。Targets 标题会显示当前排序方式。只有一个探测地址时直接显示该目标视图，不响应 `a`，底部也不显示 `s`。四个面板在空间充足时显示在一行，宽度不足时拆成两行。每个面板内的名称和数值分别按左右边界对齐。间隔参数显示在标题中，持续时间靠右显示。窗口外迟到的回包仍计入统计，域名会始终在括号中显示解析后的 IP，即使只有一个地址。
 - traceroute 地图使用内置 Natural Earth 1:50m 国界数据逐跳更新，并在到达目标的跳数处停止。同国节点展示该国全貌，跨国节点按坐标范围取景，并处理国际日期变更线。内部地址保留在节点表中。全部可定位 IP 都标点，每跳平均延迟最低的可定位 IP 参与连线，最后一跳优先使用目标 IP。绿色 `●` 表示起点、黄色 `●` 表示中间节点、红色 `▲` 表示确认终点，每秒会从起点产生一条新的移动短划线，并沿路线流向终点，选中的节点会在地图上闪烁，并显示同色扩散波纹。超出跳数上限后的直连探测若收到目标响应，节点表以 `?` 展示终点。
-- 两种界面均使用英文、低饱和度蓝色主题、圆角框线、加粗面板标题和居中的视觉 16:10 布局。优先使用终端像素尺寸，无法获取时按字符宽高比 1:2 估算。可使用方向键或鼠标选择目标或滚动节点。traceroute 地图中若多个节点共享同一位置，点击该位置会选中 Hops 列表中最靠前的节点。选中的 Targets 和 Hops 行使用反色显示。探测完成后保留界面。按 `q` 或 `Esc` 关闭。macOS helper 协议升级至 13，从旧协议升级后需执行 `pingx helper install` 重新安装。
+- 两种界面均使用英文、低饱和度蓝色主题、圆角框线、加粗面板标题和居中的视觉 16:10 布局。优先使用终端像素尺寸，无法获取时按字符宽高比 1:2 估算。可使用方向键或鼠标选择目标或滚动节点。traceroute 地图中若多个节点共享同一位置，点击该位置会选中 Hops 列表中最靠前的节点。选中的 Targets 和 Hops 行使用反色显示。探测完成后保留界面。按 `q` 或 `Esc` 关闭。macOS helper 协议升级至 14，从旧协议升级后需执行 `pingx helper install` 重新安装。
 - TUI 错误会在右上角通知条中显示，并在五秒后自动消失。
 - JSON 输出优先于 TUI。配置默认启用的 TUI 在非交互终端及 Ping 静默模式下自动回退到普通输出。
 
@@ -496,14 +496,14 @@ pingx -R example.com --json=route.json
 - `HOST:PORT`：TCP 目标端口，或配合 `-U` 设置 UDP 端口；IPv6 使用 `[IPv6]:PORT`。
 - `-I <IFACE>`: 将 DNS、探测、HTTP 和 GeoIP 下载绑定到指定 Unix 网卡接口（如 `en0`、`eth0`、`utun1`）；Windows 不可用。
 - `-q`: 安静模式，不显示逐个包的结果，但仍显示启动标题和最终统计。
-- `-S` / `--sort`: 按 `loss`、`avg`、`mdev` 的优先级升序排列 Ping 最终结果。TUI 模式会初始使用网络质量排序，并可按 `s` 切换。
+- `-S` / `--sort <MODE>`: 按 `default`、`loss`、`avg`、`mdev` 选择 Ping 最终结果的排序优先级，写了该参数就必须给出模式，不写时使用 `default`。TUI 按 `s` 循环排序方式。
 - `-D`: 在每条 Ping 探测结果前显示输出时间，行为对应 Linux `ping -D`。
 - `--ts-fmt <FORMAT>`: 配合 `-D` 使用的时间格式，可选 `unix`（默认）或 `iso`。
 - `--json`: 将 JSON 写到标准输出；`--json=FILE` 改为写入 `FILE`。
 
 `-D` 默认输出 `[秒.微秒]`；`-D --ts-fmt iso` 输出 UTC 的 RFC 3339 时间 `YYYY-MM-DDTHH:MM:SS.ffffffZ`，固定六位小数。时间在准备输出结果行或 JSON 汇总记录时取得。每条 Ping JSON 目标记录在 `unix` 下包含微秒精度的数值型 `timestamp`，在 `iso` 下包含 UTC 的 RFC 3339 时间字符串；未指定 `-D` 时没有该字段。RTT 和发包间隔不受影响。
 
-使用 `-S` 或 `--sort` 时，最终统计按 `loss`、`avg`、`mdev` 的优先级依次升序排列。没有成功 RTT 的地址在 `avg` 和 `mdev` 比较时排在最后。JSON 保留每个目标的一条记录，并排序其 `addresses` 数组；多个目标按各自最佳地址的排名排序。指标完全相同时保持原有顺序。该参数只影响 Ping；路由追踪和 GeoIP 接受参数但不生效。
+`-S` 或 `--sort` 通过 `default`、`loss`、`avg` 或 `mdev` 选择最终统计的排序方式，例如 `-S loss` 或 `--sort=avg`；写了该参数就必须给出模式，不写时使用 `default`。`default` 保持 target 参数传入顺序。`loss` 依次比较 `loss`、`avg`、`mdev`，`avg` 依次比较 `avg`、`loss`、`mdev`，`mdev` 依次比较 `mdev`、`avg`、`loss`。所有指标均为升序，三个指标都相同时保持 target 参数传入顺序。没有成功 RTT 的地址在 `avg` 和 `mdev` 比较时排在最后。JSON 保留每个目标的一条记录，并排序其 `addresses` 数组；多个目标按各自最佳地址的排名排序。该参数只影响 Ping；路由追踪和 GeoIP 接受参数但不生效。
 
 ### 退出码
 

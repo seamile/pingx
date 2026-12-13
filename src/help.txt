@@ -19,7 +19,7 @@ Ping Options:
   -D                        Prefix each probe result with its print time
       --ts-fmt <FORMAT>     Timestamp format for -D: unix or iso [default: unix]
   -q                        Show only startup information and final statistics
-  -S, --sort                Sort final results by loss, avg, then mdev
+  -S, --sort <MODE>         Sort order: default, loss, avg, or mdev [default: default]
   -H, --http                Use HTTP probes
       --header <HEADER>     Add an HTTP header; may be repeated
   -T, --tcp                 Use TCP SYN probes [default port: 80]

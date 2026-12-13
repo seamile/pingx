@@ -1,4 +1,4 @@
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use std::time::Duration;
 
 pub use crate::probe::{Protocol, ProtocolMode, TargetSpec};
@@ -21,6 +21,29 @@ pub enum TimestampFormat {
     #[default]
     Unix,
     Iso,
+}
+
+#[derive(
+    ValueEnum, serde::Deserialize, serde::Serialize, Debug, Clone, Copy, Default, PartialEq, Eq,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum SortMode {
+    #[default]
+    Default,
+    Loss,
+    Avg,
+    Mdev,
+}
+
+impl SortMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Default => Self::Loss,
+            Self::Loss => Self::Avg,
+            Self::Avg => Self::Mdev,
+            Self::Mdev => Self::Default,
+        }
+    }
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -80,9 +103,16 @@ pub struct Cli {
     #[arg(short = 'q', help_heading = "Ping Options")]
     pub quiet: bool,
 
-    /// Sort final results by loss, average RTT, then mean deviation, ascending.
-    #[arg(short = 'S', long = "sort", help_heading = "Ping Options")]
-    pub sort: bool,
+    /// Sort final results by MODE: default, loss, avg, or mdev.
+    #[arg(
+        short = 'S',
+        long = "sort",
+        value_enum,
+        value_name = "MODE",
+        default_value = "default",
+        help_heading = "Ping Options"
+    )]
+    pub sort: SortMode,
 
     /// Prefix each probe result with its print time.
     #[arg(short = 'D', help_heading = "Ping Options")]
@@ -289,16 +319,27 @@ mod tests {
     }
 
     #[test]
-    fn sort_accepts_short_and_long_flags() {
-        assert!(!parse(&["example.com"]).unwrap().sort);
-        assert!(parse(&["-S", "example.com"]).unwrap().sort);
-        assert!(parse(&["--sort", "example.com"]).unwrap().sort);
-        assert!(parse(&["-S", "-q", "--json", "example.com"]).unwrap().sort);
-        assert!(
-            parse(&["--sort", "--json=result.json", "example.com"])
-                .unwrap()
-                .sort
+    fn sort_requires_a_mode_and_accepts_space_or_equals() {
+        assert_eq!(parse(&["example.com"]).unwrap().sort, SortMode::Default);
+        assert_eq!(
+            parse(&["-S", "loss", "example.com"]).unwrap().sort,
+            SortMode::Loss
         );
+        assert_eq!(
+            parse(&["--sort", "avg", "example.com"]).unwrap().sort,
+            SortMode::Avg
+        );
+        assert_eq!(
+            parse(&["-S=mdev", "example.com"]).unwrap().sort,
+            SortMode::Mdev
+        );
+        assert_eq!(
+            parse(&["--sort=default", "example.com"]).unwrap().sort,
+            SortMode::Default
+        );
+        assert!(parse(&["-S", "example.com"]).is_err());
+        assert!(parse(&["--sort"]).is_err());
+        assert!(parse(&["--sort=quality", "example.com"]).is_err());
     }
 
     #[test]

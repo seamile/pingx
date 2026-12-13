@@ -590,7 +590,7 @@ impl Session {
                     protocol,
                     addresses,
                     interval_secs: self.cli.interval.as_secs_f64(),
-                    sort_by_quality: self.cli.sort,
+                    sort_mode: self.cli.sort,
                 })
                 .await
                 .ok();
@@ -1081,12 +1081,8 @@ fn unique_targets(targets: &[String]) -> Vec<&str> {
         .collect()
 }
 
-fn address_order(stats: &[models::PingStats], sort: bool) -> Vec<usize> {
-    if sort {
-        crate::ordering::quality_order(stats.len(), |index| sort_metrics(&stats[index]))
-    } else {
-        (0..stats.len()).collect()
-    }
+fn address_order(stats: &[models::PingStats], sort: crate::cli::SortMode) -> Vec<usize> {
+    crate::ordering::sort_order(sort, stats.len(), |index| sort_metrics(&stats[index]))
 }
 
 fn ordered_targets<'a>(pingers: &'a [ScheduledPinger], order: &[usize]) -> Vec<&'a str> {
@@ -1631,8 +1627,14 @@ mod tests {
             stats_with_rtts("192.0.2.5", 2, &[9, 11]),
         ];
 
-        assert_eq!(address_order(&stats, false), [0, 1, 2, 3, 4]);
-        assert_eq!(address_order(&stats, true), [4, 3, 1, 2, 0]);
+        assert_eq!(
+            address_order(&stats, crate::cli::SortMode::Default),
+            [0, 1, 2, 3, 4]
+        );
+        assert_eq!(
+            address_order(&stats, crate::cli::SortMode::Loss),
+            [4, 3, 1, 2, 0]
+        );
     }
 
     #[test]
@@ -1643,7 +1645,7 @@ mod tests {
             stats_with_rtts("192.0.2.3", 1, &[0]),
         ];
 
-        assert_eq!(address_order(&stats, true), [2, 0, 1]);
+        assert_eq!(address_order(&stats, crate::cli::SortMode::Loss), [2, 0, 1]);
     }
 
     #[test]
@@ -1653,7 +1655,7 @@ mod tests {
             stats_with_rtt_durations("192.0.2.2", 1, [Duration::from_nanos(1_000_100)]),
         ];
 
-        assert_eq!(address_order(&stats, true), [1, 0]);
+        assert_eq!(address_order(&stats, crate::cli::SortMode::Loss), [1, 0]);
     }
 
     #[test]
@@ -1664,7 +1666,7 @@ mod tests {
             models::PingStats::new("192.0.2.3".to_string(), "192.0.2.3".parse().unwrap()),
         ];
 
-        assert_eq!(address_order(&stats, true), [1, 2, 0]);
+        assert_eq!(address_order(&stats, crate::cli::SortMode::Loss), [1, 2, 0]);
     }
 
     #[tokio::test]
@@ -1722,7 +1724,7 @@ mod tests {
                 target: target.to_string(),
                 pinger: Arc::new(TestPinger),
             });
-        let order = address_order(&stats, true);
+        let order = address_order(&stats, crate::cli::SortMode::Loss);
         let targets = ordered_targets(&pingers, &order);
         let addresses = order
             .iter()

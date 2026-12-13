@@ -349,7 +349,7 @@ mod tests {
         assert!(matches!(
             event,
             TuiEvent::PingSetup {
-                sort_by_quality: false,
+                sort_mode: crate::cli::SortMode::Default,
                 ..
             }
         ));
@@ -364,7 +364,7 @@ pub enum TuiEvent {
         addresses: Vec<String>,
         interval_secs: f64,
         #[serde(default)]
-        sort_by_quality: bool,
+        sort_mode: crate::cli::SortMode,
     },
     PingSent {
         index: usize,
@@ -444,7 +444,7 @@ struct PingState {
     selected: usize,
     show_all: bool,
     display_order: Vec<usize>,
-    sort_by_quality: bool,
+    sort_mode: crate::cli::SortMode,
     interval_secs: f64,
     status: String,
     started_at: Option<Instant>,
@@ -574,7 +574,7 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
             protocol,
             addresses,
             interval_secs,
-            sort_by_quality,
+            sort_mode,
         } => {
             state.protocol = protocol;
             state.samples = vec![BTreeMap::new(); addresses.len()];
@@ -585,7 +585,7 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
             state.selected = 0;
             state.show_all = state.addresses.len() > 1;
             state.display_order = (0..state.addresses.len()).collect();
-            state.sort_by_quality = sort_by_quality;
+            state.sort_mode = sort_mode;
             refresh_ping_order(state);
             state.interval_secs = interval_secs;
             state.status = "Probing".to_string();
@@ -655,13 +655,13 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
         }
         TuiEvent::ToggleSort => {
             if state.addresses.len() > 1 {
-                state.sort_by_quality = !state.sort_by_quality;
+                state.sort_mode = state.sort_mode.next();
                 refresh_ping_order(state);
             }
         }
         TuiEvent::Tick => {
-            if state.sort_by_quality {
-                state.display_order = ping::quality_order(state);
+            if state.sort_mode != crate::cli::SortMode::Default {
+                state.display_order = ping::sort_order(state, state.sort_mode);
             }
         }
         TuiEvent::Finished(error) => {
@@ -682,11 +682,7 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
 }
 
 fn refresh_ping_order(state: &mut PingState) {
-    state.display_order = if state.sort_by_quality {
-        ping::quality_order(state)
-    } else {
-        (0..state.addresses.len()).collect()
-    };
+    state.display_order = ping::sort_order(state, state.sort_mode);
 }
 
 fn record_sample(state: &mut PingState, index: usize, sequence: u64, rtt: Option<f64>) {

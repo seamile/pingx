@@ -105,7 +105,7 @@ mod macos {
     const STATE_DIR: &str = "/Library/Application Support/PingX";
     const STATE_PATH: &str = "/Library/Application Support/PingX/helper.json";
     const SOCKET_PATH: &str = "/var/run/pingx-helper.sock";
-    const PROTOCOL_VERSION: u16 = 13;
+    const PROTOCOL_VERSION: u16 = 14;
     const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
     const MAX_REQUEST: usize = 1024 * 1024;
     const MAX_RESPONSE: usize = 4 * 1024 * 1024;
@@ -176,7 +176,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
         size: usize,
         quiet: bool,
         #[serde(default)]
-        sort: bool,
+        sort: crate::cli::SortMode,
         timestamp: bool,
         #[serde(default)]
         timestamp_format: Option<crate::cli::TimestampFormat>,
@@ -458,7 +458,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 ttl: 64,
                 size: self.size,
                 quiet: false,
-                sort: false,
+                sort: crate::cli::SortMode::Default,
                 timestamp: false,
                 timestamp_format: None,
                 interface: self.interface.clone(),
@@ -1688,7 +1688,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 ttl: 64,
                 size: 56,
                 quiet: false,
-                sort: false,
+                sort: crate::cli::SortMode::Default,
                 timestamp: false,
                 timestamp_format: None,
                 interface: None,
@@ -1730,7 +1730,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 ttl: 64,
                 size: Some(56),
                 quiet: false,
-                sort: false,
+                sort: crate::cli::SortMode::Default,
                 timestamp: false,
                 timestamp_format: None,
                 interface: None,
@@ -2050,13 +2050,13 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
         fn helper_request_preserves_sort_option() {
             let mut cli = cli_with_targets(&["127.0.0.1:1"]);
             cli.tcp = true;
-            cli.sort = true;
+            cli.sort = crate::cli::SortMode::Mdev;
 
             let Operation::Ping(ping) = operation_from_cli(&cli).unwrap().unwrap() else {
                 panic!("expected ping operation")
             };
-            assert!(ping.sort);
-            assert!(ping.to_cli().sort);
+            assert_eq!(ping.sort, crate::cli::SortMode::Mdev);
+            assert_eq!(ping.to_cli().sort, crate::cli::SortMode::Mdev);
         }
 
         #[test]
