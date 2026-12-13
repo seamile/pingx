@@ -11,6 +11,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph};
 use ratatui::{Frame, Terminal};
 use std::collections::BTreeMap;
 use std::io::{self, Stdout};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -421,7 +422,20 @@ struct TuiLoopState<'a, S> {
     frame_interval: Duration,
 }
 
-struct TerminalGuard;
+type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync + 'static>;
+
+struct TerminalGuard {
+    previous_panic_hook: Arc<Mutex<Option<PanicHook>>>,
+}
+
+fn restore_terminal() {
+    let _ = crossterm::execute!(
+        io::stdout(),
+        DisableMouseCapture,
+        crossterm::terminal::LeaveAlternateScreen
+    );
+    let _ = crossterm::terminal::disable_raw_mode();
+}
 
 impl TerminalGuard {
     fn enter() -> Result<(Self, TuiTerminal)> {
@@ -439,21 +453,35 @@ impl TerminalGuard {
             let _ = crossterm::terminal::disable_raw_mode();
             return Err(error).context("enter alternate terminal screen with mouse capture");
         }
-        let guard = Self;
         let terminal =
             Terminal::new(CrosstermBackend::new(io::stdout())).context("initialize terminal UI")?;
+        let previous_panic_hook = Arc::new(Mutex::new(Some(std::panic::take_hook())));
+        let hook = Arc::clone(&previous_panic_hook);
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal();
+            let previous = hook.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(previous) = previous.as_ref() {
+                previous(info);
+            }
+        }));
+        let guard = Self {
+            previous_panic_hook,
+        };
         Ok((guard, terminal))
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let _ = crossterm::terminal::disable_raw_mode();
-        let _ = crossterm::execute!(
-            io::stdout(),
-            DisableMouseCapture,
-            crossterm::terminal::LeaveAlternateScreen
-        );
+        restore_terminal();
+        let previous = self
+            .previous_panic_hook
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(previous) = previous {
+            std::panic::set_hook(previous);
+        }
     }
 }
 

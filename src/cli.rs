@@ -252,7 +252,12 @@ fn parse_duration(arg: &str) -> Result<Duration, String> {
     if !seconds.is_finite() || seconds <= 0.0 {
         return Err("duration must be a finite, positive number".to_string());
     }
-    Ok(Duration::from_secs_f64(seconds))
+    let duration = Duration::try_from_secs_f64(seconds)
+        .map_err(|error| format!("duration is out of range: {error}"))?;
+    if duration.is_zero() {
+        return Err("duration must be at least one nanosecond".to_string());
+    }
+    Ok(duration)
 }
 
 #[cfg(test)]
@@ -509,7 +514,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_durations() {
-        for value in ["nan", "inf", "0", "-1", "-inf"] {
+        for value in ["nan", "inf", "0", "-1", "-inf", "1e-10", "1e300"] {
             assert!(parse(&["-W", value, "127.0.0.1"]).is_err());
         }
     }
