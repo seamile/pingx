@@ -39,6 +39,41 @@ struct TraceLayout {
     footer: Rect,
 }
 
+pub(super) struct MapViewCache {
+    locations: Vec<(f64, f64, Option<String>)>,
+    size: Rect,
+    cell_ratio_bits: u64,
+    view: map::View,
+}
+
+fn cached_map_view(
+    locations: &[(f64, f64, &TuiTraceNode)],
+    size: Rect,
+    cell_ratio: f64,
+    cache: &std::cell::RefCell<Option<MapViewCache>>,
+) -> map::View {
+    let keys = locations
+        .iter()
+        .map(|(longitude, latitude, node)| (*longitude, *latitude, node.country.clone()))
+        .collect::<Vec<_>>();
+    let mut cache = cache.borrow_mut();
+    if let Some(cached) = cache.as_ref()
+        && cached.locations == keys
+        && cached.size == size
+        && cached.cell_ratio_bits == cell_ratio.to_bits()
+    {
+        return cached.view;
+    }
+    let view = map::view(locations, size, cell_ratio);
+    *cache = Some(MapViewCache {
+        locations: keys,
+        size,
+        cell_ratio_bits: cell_ratio.to_bits(),
+        view,
+    });
+    view
+}
+
 fn trace_layout(area: Rect) -> TraceLayout {
     let area = viewport(area);
     let sections = Layout::vertical([
@@ -173,7 +208,7 @@ fn draw_map(frame: &mut Frame, state: &TraceState, area: ratatui::layout::Rect) 
         .filter_map(|node| Some((node.longitude?, node.latitude?, node)))
         .collect();
     let cell = cell_dimensions();
-    let view = map::view(&locations, inner, cell.0 / cell.1);
+    let view = cached_map_view(&locations, inner, cell.0 / cell.1, &state.map_view_cache);
     let route = trace_route(state);
     map::draw_base(frame, inner, view, &state.map_cache);
     let selected = selected_node(state);
@@ -517,7 +552,7 @@ pub(super) fn hit_test(state: &TraceState, area: Rect, column: u16, row: u16) ->
         .filter_map(|node| Some((node.longitude?, node.latitude?, node)))
         .collect();
     let cell = cell_dimensions();
-    let view = map::view(&locations, map, cell.0 / cell.1);
+    let view = cached_map_view(&locations, map, cell.0 / cell.1, &state.map_view_cache);
     let clicked = (column - map.x, row - map.y);
     let mut selected = 0;
     for hop in &state.hops {
@@ -915,6 +950,28 @@ mod tests {
                 .any(|cell| cell.symbol() == "▲" && cell.fg == DESTINATION)
         );
         assert!(!buffer.content().iter().any(|cell| cell.symbol() == "●"));
+    }
+
+    #[test]
+    fn map_view_is_cached_until_locations_or_size_change() {
+        let first = node("192.0.2.1", 1.0, Some(30.0), Some(110.0), false);
+        let second = node("192.0.2.2", 2.0, Some(40.0), Some(120.0), false);
+        let locations = [(110.0, 30.0, &first), (120.0, 40.0, &second)];
+        let cache = std::cell::RefCell::new(None);
+        let area = Rect::new(0, 0, 100, 30);
+        let first_view = cached_map_view(&locations, area, 0.5, &cache);
+        assert_eq!(cached_map_view(&locations, area, 0.5, &cache), first_view);
+
+        let sentinel = map::View {
+            x: [-10.0, 10.0],
+            y: [-5.0, 5.0],
+        };
+        cache.borrow_mut().as_mut().unwrap().view = sentinel;
+        assert_eq!(cached_map_view(&locations, area, 0.5, &cache), sentinel);
+        assert_ne!(
+            cached_map_view(&locations, Rect::new(0, 0, 80, 20), 0.5, &cache),
+            sentinel
+        );
     }
 
     #[test]

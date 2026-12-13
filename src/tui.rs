@@ -458,6 +458,7 @@ struct TraceState {
     hops: Vec<TuiTraceHop>,
     endpoint: Option<TuiTraceNode>,
     map_cache: std::cell::RefCell<Option<map::MapCache>>,
+    map_view_cache: std::cell::RefCell<Option<trace::MapViewCache>>,
     notifications: Notifications,
 }
 
