@@ -105,7 +105,7 @@ mod macos {
     const STATE_DIR: &str = "/Library/Application Support/PingX";
     const STATE_PATH: &str = "/Library/Application Support/PingX/helper.json";
     const SOCKET_PATH: &str = "/var/run/pingx-helper.sock";
-    const PROTOCOL_VERSION: u16 = 14;
+    const PROTOCOL_VERSION: u16 = 15;
     const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
     const MAX_REQUEST: usize = 1024 * 1024;
     const MAX_RESPONSE: usize = 4 * 1024 * 1024;
@@ -225,11 +225,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
         };
         validate_operation(&operation)?;
         ensure_helper_ready().await?;
-        let json_path = cli
-            .json
-            .as_ref()
-            .and_then(|value| value.as_ref())
-            .map(PathBuf::from);
+        let json_path = operation_json_path(&operation);
         let code = run_client(operation, json_path).await?;
         Ok(Some(code))
     }
@@ -243,6 +239,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 .targets
                 .first()
                 .ok_or_else(|| anyhow::anyhow!("traceroute requires a target"))?;
+            let output = cli.output.unwrap_or_default();
             return Ok(Some(Operation::Trace(TraceOperation {
                 target: target.clone(),
                 size: cli.size,
@@ -253,9 +250,9 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 tcp: cli.tcp,
                 udp: cli.udp,
                 max_hops: cli.max_hops,
-                json: cli.json.is_some(),
-                json_file: cli.json.as_ref().is_some_and(Option::is_some),
-                tui: cli.tui,
+                json: output == crate::cli::OutputMode::Json,
+                json_file: output == crate::cli::OutputMode::Json,
+                tui: output == crate::cli::OutputMode::Tui,
             })));
         }
 
@@ -277,6 +274,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
             !has_http,
             "HTTP and privileged probes cannot be combined in one helper request; run them separately"
         );
+        let output = cli.output.unwrap_or_default();
         Ok(Some(Operation::Ping(PingOperation {
             targets: cli.targets.clone(),
             count: cli.count,
@@ -294,9 +292,9 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
             ipv6: cli.ipv6,
             tcp: cli.tcp,
             udp: cli.udp,
-            json: cli.json.is_some(),
-            json_file: cli.json.as_ref().is_some_and(Option::is_some),
-            tui: cli.tui,
+            json: output == crate::cli::OutputMode::Json,
+            json_file: output == crate::cli::OutputMode::Json,
+            tui: output == crate::cli::OutputMode::Tui,
             color: colored::control::SHOULD_COLORIZE.should_colorize(),
         })))
     }
@@ -437,10 +435,13 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 headers: Vec::new(),
                 geo: false,
                 fetch_geo: false,
-                // The root worker must never write to a caller-selected path.
-                json: self.json.then_some(None),
-                tui: self.tui,
-                no_tui: false,
+                output: Some(if self.json {
+                    crate::cli::OutputMode::Json
+                } else if self.tui {
+                    crate::cli::OutputMode::Tui
+                } else {
+                    crate::cli::OutputMode::Text
+                }),
                 traceroute: false,
                 max_hops: crate::cli::DEFAULT_TRACEROUTE_MAX_HOPS,
             }
@@ -470,10 +471,13 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 headers: Vec::new(),
                 geo: false,
                 fetch_geo: false,
-                // The root worker must never write to a caller-selected path.
-                json: self.json.then_some(None),
-                tui: self.tui,
-                no_tui: false,
+                output: Some(if self.json {
+                    crate::cli::OutputMode::Json
+                } else if self.tui {
+                    crate::cli::OutputMode::Tui
+                } else {
+                    crate::cli::OutputMode::Text
+                }),
                 traceroute: true,
                 max_hops: self.max_hops,
             }
@@ -709,13 +713,12 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                             if !interrupted {
                                 preserve_tui_exit_error(code, last_stderr.as_deref())?;
                             }
-                            if code == 0 && json_file_requested
+                            if code == 0
+                                && json_file_requested
+                                && !json_data.trim().is_empty()
                                 && let Some(path) = json_path.as_ref()
                             {
-                                crate::session::write_json_file(
-                                    path.to_str().context("JSON path is not valid UTF-8")?,
-                                    json_data.as_bytes(),
-                                )?;
+                                crate::session::write_json_file(path, json_data.as_bytes())?;
                             }
                             return Ok(if interrupted { 130 } else { code });
                         }
@@ -741,13 +744,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
         if let Operation::Ping(PingOperation { color, .. }) = &operation {
             colored::control::set_override(*color);
         }
-        let json_only = matches!(
-            &operation,
-            Operation::Ping(PingOperation {
-                json_file: true,
-                ..
-            })
-        );
+        let json_only = worker_returns_ping_json_on_stdout(&operation);
         let CliWithMode {
             cli: mut parsed,
             traceroute,
@@ -765,7 +762,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
             parsed.quiet = true;
         }
         crate::utils::set_bind_interface(parsed.interface.clone());
-        if parsed.tui {
+        if parsed.output.unwrap_or_default() == crate::cli::OutputMode::Tui {
             if traceroute {
                 crate::traceroute::TraceSession::new(parsed)
                     .run_tui_worker()
@@ -1234,6 +1231,27 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
         match operation {
             Operation::Ping(ping) => ping.json_file,
             Operation::Trace(trace) => trace.json_file,
+        }
+    }
+
+    /// The root worker never writes files: every JSON Ping request returns its data on stdout.
+    fn worker_returns_ping_json_on_stdout(operation: &Operation) -> bool {
+        matches!(operation, Operation::Ping(PingOperation { json: true, .. }))
+    }
+
+    fn operation_json_path(operation: &Operation) -> Option<PathBuf> {
+        match operation {
+            Operation::Ping(ping) if ping.json_file => Some(crate::session::automatic_json_path(
+                crate::session::JsonOutputKind::Ping,
+                &ping.targets,
+            )),
+            Operation::Trace(trace) if trace.json_file => {
+                Some(crate::session::automatic_json_path(
+                    crate::session::JsonOutputKind::Traceroute,
+                    std::slice::from_ref(&trace.target),
+                ))
+            }
+            Operation::Ping(_) | Operation::Trace(_) => None,
         }
     }
 
@@ -1742,9 +1760,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 headers: Vec::new(),
                 geo: false,
                 fetch_geo: false,
-                json: None,
-                tui: false,
-                no_tui: false,
+                output: None,
                 traceroute: false,
                 max_hops: crate::cli::DEFAULT_TRACEROUTE_MAX_HOPS,
             }
@@ -2043,7 +2059,57 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
         #[test]
         fn worker_json_output_cannot_choose_a_file_path() {
             let cli = ping_operation().to_cli();
-            assert_eq!(cli.json, Some(None));
+            assert_eq!(cli.output, Some(crate::cli::OutputMode::Json));
+        }
+
+        #[test]
+        fn worker_returns_every_json_ping_request_on_stdout() {
+            for (json, json_file, expected) in [
+                (true, true, true),
+                (true, false, true),
+                (false, false, false),
+            ] {
+                let mut ping = ping_operation();
+                ping.json = json;
+                ping.json_file = json_file;
+                let operation = Operation::Ping(ping);
+                assert!(validate_operation(&operation).is_ok());
+                assert_eq!(worker_returns_ping_json_on_stdout(&operation), expected);
+            }
+
+            let mut trace = trace_operation(true, true);
+            trace.json = true;
+            assert!(!worker_returns_ping_json_on_stdout(&Operation::Trace(
+                trace
+            )));
+        }
+
+        #[test]
+        fn output_modes_map_to_helper_protocol_fields_and_automatic_paths() {
+            for (mode, json, json_file, tui) in [
+                (crate::cli::OutputMode::Tui, false, false, true),
+                (crate::cli::OutputMode::Text, false, false, false),
+                (crate::cli::OutputMode::Json, true, true, false),
+            ] {
+                let mut cli = cli_with_targets(&["127.0.0.1:1"]);
+                cli.tcp = true;
+                cli.output = Some(mode);
+                let operation = operation_from_cli(&cli).unwrap().unwrap();
+                let Operation::Ping(ping) = &operation else {
+                    panic!("expected ping operation")
+                };
+                assert_eq!(
+                    (ping.json, ping.json_file, ping.tui),
+                    (json, json_file, tui)
+                );
+                assert_eq!(
+                    operation_json_path(&operation),
+                    json_file.then(|| crate::session::automatic_json_path(
+                        crate::session::JsonOutputKind::Ping,
+                        &ping.targets,
+                    ))
+                );
+            }
         }
 
         #[test]
@@ -2067,7 +2133,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 Operation::Ping(_) => unreachable!(),
             };
             assert!(cli.traceroute);
-            assert_eq!(cli.json, Some(None));
+            assert_eq!(cli.output, Some(crate::cli::OutputMode::Json));
             assert!(operation_requests_json_file(&operation));
             assert!(!uses_trace_data_response(&operation));
         }

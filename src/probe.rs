@@ -112,6 +112,19 @@ fn http_target(input: &str) -> Result<(String, Protocol)> {
     Ok((host, Protocol::Http(normalized)))
 }
 
+/// Host of an HTTP(S) URL target without brackets, or `None` when the target is not a URL.
+pub(crate) fn url_host(input: &str) -> Option<String> {
+    if !is_http_target(input) {
+        return None;
+    }
+    let (host, _) = http_target(input).ok()?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(&host);
+    Some(host.to_string())
+}
+
 fn is_http_target(input: &str) -> bool {
     input
         .get(..7)
@@ -246,5 +259,23 @@ mod tests {
     #[test]
     fn rejects_http_traceroute() {
         assert!(TargetSpec::parse("https://example.com", ProtocolMode::Auto, true).is_err());
+    }
+
+    #[test]
+    fn url_targets_expose_only_their_host() {
+        assert_eq!(
+            url_host("https://example.com/a:b?c").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            url_host("http://example.com:8080/path").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            url_host("http://[2001:db8::1]:8080/").as_deref(),
+            Some("2001:db8::1")
+        );
+        assert_eq!(url_host("example.com:443"), None);
+        assert_eq!(url_host("example.com/path"), None);
     }
 }

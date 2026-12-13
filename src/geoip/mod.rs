@@ -319,6 +319,29 @@ pub struct GeoRecord {
     pub longitude: f32,
 }
 
+/// One location field as shown to users: blank and `-` become `-`.
+pub fn location_part(value: &str) -> &str {
+    let value = value.trim();
+    if value.is_empty() || value == "-" {
+        "-"
+    } else {
+        value
+    }
+}
+
+/// `city, region, country` label, or `None` when the record has no usable field.
+pub fn location_label(record: &GeoRecord) -> Option<String> {
+    let parts = [
+        location_part(&record.city),
+        location_part(&record.region),
+        location_part(&record.country),
+    ];
+    parts
+        .iter()
+        .any(|part| *part != "-")
+        .then(|| parts.join(", "))
+}
+
 fn prompt_for_token() -> Result<String> {
     print!("Enter your Download Token: ");
     io::stdout().flush()?;
@@ -453,6 +476,31 @@ mod tests {
         assert!(note.contains("Note:"));
         assert!(note.contains("--fetch-geo"));
         assert!(missing_database_message().contains("location info is omitted"));
+    }
+
+    #[test]
+    fn location_parts_and_labels_normalize_missing_values() {
+        let record = |city: &str, region: &str, country: &str| GeoRecord {
+            ip: "192.0.2.1".parse().unwrap(),
+            country: country.to_string(),
+            region: region.to_string(),
+            city: city.to_string(),
+            latitude: 0.0,
+            longitude: 0.0,
+        };
+
+        assert_eq!(location_part(""), "-");
+        assert_eq!(location_part(" - "), "-");
+        assert_eq!(location_part("Tokyo"), "Tokyo");
+        assert_eq!(
+            location_label(&record("Guangzhou", "Guangdong", "China")).as_deref(),
+            Some("Guangzhou, Guangdong, China")
+        );
+        assert_eq!(
+            location_label(&record("Guangzhou", "", " - ")).as_deref(),
+            Some("Guangzhou, -, -")
+        );
+        assert_eq!(location_label(&record("", "-", " ")), None);
     }
 
     #[test]

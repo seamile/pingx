@@ -202,33 +202,32 @@ pingx --fetch-geo
 Export results in structured JSON format. Ping serializes one input target as an object and multiple input targets as an array, while resolved addresses are nested in each target record's `addresses` array. GeoIP serializes one result as an object and multiple results as an array. Traceroute emits one object only after the target is reached.
 
 ```shell
-# Print JSON to stdout
-pingx 1.1.1.1 --json
+# Write Ping JSON to the current directory
+pingx 1.1.1.1 -o json
 
-# Write JSON to file
-pingx 1.1.1.1 8.8.8.8 -c 5 --json=result.json
+# Multi-target Ping JSON
+pingx 1.1.1.1 8.8.8.8 -c 5 -o json
 
 # JSON for GeoIP
-pingx -g 8.8.8.8 --json
+pingx -g 8.8.8.8 -o json
 
 # JSON for a successful traceroute
-pingx -R example.com --json
-pingx -R example.com --json=route.json
+pingx -R example.com -o json
 ```
 
-`--json` writes to stdout. To write a file, attach it to the option with `--json=FILE`; a separate argument such as `--json FILE` is treated as another target. Writing to a file does not suppress the normal startup and progress output.
+`-o json` writes `PingX-P-{target}.json` for Ping, `PingX-R-{target}.json` for traceroute, and `PingX-G-{target}.json` for GeoIP in the current directory. For an HTTP(S) URL target, `{target}` is only the URL host, without port, path, query, fragment, or IPv6 brackets. Ping and GeoIP add `+N` after the first target when there are additional unique targets. Characters outside ASCII letters, digits, `.`, `-`, and `_` are replaced with `_`. Existing files with the same name are replaced. JSON mode does not print normal startup, probe, or summary output to stdout; errors still go to stderr.
 
 Traceroute JSON contains `target_name`, the resolved IP in `target`, `max_hops`, total IP packet `size`, and `rows`. Each row contains `ttl` and `nodes`; each node contains `ip`, the average `rtt_ns`, and an optional ICMP error code. If the target is not reached, PingX prints the error and does not create or replace the output file.
 
 ### Common Options
 
-- `--tui` opens the interactive terminal interface. Set `tui = true` in `~/.config/pingx/config.toml` to enable it by default, or pass `--no-tui` to disable the configured setting for one run.
+- `-o` / `--output` selects `tui`, `text`, or `json`, in that order of documented behavior. The default is `tui`. Set `output = "text"` or another mode in `~/.config/pingx/config.toml` to change the default. A command-line `-o` overrides the configuration file. `text` is the original non-TUI output.
 - The Ping view shows a rolling 30-packet window with smooth latency curves and sequence-number ticks. It ignores `-c` and `-w`, so probing continues until you exit. With multiple probe addresses it starts with every curve visible and shows the `Packets` (`send/recv`) and `Rtt` (`max/min`) panels; use the arrow keys to inspect one address, where the `Stat` (`avg/loss`) and `Wave` (`jitter/mdev`) panels are added, and press `a` to toggle all curves. Press `s` to cycle Targets through `default`, `loss`, `avg`, and `mdev` order, starting from the `--sort` mode. Each metric mode uses the same precedence as the CLI and refreshes the displayed order once per second. The Targets title shows the active order. A single probe address uses its target view directly and does not respond to `a`, and its footer omits `s`. The four panels stay in one row when space allows and wrap into two rows when the available width is insufficient. Labels and values align to the left and right edges inside each panel. The interval appears in the title, with elapsed time on the right. Late replies outside the chart window still contribute to statistics. Domains show each resolved IP in parentheses, including domains with only one address.
 - When one Ping address is selected, the chart's top-right corner shows its city, region, and country from the local GeoIP database. Missing fields appear as `-`, and no usable database record appears as `unknown location`.
 - The traceroute map updates hop by hop using embedded Natural Earth 1:50m boundaries and stops at the hop that reaches the target. Routes within one country show the whole country; other routes fit the located nodes, including routes across the date line. Internal addresses stay in the hop table. All located IPs are marked, with the fastest located IP per hop forming the path and the target IP preferred in the final hop. Green `●` marks the start, yellow `●` intermediate nodes, and red `▲` the confirmed destination. A new moving dash starts every second and travels from the start to the destination. The selected hop blinks and emits same-colored ripple rings on the map. A reachable direct-probe destination after the hop limit appears as `?` in the table.
-- Both views use a muted blue theme, rounded borders, bold panel titles, and a centered visual 16:10 layout. Terminal pixel dimensions are preferred, with a 1:2 character aspect fallback. Use the arrow keys or mouse to select targets or scroll hops. In traceroute, clicking a map node selects the earliest matching Hops row when several nodes share a location. Selected Targets and Hops rows use reverse video. The interface remains open after probing. Press `q` or `Esc` to close. The macOS helper protocol is version 14; reinstall the helper with `pingx helper install` when upgrading from an older protocol.
+- Both views use a muted blue theme, rounded borders, bold panel titles, and a centered visual 16:10 layout. Terminal pixel dimensions are preferred, with a 1:2 character aspect fallback. Use the arrow keys or mouse to select targets or scroll hops. In traceroute, clicking a map node selects the earliest matching Hops row when several nodes share a location. Selected Targets and Hops rows use reverse video. The interface remains open after probing. Press `q` or `Esc` to close. The macOS helper protocol is version 15; reinstall the helper with `pingx helper install` when upgrading from an older protocol.
 - TUI errors appear in a top-right notification bar that dismisses automatically after five seconds.
-- JSON output takes precedence over TUI. A configured TUI automatically falls back to standard output for non-interactive terminals and quiet Ping runs.
+- TUI automatically falls back to text for non-interactive terminals, quiet Ping, and GeoIP lookup. GeoIP lookup does not yet have a TUI.
 
 - `-c <COUNT>`: Stop after sending count packets to each resolved ICMP/TCP/UDP address.
 - `-i <INTERVAL>`: Wait interval seconds between sending each packet (default 1.0s).
@@ -245,7 +244,7 @@ Traceroute JSON contains `target_name`, the resolved IP in `target`, `max_hops`,
 - `-S` / `--sort <MODE>`: Sort final Ping results with `default`, `loss`, `avg`, or `mdev` precedence. The mode is required when the option is present, omitting the option uses `default`, and `s` cycles the TUI order.
 - `-D`: Prefix each Ping probe result with its print time, like Linux `ping -D`.
 - `--ts-fmt <FORMAT>`: Timestamp format used with `-D`: `unix` (default) or `iso`.
-- `--json`: Write JSON to stdout. `--json=FILE` writes it to `FILE` instead.
+- `-o <MODE>` / `--output <MODE>`: Select `tui`, `text`, or `json`; JSON writes the automatically named result file described above.
 
 `-D` prints `[seconds.microseconds]` by default. `-D --ts-fmt iso` prints UTC RFC 3339 `YYYY-MM-DDTHH:MM:SS.ffffffZ` with six fractional digits. The timestamp is captured when the result line or JSON summary record is prepared for output. Each Ping JSON target record includes a microsecond-precision numeric `timestamp` with `unix` or a UTC RFC 3339 string with `iso`; the field is absent without `-D`. RTT and interval timing are unchanged.
 
@@ -458,33 +457,32 @@ pingx --fetch-geo
 将结果以结构化的 JSON 格式输出。Ping 只有一个输入目标时输出对象 `{...}`，有多个输入目标时输出列表 `[{...}, ...]`，解析地址统计嵌套在每条目标的 `addresses` 数组中。GeoIP 只有一个结果时输出对象，有多个结果时输出列表。路由追踪只在到达目标后输出一个对象。
 
 ```shell
-# 打印 JSON 到屏幕
-pingx 1.1.1.1 --json
+# 在当前目录写入 Ping JSON
+pingx 1.1.1.1 -o json
 
-# 保存 JSON 到文件
-pingx 1.1.1.1 8.8.8.8 -c 5 --json=result.json
+# 多目标 Ping JSON
+pingx 1.1.1.1 8.8.8.8 -c 5 -o json
 
 # GeoIP 模式输出 JSON
-pingx -g 8.8.8.8 --json
+pingx -g 8.8.8.8 -o json
 
 # 成功完成路由追踪后输出 JSON
-pingx -R example.com --json
-pingx -R example.com --json=route.json
+pingx -R example.com -o json
 ```
 
-`--json` 会将 JSON 写到标准输出。要写入文件，必须用 `--json=FILE` 把文件名附着在参数上；如果写成 `--json FILE`，`FILE` 会被当作另一个目标。写入文件不会关闭正常的启动信息和进度输出。
+`-o json` 会在当前目录写入 `PingX-P-{target}.json`（Ping）、`PingX-R-{target}.json`（路由追踪）或 `PingX-G-{target}.json`（GeoIP）。目标是 HTTP(S) URL 时，`{target}` 只取 URL 的 host，不含端口、路径、查询、片段和 IPv6 方括号。Ping 和 GeoIP 有多个去重目标时，会在首个目标后追加 `+N`。除 ASCII 字母、数字、`.`、`-` 和 `_` 以外的字符会替换为 `_`。同名文件会被覆盖。JSON 模式不向标准输出打印普通启动、探测或统计信息，错误仍写入标准错误。
 
 路由追踪 JSON 包含 `target_name`、解析后的目标 IP `target`、`max_hops`、IP 报文总长度 `size` 和 `rows`。每个 `row` 包含 `ttl` 和 `nodes`；每个 `node` 包含 `ip`、平均 `rtt_ns` 和可选的 ICMP 错误码。未到达目标时仅输出错误，不会创建或覆盖结果文件。
 
 ### 常用参数
 
-- `--tui` 打开交互式终端界面。可在 `~/.config/pingx/config.toml` 设置 `tui = true` 作为默认值，或用 `--no-tui` 临时关闭配置中的 TUI。
+- `-o` / `--output` 选择 `tui`、`text` 或 `json`，默认 `tui`。可在 `~/.config/pingx/config.toml` 设置 `output = "text"` 或其他模式来修改默认值。命令行 `-o` 优先于配置文件。`text` 对应原来的非 TUI 输出。
 - Ping 界面按地址显示最近 30 个包的平滑延迟曲线，横轴使用探测序号。TUI 会忽略 `-c` 和 `-w`，探测持续到主动退出。参与探测的地址多于一个时，默认显示全部曲线，并展示 `Packets`（`send/recv`）和 `Rtt`（`max/min`）面板；方向键可查看单个地址，此时增加 `Stat`（`avg/loss`）和 `Wave`（`jitter/mdev`）面板，按 `a` 切换全部曲线。按 `s` 会在 `default`、`loss`、`avg`、`mdev` 之间循环，初始顺序来自 `--sort`。各指标模式的优先级与 CLI 一致，显示顺序每秒刷新一次。Targets 标题会显示当前排序方式。只有一个探测地址时直接显示该目标视图，不响应 `a`，底部也不显示 `s`。四个面板在空间充足时显示在一行，宽度不足时拆成两行。每个面板内的名称和数值分别按左右边界对齐。间隔参数显示在标题中，持续时间靠右显示。窗口外迟到的回包仍计入统计，域名会始终在括号中显示解析后的 IP，即使只有一个地址。
 - Ping 选中单个地址时，波形图右上角显示本地 GeoIP 数据库中的 `城市, 地区, 国家`。缺失字段显示为 `-`，没有可用数据库记录时显示 `unknown location`。
 - traceroute 地图使用内置 Natural Earth 1:50m 国界数据逐跳更新，并在到达目标的跳数处停止。同国节点展示该国全貌，跨国节点按坐标范围取景，并处理国际日期变更线。内部地址保留在节点表中。全部可定位 IP 都标点，每跳平均延迟最低的可定位 IP 参与连线，最后一跳优先使用目标 IP。绿色 `●` 表示起点、黄色 `●` 表示中间节点、红色 `▲` 表示确认终点，每秒会从起点产生一条新的移动短划线，并沿路线流向终点，选中的节点会在地图上闪烁，并显示同色扩散波纹。超出跳数上限后的直连探测若收到目标响应，节点表以 `?` 展示终点。
-- 两种界面均使用英文、低饱和度蓝色主题、圆角框线、加粗面板标题和居中的视觉 16:10 布局。优先使用终端像素尺寸，无法获取时按字符宽高比 1:2 估算。可使用方向键或鼠标选择目标或滚动节点。traceroute 地图中若多个节点共享同一位置，点击该位置会选中 Hops 列表中最靠前的节点。选中的 Targets 和 Hops 行使用反色显示。探测完成后保留界面。按 `q` 或 `Esc` 关闭。macOS helper 协议升级至 14，从旧协议升级后需执行 `pingx helper install` 重新安装。
+- 两种界面均使用英文、低饱和度蓝色主题、圆角框线、加粗面板标题和居中的视觉 16:10 布局。优先使用终端像素尺寸，无法获取时按字符宽高比 1:2 估算。可使用方向键或鼠标选择目标或滚动节点。traceroute 地图中若多个节点共享同一位置，点击该位置会选中 Hops 列表中最靠前的节点。选中的 Targets 和 Hops 行使用反色显示。探测完成后保留界面。按 `q` 或 `Esc` 关闭。macOS helper 协议升级至 15，从旧协议升级后需执行 `pingx helper install` 重新安装。
 - TUI 错误会在右上角通知条中显示，并在五秒后自动消失。
-- JSON 输出优先于 TUI。配置默认启用的 TUI 在非交互终端及 Ping 静默模式下自动回退到普通输出。
+- TUI 在非交互终端、Ping 静默模式和 GeoIP 查询时自动回退到文本输出。GeoIP 当前还没有 TUI。
 
 - `-c <COUNT>`: 向每个解析到的 ICMP/TCP/UDP 地址发送指定数量的数据包。
 - `-i <INTERVAL>`: 发包间隔（秒），默认 1.0 秒。
@@ -501,7 +499,7 @@ pingx -R example.com --json=route.json
 - `-S` / `--sort <MODE>`: 按 `default`、`loss`、`avg`、`mdev` 选择 Ping 最终结果的排序优先级，写了该参数就必须给出模式，不写时使用 `default`。TUI 按 `s` 循环排序方式。
 - `-D`: 在每条 Ping 探测结果前显示输出时间，行为对应 Linux `ping -D`。
 - `--ts-fmt <FORMAT>`: 配合 `-D` 使用的时间格式，可选 `unix`（默认）或 `iso`。
-- `--json`: 将 JSON 写到标准输出；`--json=FILE` 改为写入 `FILE`。
+- `-o <MODE>` / `--output <MODE>`: 选择 `tui`、`text` 或 `json`；JSON 会写入上文所述自动命名的结果文件。
 
 `-D` 默认输出 `[秒.微秒]`；`-D --ts-fmt iso` 输出 UTC 的 RFC 3339 时间 `YYYY-MM-DDTHH:MM:SS.ffffffZ`，固定六位小数。时间在准备输出结果行或 JSON 汇总记录时取得。每条 Ping JSON 目标记录在 `unix` 下包含微秒精度的数值型 `timestamp`，在 `iso` 下包含 UTC 的 RFC 3339 时间字符串；未指定 `-D` 时没有该字段。RTT 和发包间隔不受影响。
 

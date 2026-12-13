@@ -1,6 +1,8 @@
 use serde_json::Value;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -8,23 +10,43 @@ use tokio::process::Command;
 use tokio::sync::oneshot;
 
 const CHILD_TIMEOUT: Duration = Duration::from_secs(5);
+static TEST_DIR_ID: AtomicUsize = AtomicUsize::new(0);
 
-fn ping_command() -> Command {
+fn ping_command() -> (Command, PathBuf) {
+    let directory = std::env::temp_dir().join(format!(
+        "pingx-cli-{}-{}",
+        std::process::id(),
+        TEST_DIR_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir(&directory).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_pingx"));
     command
-        .args(["-H", "--json", "-c", "10", "-i", "0.01", "-W", "2"])
+        .current_dir(&directory)
+        .args(["-H", "-o", "json", "-c", "10", "-i", "0.01", "-W", "2"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    command
+    (command, directory)
 }
 
-fn parse_ping_json(output: &Output) -> Value {
+fn parse_ping_json(output: &Output, directory: &Path) -> Value {
     assert!(
         output.status.success(),
         "pingx failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+    assert!(
+        output.stdout.is_empty(),
+        "JSON mode wrote to stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let paths = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("json"))
+        .collect::<Vec<_>>();
+    assert_eq!(paths.len(), 1, "expected one JSON file: {paths:?}");
+    serde_json::from_slice(&std::fs::read(&paths[0]).unwrap()).unwrap_or_else(|error| {
         panic!(
             "invalid JSON output: {error}\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&output.stdout),
@@ -87,15 +109,16 @@ async fn run_command(command: &mut Command) -> Output {
 async fn deadline_counts_an_inflight_probe_as_sent() {
     let (addr, _accepted) = silent_http_server().await;
     let url = format!("http://{addr}/");
-    let mut command = ping_command();
+    let (mut command, directory) = ping_command();
     command.args(["-w", "0.1", url.as_str()]);
 
     let output = run_command(&mut command).await;
-    let json = parse_ping_json(&output);
+    let json = parse_ping_json(&output, &directory);
 
     assert!(json["addresses"][0]["sent"].as_u64().unwrap() >= 1);
     assert_eq!(json["addresses"][0]["received"].as_u64(), Some(0));
     assert_eq!(json["addresses"][0]["loss"].as_f64(), Some(100.0));
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[cfg(unix)]
@@ -103,7 +126,7 @@ async fn deadline_counts_an_inflight_probe_as_sent() {
 async fn ctrl_c_counts_an_inflight_probe_as_sent() {
     let (addr, accepted) = silent_http_server().await;
     let url = format!("http://{addr}/");
-    let mut command = ping_command();
+    let (mut command, directory) = ping_command();
     command.arg(url.as_str());
     let child = command.spawn().unwrap();
     let pid = child.id().unwrap();
@@ -124,40 +147,42 @@ async fn ctrl_c_counts_an_inflight_probe_as_sent() {
             panic!("pingx did not exit after SIGINT");
         }
     };
-    let json = parse_ping_json(&output);
+    let json = parse_ping_json(&output, &directory);
 
     assert!(json["addresses"][0]["sent"].as_u64().unwrap() >= 1);
     assert_eq!(json["addresses"][0]["received"].as_u64(), Some(0));
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[tokio::test]
 async fn duplicate_targets_produce_one_json_result() {
     let addr = responding_http_server(200).await;
     let url = format!("http://{addr}/");
-    let mut command = ping_command();
+    let (mut command, directory) = ping_command();
     command.args(["-c", "1", url.as_str(), url.as_str()]);
 
     let output = run_command(&mut command).await;
-    let json = parse_ping_json(&output);
+    let json = parse_ping_json(&output, &directory);
 
     assert!(json.is_object());
     assert_eq!(json["target"].as_str(), Some(url.as_str()));
     assert_eq!(json["addresses"].as_array().unwrap().len(), 1);
     assert_eq!(json["addresses"][0]["sent"].as_u64(), Some(1));
     assert_eq!(json["addresses"][0]["received"].as_u64(), Some(1));
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[tokio::test]
 async fn count_is_applied_per_target_when_targets_exceed_probe_limit() {
     let addr = responding_http_server(200).await;
-    let mut command = ping_command();
+    let (mut command, directory) = ping_command();
     command.args(["-c", "1"]);
     for index in 0..70 {
         command.arg(format!("http://{addr}/{index}"));
     }
 
     let output = run_command(&mut command).await;
-    let json = parse_ping_json(&output);
+    let json = parse_ping_json(&output, &directory);
     let results = json
         .as_array()
         .expect("multiple targets should use JSON array");
@@ -167,4 +192,5 @@ async fn count_is_applied_per_target_when_targets_exceed_probe_limit() {
         result["addresses"][0]["sent"].as_u64() == Some(1)
             && result["addresses"][0]["received"].as_u64() == Some(1)
     }));
+    std::fs::remove_dir_all(directory).unwrap();
 }

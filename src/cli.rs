@@ -7,6 +7,17 @@ pub const DEFAULT_PING_SIZE: usize = 56;
 pub const DEFAULT_TRACEROUTE_MAX_HOPS: u8 = 32;
 
 #[derive(
+    ValueEnum, serde::Deserialize, serde::Serialize, Debug, Clone, Copy, Default, PartialEq, Eq,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputMode {
+    #[default]
+    Tui,
+    Text,
+    Json,
+}
+
+#[derive(
     clap::ValueEnum,
     serde::Deserialize,
     serde::Serialize,
@@ -199,23 +210,15 @@ pub struct Cli {
     #[arg(long = "fetch-geo", group = "mode", help_heading = "Geo Options")]
     pub fetch_geo: bool,
 
-    /// Output results as JSON to stdout, or to FILE with --json=FILE.
+    /// Select output mode: tui, text, or json.
     #[arg(
-        long = "json",
-        num_args = 0..=1,
-        value_name = "FILE",
-        require_equals = true,
+        short = 'o',
+        long = "output",
+        value_enum,
+        value_name = "MODE",
         help_heading = "Common Options"
     )]
-    pub json: Option<Option<String>>,
-
-    /// Open the interactive terminal interface.
-    #[arg(long, conflicts_with = "no_tui", help_heading = "Common Options")]
-    pub tui: bool,
-
-    /// Disable the interactive terminal interface configured in config.toml.
-    #[arg(long, help_heading = "Common Options")]
-    pub no_tui: bool,
+    pub output: Option<OutputMode>,
 
     /// Trace the route to a single IPv4, IPv6, or domain target.
     #[arg(
@@ -402,23 +405,30 @@ mod tests {
     }
 
     #[test]
-    fn traceroute_accepts_json_output() {
-        let cli = parse(&["-R", "example.com", "--json"]).unwrap();
-        assert_eq!(cli.json, Some(None));
-
-        let cli = parse(&["-R", "example.com", "--json=route.json"]).unwrap();
-        assert_eq!(cli.json, Some(Some("route.json".to_string())));
+    fn output_accepts_all_supported_modes() {
+        assert_eq!(
+            parse(&["-o", "tui", "example.com"]).unwrap().output,
+            Some(OutputMode::Tui)
+        );
+        assert_eq!(
+            parse(&["--output", "text", "example.com"]).unwrap().output,
+            Some(OutputMode::Text)
+        );
+        assert_eq!(
+            parse(&["--output=json", "example.com"]).unwrap().output,
+            Some(OutputMode::Json)
+        );
     }
 
     #[test]
-    fn json_without_file_does_not_consume_targets() {
-        let cli = parse(&["--json", "192.0.2.1", "192.0.2.2"]).unwrap();
-        assert_eq!(cli.json, Some(None));
+    fn output_value_does_not_consume_targets() {
+        let cli = parse(&["-o", "json", "192.0.2.1", "192.0.2.2"]).unwrap();
+        assert_eq!(cli.output, Some(OutputMode::Json));
         assert_eq!(cli.targets, ["192.0.2.1", "192.0.2.2"]);
-
-        let cli = parse(&["--json=result.json", "192.0.2.1"]).unwrap();
-        assert_eq!(cli.json, Some(Some("result.json".to_string())));
-        assert_eq!(cli.targets, ["192.0.2.1"]);
+        assert!(parse(&["--output", "xml", "192.0.2.1"]).is_err());
+        assert!(parse(&["--json", "192.0.2.1"]).is_err());
+        assert!(parse(&["--tui", "192.0.2.1"]).is_err());
+        assert!(parse(&["--no-tui", "192.0.2.1"]).is_err());
     }
 
     #[test]
@@ -514,7 +524,7 @@ mod tests {
                 ping,
                 vec![
                     "-c", "-i", "-w", "-t", "-D", "--ts-fmt", "-q", "-H", "--header", "-T", "-U",
-                    "-4", "-6", "-I", "-s", "-W", "--json",
+                    "-4", "-6", "-I", "-s", "-W", "-o", "--output",
                 ],
             ),
             (
@@ -529,10 +539,11 @@ mod tests {
                     "-I",
                     "-s",
                     "-W",
-                    "--json",
+                    "-o",
+                    "--output",
                 ],
             ),
-            (geo, vec!["-g", "--fetch-geo", "-I", "--json"]),
+            (geo, vec!["-g", "--fetch-geo", "-I", "-o", "--output"]),
         ] {
             let mut remaining = section;
             for flag in flags {

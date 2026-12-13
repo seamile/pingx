@@ -8,6 +8,7 @@ use colored::*;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::signal;
@@ -234,6 +235,59 @@ pub enum JsonTimestamp {
     Iso(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JsonOutputKind {
+    Ping,
+    Traceroute,
+    GeoIp,
+}
+
+impl JsonOutputKind {
+    fn prefix(self) -> char {
+        match self {
+            Self::Ping => 'P',
+            Self::Traceroute => 'R',
+            Self::GeoIp => 'G',
+        }
+    }
+}
+
+pub(crate) fn automatic_json_path(kind: JsonOutputKind, targets: &[String]) -> PathBuf {
+    let targets = unique_targets(targets);
+    let first = targets.first().copied().unwrap_or("target");
+    let remaining = targets.len().saturating_sub(1);
+    let suffix = if remaining == 0 {
+        String::new()
+    } else {
+        format!("+{remaining}")
+    };
+    let url_host = crate::probe::url_host(first);
+    PathBuf::from(format!(
+        "PingX-{}-{}{}.json",
+        kind.prefix(),
+        sanitize_filename_component(url_host.as_deref().unwrap_or(first)),
+        suffix
+    ))
+}
+
+fn sanitize_filename_component(target: &str) -> String {
+    let sanitized: String = target
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "target".to_string()
+    } else {
+        sanitized
+    }
+}
+
 fn loss_percent(stats: &models::PingStats) -> f64 {
     if stats.transmitted > 0 {
         100.0 * (1.0 - stats.received as f64 / stats.transmitted as f64)
@@ -381,7 +435,7 @@ impl Session {
 
     pub async fn run(&self) -> Result<()> {
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        self.run_impl(true, None, cancel_rx).await?;
+        self.run_impl(true, None, cancel_rx, false).await?;
         drop(cancel_tx);
         Ok(())
     }
@@ -391,8 +445,11 @@ impl Session {
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let cancelled = cancel_tx.clone();
         let session = Self::new(self.cli.clone());
-        let task =
-            tokio::spawn(async move { session.run_impl(false, Some(update_tx), cancel_rx).await });
+        let task = tokio::spawn(async move {
+            session
+                .run_impl(false, Some(update_tx), cancel_rx, false)
+                .await
+        });
         crate::tui::run_ping(update_rx, task, cancel_tx).await?;
         Ok(*cancelled.borrow())
     }
@@ -403,8 +460,11 @@ impl Session {
         let (update_tx, mut update_rx) = tokio::sync::mpsc::channel(128);
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let session = Self::new(self.cli.clone());
-        let task =
-            tokio::spawn(async move { session.run_impl(false, Some(update_tx), cancel_rx).await });
+        let task = tokio::spawn(async move {
+            session
+                .run_impl(false, Some(update_tx), cancel_rx, false)
+                .await
+        });
         while let Some(event) = update_rx.recv().await {
             println!("{}", serde_json::to_string(&event)?);
             std::io::stdout().flush()?;
@@ -416,7 +476,7 @@ impl Session {
     #[cfg(target_os = "macos")]
     pub async fn run_json_only(&self) -> Result<()> {
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        self.run_impl(false, None, cancel_rx).await
+        self.run_impl(false, None, cancel_rx, true).await
     }
 
     async fn run_impl(
@@ -424,11 +484,18 @@ impl Session {
         show_headers: bool,
         tui_updates: Option<tokio::sync::mpsc::Sender<crate::tui::TuiEvent>>,
         mut cancel: tokio::sync::watch::Receiver<bool>,
+        json_to_stdout: bool,
     ) -> Result<()> {
         let targets = unique_targets(&self.cli.targets);
         let multi_target = targets.len() > 1;
         let quiet = self.cli.quiet;
-        let json_stdout = matches!(self.cli.json.as_ref(), Some(None));
+        let output_mode = if json_to_stdout {
+            crate::cli::OutputMode::Json
+        } else {
+            self.cli.output.unwrap_or_default()
+        };
+        let text_output = output_mode == crate::cli::OutputMode::Text;
+        let json_output = output_mode == crate::cli::OutputMode::Json;
 
         let headers = crate::utils::parse_headers(&self.cli.headers)?;
 
@@ -525,7 +592,7 @@ impl Session {
                             target_addr,
                         ));
 
-                        if show_headers && !json_stdout && tui_updates.is_none() {
+                        if show_headers && text_output && tui_updates.is_none() {
                             Self::print_header(
                                 target_string,
                                 target_addr,
@@ -590,9 +657,7 @@ impl Session {
                 .map(|entry| {
                     geo.as_ref()
                         .and_then(|manager| manager.lookup(entry._address))
-                        .and_then(|record| {
-                            Self::location_label(&record.city, &record.region, &record.country)
-                        })
+                        .and_then(|record| crate::geoip::location_label(&record))
                 })
                 .collect();
             updates
@@ -691,7 +756,7 @@ impl Session {
                                     stats: stats[index].tui_stats(),
                                 }).await.ok();
                             }
-                            if !quiet && !json_stdout && tui_updates.is_none() {
+                            if !quiet && text_output && tui_updates.is_none() {
                                 let protocol = target_protocols
                                     .get(&result.target)
                                     .unwrap_or(&crate::cli::Protocol::Icmp);
@@ -728,7 +793,7 @@ impl Session {
         }
 
         // JSON Output Logic
-        if let Some(json_arg) = &self.cli.json {
+        if json_output {
             let mut json_results = Vec::new();
             let json_targets = ordered_targets(&pingers, &address_order);
 
@@ -762,10 +827,11 @@ impl Session {
 
             let json_output = serialize_json_results(&json_results, multi_target);
 
-            if let Some(path) = json_arg {
-                write_json_file(path, json_output.as_bytes())?;
+            if json_to_stdout {
+                println!("{json_output}");
             } else {
-                println!("{}", json_output);
+                let path = automatic_json_path(JsonOutputKind::Ping, &self.cli.targets);
+                write_json_file(&path, json_output.as_bytes())?;
             }
 
             return Ok(());
@@ -1007,21 +1073,6 @@ impl Session {
         }
     }
 
-    fn location_label(city: &str, region: &str, country: &str) -> Option<String> {
-        let parts = [city, region, country].map(|value| {
-            let value = value.trim();
-            if value.is_empty() || value == "-" {
-                "-".to_string()
-            } else {
-                value.to_string()
-            }
-        });
-        parts
-            .iter()
-            .any(|part| part != "-")
-            .then(|| parts.join(", "))
-    }
-
     fn styled_label(target: &str, country: Option<&str>, address: std::net::IpAddr) -> String {
         let label = match country {
             Some(code) => format!("[{}] {}", code, target),
@@ -1078,15 +1129,15 @@ impl Session {
     }
 }
 
-pub(crate) fn write_json_file(path: &str, data: &[u8]) -> Result<()> {
+pub(crate) fn write_json_file(path: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
 
     let mut file = std::fs::File::create(path)
-        .map_err(|error| anyhow::anyhow!("write JSON to {path}: {error}"))?;
+        .map_err(|error| anyhow::anyhow!("write JSON to {}: {error}", path.display()))?;
     file.write_all(data)
-        .map_err(|error| anyhow::anyhow!("write JSON to {path}: {error}"))?;
+        .map_err(|error| anyhow::anyhow!("write JSON to {}: {error}", path.display()))?;
     file.sync_all()
-        .map_err(|error| anyhow::anyhow!("flush JSON to {path}: {error}"))?;
+        .map_err(|error| anyhow::anyhow!("flush JSON to {}: {error}", path.display()))?;
     Ok(())
 }
 
@@ -1257,19 +1308,6 @@ mod tests {
     }
 
     #[test]
-    fn tui_location_label_formats_available_and_missing_parts() {
-        assert_eq!(
-            Session::location_label("Guangzhou", "Guangdong", "China"),
-            Some("Guangzhou, Guangdong, China".to_string())
-        );
-        assert_eq!(
-            Session::location_label("Guangzhou", "", " - "),
-            Some("Guangzhou, -, -".to_string())
-        );
-        assert_eq!(Session::location_label("", "-", " "), None);
-    }
-
-    #[test]
     fn report_title_prefixes_country_code_and_domain_address() {
         let address = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
         assert_eq!(
@@ -1296,7 +1334,7 @@ mod tests {
             "pingx-missing-json-directory-{}/result.json",
             std::process::id()
         ));
-        assert!(write_json_file(path.to_str().unwrap(), b"{}").is_err());
+        assert!(write_json_file(&path, b"{}").is_err());
     }
 
     #[test]
@@ -1371,7 +1409,7 @@ mod tests {
     fn json_file_output_is_synced_to_disk() {
         let path =
             std::env::temp_dir().join(format!("pingx-json-sync-{}.json", std::process::id()));
-        write_json_file(path.to_str().unwrap(), b"{\"ok\":true}").unwrap();
+        write_json_file(&path, b"{\"ok\":true}").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"{\"ok\":true}");
         std::fs::remove_file(path).unwrap();
     }
@@ -1611,6 +1649,69 @@ mod tests {
         assert_eq!(
             unique_targets(&targets),
             ["first.example", "second.example"]
+        );
+    }
+
+    #[test]
+    fn automatic_json_paths_follow_output_kind_and_targets() {
+        let targets = vec!["example.com".to_string()];
+        assert_eq!(
+            automatic_json_path(JsonOutputKind::Ping, &targets),
+            PathBuf::from("PingX-P-example.com.json")
+        );
+        assert_eq!(
+            automatic_json_path(JsonOutputKind::Traceroute, &targets),
+            PathBuf::from("PingX-R-example.com.json")
+        );
+        assert_eq!(
+            automatic_json_path(JsonOutputKind::GeoIp, &targets),
+            PathBuf::from("PingX-G-example.com.json")
+        );
+    }
+
+    #[test]
+    fn automatic_json_paths_count_unique_targets_and_sanitize_names() {
+        let targets = vec![
+            "https://example.com/a:b?c".to_string(),
+            "[2001:db8::1]:443".to_string(),
+            "https://example.com/a:b?c".to_string(),
+        ];
+        assert_eq!(
+            automatic_json_path(JsonOutputKind::Ping, &targets),
+            PathBuf::from("PingX-P-example.com+1.json")
+        );
+
+        assert_eq!(
+            automatic_json_path(JsonOutputKind::Ping, &[]),
+            PathBuf::from("PingX-P-target.json")
+        );
+        assert_eq!(
+            automatic_json_path(JsonOutputKind::Ping, &["".to_string()]),
+            PathBuf::from("PingX-P-target.json")
+        );
+    }
+
+    #[test]
+    fn automatic_json_paths_use_only_the_host_of_url_targets() {
+        for (target, expected) in [
+            ("https://example.com", "PingX-P-example.com.json"),
+            (
+                "https://example.com:8443/a/b?c=d#e",
+                "PingX-P-example.com.json",
+            ),
+            ("HTTP://Example.com/path", "PingX-P-example.com.json"),
+            ("http://[2001:db8::1]:8080/", "PingX-P-2001_db8__1.json"),
+        ] {
+            assert_eq!(
+                automatic_json_path(JsonOutputKind::Ping, &[target.to_string()]),
+                PathBuf::from(expected)
+            );
+        }
+
+        let long_url = format!("https://example.com/{}", "a".repeat(300));
+        assert_eq!(
+            automatic_json_path(JsonOutputKind::Ping, &[long_url]),
+            PathBuf::from("PingX-P-example.com.json")
         );
     }
 

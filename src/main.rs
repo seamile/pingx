@@ -14,7 +14,7 @@ mod utils;
 mod windivert;
 
 use clap::{CommandFactory, Parser};
-use cli::Cli;
+use cli::{Cli, OutputMode};
 use session::Session;
 
 #[tokio::main]
@@ -51,33 +51,23 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let explicit_tui = args.tui;
-    let tui_enabled = if args.json.is_some() || args.no_tui {
-        false
-    } else {
-        explicit_tui || config.tui
-    };
-
-    if explicit_tui && tui_enabled && (args.geo || args.fetch_geo) {
-        eprintln!("pingx: TUI is not available in GeoIP modes");
-        std::process::exit(2);
-    }
-    if explicit_tui && args.quiet && !args.traceroute && args.json.is_none() {
-        eprintln!("pingx: --tui cannot be combined with quiet Ping mode (-q)");
-        std::process::exit(2);
-    }
     let interactive_terminal = std::io::IsTerminal::is_terminal(&std::io::stdin())
         && std::io::IsTerminal::is_terminal(&std::io::stdout());
-    if tui_enabled && !interactive_terminal && explicit_tui {
-        eprintln!("pingx: --tui requires an interactive terminal");
-        std::process::exit(2);
+    let requested_output = select_output_mode(args.output, config.output);
+    let (output_mode, fallback_reason) = resolve_output_mode(
+        requested_output,
+        OutputContext {
+            geo: args.geo,
+            fetch_geo: args.fetch_geo,
+            quiet_ping: args.quiet && !args.traceroute,
+            interactive_terminal,
+        },
+    );
+    if let Some(reason) = fallback_reason {
+        eprintln!("pingx: TUI output is unavailable for {reason}; falling back to text output");
     }
-    let tui_enabled = tui_enabled
-        && interactive_terminal
-        && !args.geo
-        && !args.fetch_geo
-        && (!args.quiet || args.traceroute);
-    args.tui = tui_enabled;
+    args.output = Some(output_mode);
+    let tui_enabled = output_mode == OutputMode::Tui;
 
     #[cfg(windows)]
     if args.interface.is_some() {
@@ -180,22 +170,10 @@ async fn main() {
         }
 
         if !records.is_empty() {
-            if let Some(json_arg) = &args.json {
-                // JSON Output
-                let json_output = if records.len() == 1 {
-                    serde_json::to_string_pretty(&records[0]).unwrap()
-                } else {
-                    serde_json::to_string_pretty(&records).unwrap()
-                };
-
-                if let Some(path) = json_arg {
-                    if let Err(error) = session::write_json_file(path, json_output.as_bytes()) {
-                        eprintln!("pingx: {error:#}");
-                        std::process::exit(1);
-                    }
-                } else {
-                    // Write to stdout
-                    println!("{}", json_output);
+            if output_mode == OutputMode::Json {
+                if let Err(error) = write_geo_json(&records, &args.targets) {
+                    eprintln!("pingx: {error:#}");
+                    std::process::exit(1);
                 }
             } else {
                 geoip::print_geo_table(&records);
@@ -232,5 +210,180 @@ async fn main() {
     } else if let Err(error) = session.run().await {
         eprintln!("pingx: {error}");
         std::process::exit(1);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OutputContext {
+    geo: bool,
+    fetch_geo: bool,
+    quiet_ping: bool,
+    interactive_terminal: bool,
+}
+
+fn select_output_mode(cli_output: Option<OutputMode>, config_output: OutputMode) -> OutputMode {
+    cli_output.unwrap_or(config_output)
+}
+
+fn write_geo_json(
+    records: &[geoip::GeoRecord],
+    targets: &[String],
+) -> anyhow::Result<Option<std::path::PathBuf>> {
+    if records.is_empty() {
+        return Ok(None);
+    }
+    let output = if records.len() == 1 {
+        serde_json::to_string_pretty(&records[0])?
+    } else {
+        serde_json::to_string_pretty(records)?
+    };
+    let path = session::automatic_json_path(session::JsonOutputKind::GeoIp, targets);
+    session::write_json_file(&path, output.as_bytes())?;
+    Ok(Some(path))
+}
+
+fn resolve_output_mode(
+    requested: OutputMode,
+    context: OutputContext,
+) -> (OutputMode, Option<&'static str>) {
+    if requested != OutputMode::Tui || context.fetch_geo {
+        return (requested, None);
+    }
+    let reason = if context.geo {
+        Some("GeoIP lookup")
+    } else if !context.interactive_terminal {
+        Some("a non-interactive terminal")
+    } else if context.quiet_ping {
+        Some("quiet Ping mode")
+    } else {
+        None
+    };
+    match reason {
+        Some(reason) => (OutputMode::Text, Some(reason)),
+        None => (requested, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context() -> OutputContext {
+        OutputContext {
+            geo: false,
+            fetch_geo: false,
+            quiet_ping: false,
+            interactive_terminal: true,
+        }
+    }
+
+    #[test]
+    fn interactive_modes_remain_unchanged() {
+        for mode in [OutputMode::Tui, OutputMode::Text, OutputMode::Json] {
+            assert_eq!(resolve_output_mode(mode, context()), (mode, None));
+        }
+    }
+
+    #[test]
+    fn command_line_output_overrides_configuration() {
+        assert_eq!(
+            select_output_mode(Some(OutputMode::Json), OutputMode::Text),
+            OutputMode::Json
+        );
+        assert_eq!(select_output_mode(None, OutputMode::Text), OutputMode::Text);
+    }
+
+    #[test]
+    fn tui_falls_back_to_text_when_unavailable() {
+        let mut cases = Vec::new();
+        cases.push((
+            OutputContext {
+                geo: true,
+                ..context()
+            },
+            "GeoIP lookup",
+        ));
+        cases.push((
+            OutputContext {
+                interactive_terminal: false,
+                ..context()
+            },
+            "a non-interactive terminal",
+        ));
+        cases.push((
+            OutputContext {
+                quiet_ping: true,
+                ..context()
+            },
+            "quiet Ping mode",
+        ));
+        for (case, reason) in cases {
+            assert_eq!(
+                resolve_output_mode(OutputMode::Tui, case),
+                (OutputMode::Text, Some(reason))
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_geo_keeps_the_requested_mode_without_a_fallback_notice() {
+        let context = OutputContext {
+            fetch_geo: true,
+            interactive_terminal: false,
+            ..context()
+        };
+        assert_eq!(
+            resolve_output_mode(OutputMode::Tui, context),
+            (OutputMode::Tui, None)
+        );
+    }
+
+    fn geo_record(ip: &str, country: &str) -> geoip::GeoRecord {
+        geoip::GeoRecord {
+            ip: ip.parse().unwrap(),
+            country: country.to_string(),
+            region: "region".to_string(),
+            city: "city".to_string(),
+            latitude: 1.0,
+            longitude: 2.0,
+        }
+    }
+
+    #[test]
+    fn geo_json_uses_object_and_array_shapes() {
+        let single_target = vec![format!("geo-single-{}", std::process::id())];
+        let single = geo_record("192.0.2.1", "AA");
+        let single_path = write_geo_json(std::slice::from_ref(&single), &single_target)
+            .unwrap()
+            .unwrap();
+        let single_value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&single_path).unwrap()).unwrap();
+        assert!(single_value.is_object());
+        assert_eq!(single_value["ip"], "192.0.2.1");
+
+        let multi_targets = vec![
+            format!("geo-multi-a-{}", std::process::id()),
+            format!("geo-multi-b-{}", std::process::id()),
+        ];
+        let records = vec![
+            geo_record("192.0.2.1", "AA"),
+            geo_record("198.51.100.1", "BB"),
+        ];
+        let multi_path = write_geo_json(&records, &multi_targets).unwrap().unwrap();
+        let multi_value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&multi_path).unwrap()).unwrap();
+        assert_eq!(multi_value.as_array().unwrap().len(), 2);
+
+        std::fs::remove_file(single_path).unwrap();
+        std::fs::remove_file(multi_path).unwrap();
+    }
+
+    #[test]
+    fn geo_json_without_records_creates_no_file() {
+        let targets = vec![format!("geo-empty-{}", std::process::id())];
+        let path = session::automatic_json_path(session::JsonOutputKind::GeoIp, &targets);
+        let _ = std::fs::remove_file(&path);
+        assert!(write_geo_json(&[], &targets).unwrap().is_none());
+        assert!(!path.exists());
     }
 }

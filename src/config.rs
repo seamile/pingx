@@ -1,3 +1,4 @@
+use crate::cli::OutputMode;
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -8,7 +9,7 @@ pub struct Config {
     pub ipv4_db: Option<String>,
     pub ipv6_db: Option<String>,
     #[serde(default)]
-    pub tui: bool,
+    pub output: OutputMode,
 }
 
 pub struct ConfigManager {
@@ -63,7 +64,7 @@ mod tests {
         assert!(config.token.is_none());
         assert!(config.ipv4_db.is_none());
         assert!(config.ipv6_db.is_none());
-        assert!(!config.tui);
+        assert_eq!(config.output, OutputMode::Tui);
     }
 
     #[test]
@@ -72,24 +73,43 @@ mod tests {
             token: Some("test_token".to_string()),
             ipv4_db: Some("v4.bin".to_string()),
             ipv6_db: None,
-            tui: true,
+            output: OutputMode::Json,
         };
 
         let toml_str = toml::to_string(&config).unwrap();
         assert!(toml_str.contains("token = \"test_token\""));
         assert!(toml_str.contains("ipv4_db = \"v4.bin\""));
+        assert!(toml_str.contains("output = \"json\""));
         assert!(!toml_str.contains("ipv6_db")); // None fields are skipped by default or handled cleanly
 
         let loaded: Config = toml::from_str(&toml_str).unwrap();
         assert_eq!(loaded.token, Some("test_token".to_string()));
         assert_eq!(loaded.ipv4_db, Some("v4.bin".to_string()));
         assert_eq!(loaded.ipv6_db, None);
-        assert!(loaded.tui);
+        assert_eq!(loaded.output, OutputMode::Json);
     }
 
     #[test]
-    fn old_config_without_tui_keeps_tui_disabled() {
+    fn config_without_output_defaults_to_tui() {
         let loaded: Config = toml::from_str("token = \"old\"\n").unwrap();
-        assert!(!loaded.tui);
+        assert_eq!(loaded.output, OutputMode::Tui);
+    }
+
+    #[test]
+    fn legacy_tui_field_is_ignored() {
+        let loaded: Config = toml::from_str("tui = true\n").unwrap();
+        assert_eq!(loaded.output, OutputMode::Tui);
+    }
+
+    #[test]
+    fn output_accepts_all_supported_modes() {
+        for (value, expected) in [
+            ("tui", OutputMode::Tui),
+            ("text", OutputMode::Text),
+            ("json", OutputMode::Json),
+        ] {
+            let loaded: Config = toml::from_str(&format!("output = \"{value}\"\n")).unwrap();
+            assert_eq!(loaded.output, expected);
+        }
     }
 }

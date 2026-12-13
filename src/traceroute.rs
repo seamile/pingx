@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TraceOutput {
     Human,
-    Json,
+    JsonFile,
+    JsonStdout,
     Tui,
     #[cfg(target_os = "macos")]
     HelperData,
@@ -47,8 +48,8 @@ impl TraceSession {
     }
 
     pub async fn run(&self) -> Result<()> {
-        let output = if self.cli.json.is_some() {
-            TraceOutput::Json
+        let output = if self.cli.output.unwrap_or_default() == crate::cli::OutputMode::Json {
+            TraceOutput::JsonFile
         } else {
             TraceOutput::Human
         };
@@ -86,8 +87,8 @@ impl TraceSession {
 
     #[cfg(target_os = "macos")]
     pub async fn run_helper_data(&self) -> Result<()> {
-        let output = if self.cli.json.is_some() {
-            TraceOutput::Json
+        let output = if self.cli.output.unwrap_or_default() == crate::cli::OutputMode::Json {
+            TraceOutput::JsonStdout
         } else {
             TraceOutput::HelperData
         };
@@ -116,7 +117,7 @@ async fn run_trace(
 mod platform {
     use super::*;
     use crate::cli::Protocol as ProbeProtocol;
-    use crate::geoip::GeoIpManager;
+    use crate::geoip::{GeoIpManager, location_part};
     use crate::pinger::icmp_packet::IcmpPacket;
     use crate::utils::{IpVersion, resolve_host};
     #[cfg(windows)]
@@ -416,7 +417,10 @@ mod platform {
                 payload_size,
                 max_hops,
                 timeout,
-                enable_direct_probe: output != TraceOutput::Json,
+                enable_direct_probe: !matches!(
+                    output,
+                    TraceOutput::JsonFile | TraceOutput::JsonStdout
+                ),
             },
             &mut reply_rx,
             updates.as_ref(),
@@ -443,7 +447,15 @@ mod platform {
         let rows = collect_rows(&result.probes, result.stop_hop.unwrap_or(result.max_sent));
         match output {
             TraceOutput::Human => render(&rows, result.fallback_target.as_ref()).await,
-            TraceOutput::Json => output_trace_json(
+            TraceOutput::JsonFile => output_trace_json(
+                TraceOutput::JsonFile,
+                &cli,
+                &TraceData::from_rows(spec.host, target, max_hops, size, &rows),
+                result.stop_hop,
+                result.terminal_error,
+            )?,
+            TraceOutput::JsonStdout => output_trace_json(
+                TraceOutput::JsonStdout,
                 &cli,
                 &TraceData::from_rows(spec.host, target, max_hops, size, &rows),
                 result.stop_hop,
@@ -471,6 +483,7 @@ mod platform {
     }
 
     fn output_trace_json(
+        output_mode: TraceOutput,
         cli: &Cli,
         data: &TraceData,
         stop_hop: Option<u8>,
@@ -480,10 +493,18 @@ mod platform {
             return Ok(());
         }
         let output = serde_json::to_string_pretty(data)?;
-        if let Some(path) = cli.json.as_ref().and_then(Option::as_deref) {
-            crate::session::write_json_file(path, output.as_bytes())?;
-        } else {
-            println!("{output}");
+        match output_mode {
+            TraceOutput::JsonFile => {
+                let path = crate::session::automatic_json_path(
+                    crate::session::JsonOutputKind::Traceroute,
+                    &cli.targets,
+                );
+                crate::session::write_json_file(&path, output.as_bytes())?;
+            }
+            TraceOutput::JsonStdout => println!("{output}"),
+            TraceOutput::Human | TraceOutput::Tui => unreachable!(),
+            #[cfg(target_os = "macos")]
+            TraceOutput::HelperData => unreachable!(),
         }
         Ok(())
     }
@@ -2049,21 +2070,12 @@ mod platform {
             || ("-".to_string(), "-".to_string(), "-".to_string()),
             |record| {
                 (
-                    location_part(record.city),
-                    location_part(record.region),
-                    location_part(record.country),
+                    location_part(&record.city).to_string(),
+                    location_part(&record.region).to_string(),
+                    location_part(&record.country).to_string(),
                 )
             },
         )
-    }
-
-    fn location_part(value: String) -> String {
-        let value = value.trim();
-        if value.is_empty() || value == "-" {
-            "-".to_string()
-        } else {
-            value.to_string()
-        }
     }
 
     fn is_internal_ip(ip: IpAddr) -> bool {
@@ -3813,13 +3825,6 @@ mod platform {
         }
 
         #[test]
-        fn empty_or_dash_location_parts_are_placeholders() {
-            assert_eq!(location_part(String::new()), "-");
-            assert_eq!(location_part(" - ".to_string()), "-");
-            assert_eq!(location_part("Tokyo".to_string()), "Tokyo");
-        }
-
-        #[test]
         fn unanswered_hop_uses_a_star_in_the_ip_column() {
             let rows = vec![Row {
                 ttl: 1,
@@ -3902,18 +3907,11 @@ mod platform {
 
         #[test]
         fn trace_json_is_written_only_after_the_target_is_reached() {
-            let path = std::env::temp_dir().join(format!(
-                "pingx-trace-json-success-{}.json",
-                std::process::id()
-            ));
+            let target = format!("trace-json-success-{}", std::process::id());
+            let path = std::path::PathBuf::from(format!("PingX-R-{target}.json"));
+            let _ = std::fs::remove_file(&path);
             std::fs::write(&path, b"existing").unwrap();
-            let cli = Cli::try_parse_from([
-                "pingx",
-                "-R",
-                "example.com",
-                &format!("--json={}", path.to_str().unwrap()),
-            ])
-            .unwrap();
+            let cli = Cli::try_parse_from(["pingx", "-R", &target, "-o", "json"]).unwrap();
             let data = TraceData::from_rows(
                 "example.com".to_string(),
                 "198.51.100.1".parse().unwrap(),
@@ -3929,16 +3927,16 @@ mod platform {
                 }],
             );
 
-            output_trace_json(&cli, &data, None, None).unwrap();
+            output_trace_json(TraceOutput::JsonFile, &cli, &data, None, None).unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), b"existing");
-            output_trace_json(&cli, &data, Some(2), Some(3)).unwrap();
+            output_trace_json(TraceOutput::JsonFile, &cli, &data, Some(2), Some(3)).unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), b"existing");
 
             std::fs::remove_file(&path).unwrap();
-            output_trace_json(&cli, &data, None, None).unwrap();
+            output_trace_json(TraceOutput::JsonFile, &cli, &data, None, None).unwrap();
             assert!(!path.exists());
 
-            output_trace_json(&cli, &data, Some(2), None).unwrap();
+            output_trace_json(TraceOutput::JsonFile, &cli, &data, Some(2), None).unwrap();
             let output = std::fs::read_to_string(&path).unwrap();
             assert!(output.contains('\n'));
             assert_eq!(
