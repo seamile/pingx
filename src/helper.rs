@@ -605,6 +605,15 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
         Ok(())
     }
 
+    fn preserve_tui_exit_error(code: i32, last_stderr: Option<&str>) -> Result<()> {
+        if code != 0
+            && let Some(error) = last_stderr
+        {
+            anyhow::bail!("{error}");
+        }
+        Ok(())
+    }
+
     async fn run_client_protocol(
         operation: Operation,
         json_path: Option<PathBuf>,
@@ -632,6 +641,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
         let mut reader = BufReader::new(reader);
         let mut json_data = String::new();
         let mut json_line_count = 0usize;
+        let mut last_stderr = None;
         let mut interrupted = false;
         let mut interrupt_deadline = None;
         loop {
@@ -678,7 +688,12 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                                     output.flush()?;
                                 }
                             }
-                            OutputStream::Stderr => relay_helper_stderr(data, updates.as_ref()).await?,
+                            OutputStream::Stderr => {
+                                if updates.is_some() {
+                                    last_stderr = Some(data.clone());
+                                }
+                                relay_helper_stderr(data, updates.as_ref()).await?;
+                            }
                         },
                         ResponseResult::TraceData { data } => {
                             println!("{}", crate::traceroute::render_trace_data(&data).await?);
@@ -691,6 +706,9 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                             }
                         }
                         ResponseResult::Exit { code } => {
+                            if !interrupted {
+                                preserve_tui_exit_error(code, last_stderr.as_deref())?;
+                            }
                             if code == 0 && json_file_requested
                                 && let Some(path) = json_path.as_ref()
                             {
@@ -2172,6 +2190,20 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 Some(crate::tui::TuiEvent::Error(message))
                     if message == "pingx: IPv6 address provided but -4 used"
             ));
+        }
+
+        #[test]
+        fn tui_helper_exit_preserves_the_last_stderr_error() {
+            let error =
+                preserve_tui_exit_error(1, Some("pingx: IPv6 address provided but -4 used"))
+                    .unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                "pingx: IPv6 address provided but -4 used"
+            );
+            assert!(preserve_tui_exit_error(1, None).is_ok());
+            assert!(preserve_tui_exit_error(0, Some("warning")).is_ok());
         }
 
         #[tokio::test]
