@@ -272,6 +272,22 @@ mod tests {
             KeyModifiers::CONTROL
         )));
     }
+
+    #[test]
+    fn ping_setup_without_sort_field_is_compatible_with_old_helpers() {
+        let event = serde_json::from_str::<TuiEvent>(
+            r#"{"PingSetup":{"target":"127.0.0.1","protocol":"ICMP","addresses":["127.0.0.1"],"interval_secs":1.0}}"#,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            event,
+            TuiEvent::PingSetup {
+                sort_by_quality: false,
+                ..
+            }
+        ));
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -281,6 +297,7 @@ pub enum TuiEvent {
         protocol: String,
         addresses: Vec<String>,
         interval_secs: f64,
+        #[serde(default)]
         sort_by_quality: bool,
     },
     PingSent {
