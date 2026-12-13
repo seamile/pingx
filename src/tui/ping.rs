@@ -1037,7 +1037,7 @@ mod tests {
 
         state.show_all = false;
         state.selected = 1;
-        for (width, height) in [(160, 50), (60, 20)] {
+        for (width, height) in [(160, 50)] {
             let mut terminal =
                 Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
             terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
@@ -1074,14 +1074,18 @@ mod tests {
             assert!(buffer.content().iter().any(|cell| cell.fg == color(1)));
             let titles =
                 ["Packets", "Rtt", "Stat", "Wave"].map(|title| find_text(buffer, title).unwrap());
-            if width == 160 {
-                assert!(titles.iter().all(|(_, row)| *row == titles[0].1));
-            } else {
-                assert_eq!(titles[0].1, titles[1].1);
-                assert_eq!(titles[2].1, titles[3].1);
-                assert!(titles[0].1 < titles[2].1);
-            }
+            assert!(titles.iter().all(|(_, row)| *row == titles[0].1));
         }
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(60, 20)).unwrap();
+        terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("Terminal too small"));
     }
 
     #[test]

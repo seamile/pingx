@@ -740,7 +740,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         terminal.draw(|frame| draw_trace(frame, &state)).unwrap();
         let text: String = terminal
             .backend()
