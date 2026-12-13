@@ -563,7 +563,7 @@ impl Session {
                 .to_string();
             let addresses = stats
                 .iter()
-                .map(|entry| crate::tui::ping_target_label(&entry._target, entry._address))
+                .map(|entry| crate::utils::target_label(&entry._target, entry._address))
                 .collect();
             updates
                 .send(crate::tui::TuiEvent::PingSetup {

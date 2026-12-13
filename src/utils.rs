@@ -6,6 +6,16 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 use tokio::net::TcpStream;
 
+pub fn target_label(target: &str, address: IpAddr) -> String {
+    let is_ip_target =
+        crate::probe::TargetSpec::parse(target, crate::probe::ProtocolMode::Auto, false)
+            .is_ok_and(|spec| spec.host.parse::<IpAddr>().is_ok());
+    if is_ip_target {
+        return target.to_string();
+    }
+    format!("{target} ({address})")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum IpVersion {
     V4,

@@ -148,22 +148,11 @@ fn truncate(text: &str, width: u16) -> String {
     result
 }
 
-pub fn ping_target_label(target: &str, address: std::net::IpAddr) -> String {
-    let is_ip_target =
-        crate::probe::TargetSpec::parse(target, crate::probe::ProtocolMode::Auto, false)
-            .is_ok_and(|spec| spec.host.parse::<std::net::IpAddr>().is_ok());
-    if is_ip_target {
-        return target.to_string();
-    }
-    format!("{target} ({address})")
-}
-
 fn trace_target_label(target: &str, address: &str) -> String {
-    if target.parse::<std::net::IpAddr>().is_ok() {
-        target.to_string()
-    } else {
-        format!("{target} ({address})")
-    }
+    address.parse().map_or_else(
+        |_| format!("{target} ({address})"),
+        |address| crate::utils::target_label(target, address),
+    )
 }
 
 fn draw_header(
@@ -263,12 +252,15 @@ mod tests {
     #[test]
     fn target_labels_and_width() {
         let ip = "1.2.3.4".parse().unwrap();
-        assert_eq!(ping_target_label("abc.com", ip), "abc.com (1.2.3.4)");
-        assert_eq!(ping_target_label("qq.com", ip), "qq.com (1.2.3.4)");
-        assert_eq!(ping_target_label("1.2.3.4", ip), "1.2.3.4");
-        assert_eq!(ping_target_label("1.2.3.4:443", ip), "1.2.3.4:443");
         assert_eq!(
-            ping_target_label("[::1]:443", "::1".parse().unwrap()),
+            crate::utils::target_label("abc.com", ip),
+            "abc.com (1.2.3.4)"
+        );
+        assert_eq!(crate::utils::target_label("qq.com", ip), "qq.com (1.2.3.4)");
+        assert_eq!(crate::utils::target_label("1.2.3.4", ip), "1.2.3.4");
+        assert_eq!(crate::utils::target_label("1.2.3.4:443", ip), "1.2.3.4:443");
+        assert_eq!(
+            crate::utils::target_label("[::1]:443", "::1".parse().unwrap()),
             "[::1]:443"
         );
         assert_eq!(truncate("abc.com (1.2.3.4)", 12), "abc.com (...");

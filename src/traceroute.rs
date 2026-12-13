@@ -1046,19 +1046,11 @@ mod platform {
         socket.connect(&addr)
     }
 
-    fn display_target(name: &str, ip: IpAddr) -> String {
-        if name.parse::<IpAddr>().is_ok() {
-            name.to_string()
-        } else {
-            format!("{} ({})", name, ip)
-        }
-    }
-
     fn styled_trace_header(name: &str, ip: IpAddr, max_hops: u8, size: usize) -> String {
         format!(
             "{} {}   {} {:>3}    {} {} b\n",
             "Target:".bold(),
-            display_target(name, ip),
+            crate::utils::target_label(name, ip),
             "Max Hops:".bold(),
             max_hops,
             "Size:".bold(),
@@ -4613,7 +4605,7 @@ mod platform {
             let styled = format!(
                 "{} {}   {} {:>3}    {} {} b",
                 "Target:".bold(),
-                display_target("demo.example", target),
+                crate::utils::target_label("demo.example", target),
                 "Max Hops:".bold(),
                 64,
                 "Size:".bold(),
@@ -4621,12 +4613,12 @@ mod platform {
             );
             let plain = format!(
                 "Target: {}   Max Hops:  64    Size: 40 b",
-                display_target("demo.example", target)
+                crate::utils::target_label("demo.example", target)
             );
             assert_eq!(styled.replace("\x1b[1m", "").replace("\x1b[0m", ""), plain);
             assert!(!styled.contains(&format!(
                 "\x1b[1m{}",
-                display_target("demo.example", target)
+                crate::utils::target_label("demo.example", target)
             )));
             assert!(!styled.contains(&format!("\x1b[1m{}", 64)));
             assert!(!styled.contains(&format!("\x1b[1m{}", 40)));
