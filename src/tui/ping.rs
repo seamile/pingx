@@ -19,7 +19,15 @@ const COLORS: [Color; 8] = [
 
 type Segment = Vec<(f64, f64)>;
 type Series = Vec<(usize, Vec<Segment>)>;
-type StatGroup = ((&'static str, String), (&'static str, String), Color);
+const STAT_PANEL_HEIGHT: u16 = 4;
+const STAT_MIN_PANEL_WIDTH: u16 = 16;
+
+struct StatPanel {
+    title: &'static str,
+    top: (&'static str, String),
+    bottom: (&'static str, String),
+    color: Color,
+}
 
 fn color(index: usize) -> Color {
     if let Some(color) = COLORS.get(index) {
@@ -73,7 +81,12 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
         body[1],
         &mut selection,
     );
-    let content = Layout::vertical([Constraint::Min(0), Constraint::Length(4)]).split(body[0]);
+    let stats_rows = statistics_rows(body[0].width, state.show_all);
+    let content = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(STAT_PANEL_HEIGHT * stats_rows),
+    ])
+    .split(body[0]);
     draw_chart(frame, state, content[0]);
     let stats = if state.show_all {
         all_statistics(&state.stats)
@@ -321,6 +334,15 @@ fn loss_percent(received: u64, settled: u64) -> f64 {
     }
 }
 
+fn statistics_rows(width: u16, show_all: bool) -> u16 {
+    let panel_count = if show_all { 2 } else { 4 };
+    if panel_count <= 2 || width >= STAT_MIN_PANEL_WIDTH * panel_count {
+        1
+    } else {
+        2
+    }
+}
+
 fn draw_statistics(
     frame: &mut Frame,
     stats: TuiPingStats,
@@ -328,100 +350,128 @@ fn draw_statistics(
     area: Rect,
     show_all: bool,
 ) {
-    let block = panel("Statistics");
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
     let loss = loss_percent(stats.received, settled);
-    let groups: [StatGroup; 4] = [
-        (
-            ("send", stats.sent.to_string()),
-            ("recv", stats.received.to_string()),
-            SUCCESS,
-        ),
-        (
-            ("max", metric(stats.max_ms)),
-            ("min", metric(stats.min_ms)),
-            PRIMARY,
-        ),
-        (
-            ("avg", metric(stats.avg_ms)),
-            ("loss", format!("{loss:.1} %")),
-            WARNING,
-        ),
-        (
-            ("jitter", metric(stats.jitter_ms)),
-            ("mdev", metric(stats.mdev_ms)),
-            Color::Rgb(173, 151, 196),
-        ),
+    let panels = [
+        StatPanel {
+            title: "Packets",
+            top: ("send", stats.sent.to_string()),
+            bottom: ("recv", stats.received.to_string()),
+            color: SUCCESS,
+        },
+        StatPanel {
+            title: "Rtt",
+            top: ("max", metric(stats.max_ms)),
+            bottom: ("min", metric(stats.min_ms)),
+            color: PRIMARY,
+        },
+        StatPanel {
+            title: "Stat",
+            top: ("avg", metric(stats.avg_ms)),
+            bottom: ("loss", format!("{loss:.1} %")),
+            color: WARNING,
+        },
+        StatPanel {
+            title: "Wave",
+            top: ("jitter", metric(stats.jitter_ms)),
+            bottom: ("mdev", metric(stats.mdev_ms)),
+            color: Color::Rgb(173, 151, 196),
+        },
     ];
-    let groups = if show_all { &groups[..2] } else { &groups[..] };
-    let table_area = Rect { height: 2, ..inner };
-    let separators: Vec<u16> = (1..groups.len())
-        .map(|index| inner.x + (u32::from(inner.width) * index as u32 / groups.len() as u32) as u16)
-        .collect();
-    let mut start = inner.x;
-    for (index, group) in groups.iter().enumerate() {
-        let end = separators.get(index).copied().unwrap_or(inner.right());
-        let cell = Rect::new(
-            start,
-            table_area.y,
-            end.saturating_sub(start),
-            table_area.height,
-        );
-        let (top, bottom, color) = group;
-        let label_width = top.0.width().max(bottom.0.width());
-        let value_width = top.1.width().max(bottom.1.width());
-        let group_width = label_width + 1 + value_width;
-        let box_width = group_width.min(usize::from(cell.width));
-        let group_area = Rect::new(
-            cell.x + (cell.width / 2).saturating_sub((box_width / 2) as u16),
-            cell.y,
-            box_width as u16,
-            cell.height,
-        );
-        let lines = [top, bottom].map(|(label, value)| {
-            let value_width = if group_width <= box_width {
-                value_width
-            } else {
-                box_width.saturating_sub(label.width() + 1)
-            };
-            let value = if value.width() <= value_width {
-                value.clone()
-            } else {
-                value
-                    .chars()
-                    .rev()
-                    .take(value_width)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect()
-            };
-            let gap = box_width.saturating_sub(label.width() + value.width());
-            Line::from(vec![
-                Span::styled(*label, Style::default().fg(SECONDARY)),
-                Span::raw(" ".repeat(gap)),
-                Span::styled(
-                    value,
-                    Style::default().fg(*color).add_modifier(Modifier::BOLD),
-                ),
-            ])
-        });
-        frame.render_widget(Paragraph::new(lines.to_vec()), group_area);
-        if let Some(separator) = separators.get(index) {
-            for row in table_area.y..table_area.bottom() {
-                frame.buffer_mut()[(*separator, row)]
-                    .set_symbol("│")
-                    .set_style(Style::default().fg(BORDER));
-            }
-            start = separator.saturating_add(1);
+    let panels = if show_all { &panels[..2] } else { &panels[..] };
+    let rows = statistics_rows(area.width, show_all).min((area.height / STAT_PANEL_HEIGHT).max(1));
+    let row_areas = if rows == 1 {
+        vec![area]
+    } else {
+        Layout::vertical([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
+            .split(area)
+            .to_vec()
+    };
+    let panels_per_row = panels.len().div_ceil(rows as usize);
+    for (row_index, row) in row_areas.iter().enumerate() {
+        let first = row_index * panels_per_row;
+        if first >= panels.len() {
+            break;
+        }
+        let row_panels = &panels[first..(first + panels_per_row).min(panels.len())];
+        let columns = Layout::horizontal(vec![
+            Constraint::Ratio(1, row_panels.len() as u32);
+            row_panels.len()
+        ])
+        .split(*row);
+        for (stat_panel, column) in row_panels.iter().zip(columns.iter()) {
+            draw_stat_panel(frame, stat_panel, *column);
         }
     }
+}
+
+fn draw_stat_panel(frame: &mut Frame, stat_panel: &StatPanel, area: Rect) {
+    let block = panel(stat_panel.title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let top = &stat_panel.top;
+    let bottom = &stat_panel.bottom;
+    let label_width = top.0.width().max(bottom.0.width());
+    let value_width = top.1.width().max(bottom.1.width());
+    let group_width = label_width + 1 + value_width;
+    let box_width = group_width.min(usize::from(inner.width));
+    let group_area = Rect::new(
+        inner.x + (inner.width / 2).saturating_sub((box_width / 2) as u16),
+        inner.y,
+        box_width as u16,
+        2.min(inner.height),
+    );
+    let lines = [top, bottom].map(|(label, value)| {
+        let value_width = if group_width <= box_width {
+            value_width
+        } else {
+            box_width.saturating_sub(label.width() + 1)
+        };
+        let value = if value.width() <= value_width {
+            value.clone()
+        } else {
+            value
+                .chars()
+                .rev()
+                .take(value_width)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect()
+        };
+        let gap = box_width.saturating_sub(label.width() + value.width());
+        Line::from(vec![
+            Span::styled(*label, Style::default().fg(SECONDARY)),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(
+                value,
+                Style::default()
+                    .fg(stat_panel.color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])
+    });
+    frame.render_widget(Paragraph::new(lines.to_vec()), group_area);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn find_text(buffer: &ratatui::buffer::Buffer, text: &str) -> Option<(u16, u16)> {
+        let width = text.chars().count();
+        (0..buffer.area.height).find_map(|row| {
+            let cells: Vec<&str> = (0..buffer.area.width)
+                .map(|column| buffer[(column, row)].symbol())
+                .collect();
+            cells
+                .windows(width)
+                .position(|window| window.concat() == text)
+                .map(|column| (column as u16, row))
+        })
+    }
 
     fn state() -> PingState {
         let mut state = PingState::default();
@@ -677,12 +727,15 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(all_text.contains(" Statistics "));
         assert!(all_text.contains(" Latency (ms) "));
+        assert!(all_text.contains("Packets"));
+        assert!(all_text.contains("Rtt"));
         assert!(all_text.contains("send"));
         assert!(all_text.contains("recv"));
         assert!(all_text.contains("max"));
         assert!(all_text.contains("min"));
+        assert!(!all_text.contains("Stat"));
+        assert!(!all_text.contains("Wave"));
         assert!(!all_text.contains("avg"));
         assert!(!all_text.contains("loss"));
         assert!(!all_text.contains("jitter"));
@@ -717,7 +770,10 @@ mod tests {
             terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
             let buffer = terminal.backend().buffer();
             let text: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
-            assert!(text.contains(" Statistics "));
+            assert!(text.contains("Packets"));
+            assert!(text.contains("Rtt"));
+            assert!(text.contains("Stat"));
+            assert!(text.contains("Wave"));
             assert!(text.contains("send"));
             assert!(text.contains("recv"));
             assert!(text.contains("max"));
@@ -743,100 +799,76 @@ mod tests {
                 && cell.fg == PRIMARY
                 && cell.modifier.contains(Modifier::BOLD)));
             assert!(buffer.content().iter().any(|cell| cell.fg == color(1)));
-        }
-
-        for area in [Rect::new(0, 0, 100, 4), Rect::new(0, 0, 60, 4)] {
-            let mut terminal =
-                Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
-            terminal
-                .draw(|frame| draw_statistics(frame, state.stats[0], state.settled[0], area, false))
-                .unwrap();
-            let buffer = terminal.backend().buffer();
-            let text: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
-            assert_eq!(text.matches('╭').count(), 1);
-            let separators = (1..area.width - 1)
-                .filter(|column| (1..3).all(|row| buffer[(*column, row)].symbol() == "│"))
-                .count();
-            assert_eq!(separators, 3);
-            assert!(!text.contains("Late replies outside the chart window"));
-            let value = buffer
-                .content()
-                .iter()
-                .find(|cell| cell.symbol() == "1" && cell.fg == SUCCESS)
-                .expect("send value uses the group color");
-            assert!(value.modifier.contains(Modifier::BOLD));
-        }
-
-        for (show_all, expected_separators) in [(true, 1), (false, 3)] {
-            let area = Rect::new(0, 0, 100, 4);
-            let mut terminal =
-                Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
-            terminal
-                .draw(|frame| {
-                    draw_statistics(frame, state.stats[0], state.settled[0], area, show_all)
-                })
-                .unwrap();
-            let buffer = terminal.backend().buffer();
-            let separators: Vec<u16> = (1..area.width - 1)
-                .filter(|column| {
-                    (1..area.height - 1).all(|row| buffer[(*column, row)].symbol() == "│")
-                })
-                .collect();
-            assert_eq!(separators.len(), expected_separators);
-            let inner_width = area.width - 4;
-            let inner_start = 2;
-            for (index, separator) in separators.iter().enumerate() {
-                let expected = inner_start
-                    + (u32::from(inner_width) * (index + 1) as u32
-                        / (expected_separators + 1) as u32) as u16;
-                assert_eq!(*separator, expected);
+            let titles =
+                ["Packets", "Rtt", "Stat", "Wave"].map(|title| find_text(buffer, title).unwrap());
+            if width == 160 {
+                assert!(titles.iter().all(|(_, row)| *row == titles[0].1));
+            } else {
+                assert_eq!(titles[0].1, titles[1].1);
+                assert_eq!(titles[2].1, titles[3].1);
+                assert!(titles[0].1 < titles[2].1);
             }
-            let line: Vec<&str> = (0..area.width)
-                .map(|column| buffer[(column, 1)].symbol())
-                .collect();
-            let send_start = line
-                .windows(4)
-                .position(|window| window == ["s", "e", "n", "d"])
-                .unwrap() as u16;
-            let send_cell_start = inner_start;
-            let send_cell_end = separators.first().copied().unwrap_or(area.width - 2);
-            let send_text = "send 128";
-            let send_cell_width = send_cell_end - send_cell_start;
-            let expected_start = send_cell_start + send_cell_width / 2
-                - (send_text.len() as u16 / 2).min(send_cell_width / 2);
-            assert_eq!(send_start, expected_start, "line: {}", line.concat());
         }
+    }
 
+    #[test]
+    fn statistics_panels_align_metrics_and_wrap() {
+        let stats = TuiPingStats {
+            sent: 128,
+            received: 126,
+            min_ms: Some(38.1),
+            max_ms: Some(72.0),
+            avg_ms: Some(52.8),
+            mdev_ms: Some(3.245),
+            jitter_ms: Some(6.4),
+            ..Default::default()
+        };
         let area = Rect::new(0, 0, 100, 4);
         let mut terminal =
             Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
         terminal
-            .draw(|frame| draw_statistics(frame, state.stats[0], state.settled[0], area, false))
+            .draw(|frame| draw_statistics(frame, stats, 128, area, false))
             .unwrap();
         let buffer = terminal.backend().buffer();
-        let positions = |row: u16, text: &str| {
-            let cells: Vec<&str> = (0..area.width)
-                .map(|column| buffer[(column, row)].symbol())
-                .collect();
-            cells
-                .windows(text.chars().count())
-                .position(|window| window.concat() == text)
-                .unwrap() as u16
-        };
-        let avg_start = positions(1, "avg");
-        let loss_start = positions(2, "loss");
-        let avg_value_start = positions(1, "52.800 ms");
-        let loss_value_start = positions(2, "1.6 %");
-        assert_eq!(avg_start, loss_start);
+        let text: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+        assert_eq!(statistics_rows(100, false), 1);
+        assert_eq!(text.matches('╭').count(), 4);
+        let titles =
+            ["Packets", "Rtt", "Stat", "Wave"].map(|title| find_text(buffer, title).unwrap());
+        assert!(titles.iter().all(|(_, row)| *row == titles[0].1));
+        let avg = find_text(buffer, "avg").unwrap();
+        let loss = find_text(buffer, "loss").unwrap();
+        let avg_value = find_text(buffer, "52.800 ms").unwrap();
+        let loss_value = find_text(buffer, "1.6 %").unwrap();
+        assert_eq!(avg.0, loss.0);
         assert_eq!(
-            avg_value_start + "52.800 ms".len() as u16,
-            loss_value_start + "1.6 %".len() as u16
+            avg_value.0 + "52.800 ms".len() as u16,
+            loss_value.0 + "1.6 %".len() as u16
         );
-        let cell_start = 51;
-        let cell_width = 23;
-        assert_eq!(avg_start, cell_start + cell_width / 2 - 14 / 2);
-        assert_eq!(avg_value_start, avg_start + 3 + 2);
-        assert_eq!(loss_value_start, loss_start + 4 + 5);
+        assert!(buffer.content().iter().any(|cell| cell.symbol() == "1"
+            && cell.fg == SUCCESS
+            && cell.modifier.contains(Modifier::BOLD)));
+
+        let narrow = Rect::new(0, 0, 60, 8);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(
+            narrow.width,
+            narrow.height,
+        ))
+        .unwrap();
+        terminal
+            .draw(|frame| draw_statistics(frame, stats, 128, narrow, false))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let text: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+        assert_eq!(statistics_rows(60, false), 2);
+        assert_eq!(text.matches('╭').count(), 4);
+        let packets = find_text(buffer, "Packets").unwrap();
+        let rtt = find_text(buffer, "Rtt").unwrap();
+        let stat = find_text(buffer, "Stat").unwrap();
+        let wave = find_text(buffer, "Wave").unwrap();
+        assert_eq!(packets.1, rtt.1);
+        assert_eq!(stat.1, wave.1);
+        assert!(packets.1 < stat.1);
     }
 
     #[test]

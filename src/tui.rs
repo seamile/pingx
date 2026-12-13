@@ -31,6 +31,10 @@ const START: Color = Color::Rgb(52, 211, 153);
 const DESTINATION: Color = Color::Rgb(248, 113, 113);
 const INTERMEDIATE: Color = Color::Rgb(250, 204, 21);
 const ROUTE: Color = Color::Rgb(251, 146, 60);
+const FLOW: Color = Color::Rgb(255, 214, 102);
+const PING_FRAME_INTERVAL: Duration = Duration::from_millis(100);
+const TRACE_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+const PULSE_INTERVAL: Duration = Duration::from_secs(1);
 
 type TuiTerminal = Terminal<CrosstermBackend<Stdout>>;
 
@@ -362,9 +366,18 @@ struct TraceState {
     status: String,
     selected: usize,
     pulse: bool,
+    ripple_selected: Option<(usize, String)>,
+    ripple_started_at: Option<Instant>,
+    flow_route: Vec<(f64, f64)>,
+    flow_started_at: Option<Instant>,
     hops: Vec<TuiTraceHop>,
     endpoint: Option<TuiTraceNode>,
     map_cache: std::cell::RefCell<Option<map::MapCache>>,
+}
+
+struct TuiLoopState<'a, S> {
+    state: &'a mut S,
+    frame_interval: Duration,
 }
 
 struct TerminalGuard;
@@ -404,7 +417,10 @@ pub async fn run_ping<T: Send + 'static>(
         &mut task,
         &mut updates,
         &cancel,
-        &mut state,
+        TuiLoopState {
+            state: &mut state,
+            frame_interval: PING_FRAME_INTERVAL,
+        },
         draw_ping,
         update_ping,
     )
@@ -513,7 +529,10 @@ pub async fn run_trace<T: Send + 'static>(
         &mut task,
         &mut updates,
         &cancel,
-        &mut state,
+        TuiLoopState {
+            state: &mut state,
+            frame_interval: TRACE_FRAME_INTERVAL,
+        },
         draw_trace,
         update_trace,
     )
@@ -533,6 +552,11 @@ fn update_trace(state: &mut TraceState, event: TuiEvent) {
             state.protocol = protocol;
             state.max_hops = max_hops;
             state.status = "Probing".to_string();
+            state.selected = 0;
+            state.ripple_selected = None;
+            state.ripple_started_at = None;
+            state.flow_route.clear();
+            state.flow_started_at = None;
         }
         TuiEvent::TraceUpdate {
             hops,
@@ -544,6 +568,8 @@ fn update_trace(state: &mut TraceState, event: TuiEvent) {
             state.endpoint = endpoint;
             let node_count = trace::row_count(state);
             state.selected = state.selected.min(node_count.saturating_sub(1));
+            refresh_trace_ripple(state);
+            refresh_trace_flow(state);
         }
         TuiEvent::Navigate(delta) => {
             let node_count = trace::row_count(state);
@@ -551,6 +577,7 @@ fn update_trace(state: &mut TraceState, event: TuiEvent) {
                 .selected
                 .saturating_add_signed(delta as isize)
                 .min(node_count.saturating_sub(1));
+            refresh_trace_ripple(state);
         }
         TuiEvent::Tick => state.pulse = !state.pulse,
         TuiEvent::Finished(error) => {
@@ -560,20 +587,46 @@ fn update_trace(state: &mut TraceState, event: TuiEvent) {
     }
 }
 
+fn refresh_trace_ripple(state: &mut TraceState) {
+    let selected = trace::selected_node(state).map(|node| (state.selected, node.ip.clone()));
+    if state.ripple_selected != selected {
+        state.ripple_selected = selected;
+        state.ripple_started_at = state.ripple_selected.as_ref().map(|_| Instant::now());
+    }
+}
+
+fn refresh_trace_flow(state: &mut TraceState) {
+    let route = trace::trace_route(state);
+    if state.flow_route == route {
+        return;
+    }
+    let appended = state.flow_route.len() >= 2
+        && route.len() > state.flow_route.len()
+        && route.starts_with(&state.flow_route);
+    state.flow_route = route;
+    if !appended || state.flow_started_at.is_none() {
+        state.flow_started_at = (state.flow_route.len() >= 2).then(Instant::now);
+    }
+}
+
 async fn run_loop<S, T: Send + 'static>(
     terminal: &mut TuiTerminal,
     task: &mut JoinHandle<Result<T>>,
     updates: &mut mpsc::Receiver<TuiEvent>,
     cancel: &watch::Sender<bool>,
-    state: &mut S,
+    runtime: TuiLoopState<'_, S>,
     mut draw: impl FnMut(&mut Frame, &S),
     mut apply: impl FnMut(&mut S, TuiEvent),
 ) -> Result<T>
 where
     S: Sized,
 {
-    let mut ticker = tokio::time::interval(Duration::from_millis(100));
-    let mut ticks = 0_u8;
+    let TuiLoopState {
+        state,
+        frame_interval,
+    } = runtime;
+    let mut ticker = tokio::time::interval(frame_interval);
+    let mut pulse_at = Instant::now();
     let mut complete = false;
     let mut close_when_complete = false;
     let mut task_result = None;
@@ -596,8 +649,8 @@ where
                 if let Some(update) = update { apply(state, update); }
             }
             _ = ticker.tick() => {
-                ticks = (ticks + 1) % 10;
-                if ticks == 0 {
+                if pulse_at.elapsed() >= PULSE_INTERVAL {
+                    pulse_at = Instant::now();
                     apply(state, TuiEvent::Tick);
                 }
                 while event::poll(Duration::ZERO).context("poll terminal input")? {
