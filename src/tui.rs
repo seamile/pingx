@@ -119,12 +119,13 @@ fn truncate(text: &str, width: u16) -> String {
 }
 
 pub fn ping_target_label(target: &str, address: std::net::IpAddr) -> String {
-    if target.parse::<std::net::IpAddr>().is_ok() || target.parse::<std::net::SocketAddr>().is_ok()
-    {
-        address.to_string()
-    } else {
-        format!("{target} ({address})")
+    let is_ip_target =
+        crate::probe::TargetSpec::parse(target, crate::probe::ProtocolMode::Auto, false)
+            .is_ok_and(|spec| spec.host.parse::<std::net::IpAddr>().is_ok());
+    if is_ip_target {
+        return target.to_string();
     }
+    format!("{target} ({address})")
 }
 
 fn trace_target_label(target: &str, address: &str) -> String {
@@ -212,6 +213,11 @@ mod tests {
         assert_eq!(ping_target_label("abc.com", ip), "abc.com (1.2.3.4)");
         assert_eq!(ping_target_label("qq.com", ip), "qq.com (1.2.3.4)");
         assert_eq!(ping_target_label("1.2.3.4", ip), "1.2.3.4");
+        assert_eq!(ping_target_label("1.2.3.4:443", ip), "1.2.3.4:443");
+        assert_eq!(
+            ping_target_label("[::1]:443", "::1".parse().unwrap()),
+            "[::1]:443"
+        );
         assert_eq!(truncate("abc.com (1.2.3.4)", 12), "abc.com (...");
         assert_eq!(truncate("中国abcde", 7), "中国...");
         assert_eq!(truncate("abc", 2), "..");
