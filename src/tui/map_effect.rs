@@ -1,0 +1,185 @@
+use super::*;
+
+pub(super) const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+pub(super) const BLINK_INTERVAL: Duration = Duration::from_millis(250);
+
+const RIPPLE_PERIOD_SECS: f64 = 1.8;
+const RIPPLE_SAMPLE_COUNT: usize = 96;
+const RIPPLE_MAX_ROWS: f64 = 3.0;
+const RIPPLE_MAX_AREA_FRACTION: f64 = 0.2;
+const RIPPLE_MIN_PROGRESS: f64 = 0.02;
+const RIPPLE_MAX_PROGRESS: f64 = 0.98;
+
+#[derive(Clone, Copy)]
+pub(super) struct Marker {
+    pub longitude: f64,
+    pub latitude: f64,
+    pub color: Color,
+}
+
+pub(super) fn selected_marker_visible(pulse: bool) -> bool {
+    !pulse
+}
+
+pub(super) fn marker_cell(
+    longitude: f64,
+    latitude: f64,
+    view: map::View,
+    area: Rect,
+) -> (u16, u16) {
+    let width = f64::from(area.width.max(1));
+    let height = f64::from(area.height.max(1));
+    let dot_x = ((longitude - view.x[0]) / (view.x[1] - view.x[0]) * (width * 2.0 - 1.0)).round();
+    let dot_y = ((view.y[1] - latitude) / (view.y[1] - view.y[0]) * (height * 4.0 - 1.0)).round();
+    let column = (dot_x / 2.0).floor().max(0.0) as u16;
+    let row = (dot_y / 4.0).floor().max(0.0) as u16;
+    (
+        column.min(area.width.saturating_sub(1)),
+        row.min(area.height.saturating_sub(1)),
+    )
+}
+
+pub(super) fn marker_label_position(
+    column: u16,
+    row: u16,
+    view: map::View,
+    area: Rect,
+) -> (f64, f64) {
+    let columns = f64::from(area.width.max(1).saturating_sub(1).max(1));
+    let rows = f64::from(area.height.max(1).saturating_sub(1).max(1));
+    let x = ((f64::from(column) + 0.5) / columns).clamp(0.0, 1.0);
+    let y = ((f64::from(row) + 0.5) / rows).clamp(0.0, 1.0);
+    (
+        view.x[0] + x * (view.x[1] - view.x[0]),
+        view.y[1] - y * (view.y[1] - view.y[0]),
+    )
+}
+
+pub(super) fn screen_units_per_pixel(view: map::View, area: Rect, cell: (f64, f64)) -> (f64, f64) {
+    let columns = f64::from(area.width.max(1).saturating_sub(1).max(1));
+    let rows = f64::from(area.height.max(1).saturating_sub(1).max(1));
+    (
+        (view.x[1] - view.x[0]) / (columns * cell.0),
+        (view.y[1] - view.y[0]) / (rows * cell.1),
+    )
+}
+
+pub(super) fn ripple_rings(
+    marker: Marker,
+    started_at: Instant,
+    now: Instant,
+    view: map::View,
+    area: Rect,
+    cell: (f64, f64),
+) -> Vec<(Vec<(f64, f64)>, Color)> {
+    let elapsed = now.saturating_duration_since(started_at).as_secs_f64();
+    let mut ripples = Vec::new();
+    for phase in [0.0, 0.5] {
+        let progress = (elapsed / RIPPLE_PERIOD_SECS + phase).rem_euclid(1.0);
+        if !(RIPPLE_MIN_PROGRESS..=RIPPLE_MAX_PROGRESS).contains(&progress) {
+            continue;
+        }
+        let (radius_x, radius_y) = ripple_radius(view, area, cell, progress);
+        let color = fade_color(marker.color, 1.0 - progress);
+        for shift in [-360.0, 0.0, 360.0] {
+            ripples.push((
+                ripple_points(
+                    marker.longitude + shift,
+                    marker.latitude,
+                    radius_x,
+                    radius_y,
+                ),
+                color,
+            ));
+        }
+    }
+    ripples
+}
+
+fn ripple_radius(view: map::View, area: Rect, cell: (f64, f64), progress: f64) -> (f64, f64) {
+    let columns = f64::from(area.width.max(1).saturating_sub(1).max(1));
+    let rows = f64::from(area.height.max(1).saturating_sub(1).max(1));
+    let screen_width = columns * cell.0;
+    let screen_height = rows * cell.1;
+    let max_pixels =
+        (RIPPLE_MAX_ROWS * cell.1).min(screen_width.min(screen_height) * RIPPLE_MAX_AREA_FRACTION);
+    let radius_pixels = max_pixels * progress;
+    let (x_units_per_pixel, y_units_per_pixel) = screen_units_per_pixel(view, area, cell);
+    (
+        radius_pixels * x_units_per_pixel,
+        radius_pixels * y_units_per_pixel,
+    )
+}
+
+fn ripple_points(longitude: f64, latitude: f64, radius_x: f64, radius_y: f64) -> Vec<(f64, f64)> {
+    (0..RIPPLE_SAMPLE_COUNT)
+        .map(|index| {
+            let angle = index as f64 / RIPPLE_SAMPLE_COUNT as f64 * std::f64::consts::TAU;
+            (
+                longitude + radius_x * angle.cos(),
+                latitude + radius_y * angle.sin(),
+            )
+        })
+        .collect()
+}
+
+fn fade_color(color: Color, opacity: f64) -> Color {
+    let opacity = opacity.clamp(0.0, 1.0);
+    match color {
+        Color::Rgb(red, green, blue) => Color::Rgb(
+            (f64::from(red) * opacity).round() as u8,
+            (f64::from(green) * opacity).round() as u8,
+            (f64::from(blue) * opacity).round() as u8,
+        ),
+        color => color,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_marker_blinks_twice_per_second() {
+        assert_eq!(BLINK_INTERVAL, Duration::from_millis(250));
+        let mut pulse = false;
+        let mut visible = Vec::new();
+        for _ in 0..4 {
+            visible.push(selected_marker_visible(pulse));
+            pulse = !pulse;
+        }
+        assert_eq!(visible, [true, false, true, false]);
+    }
+
+    #[test]
+    fn ripple_rings_use_two_phases_and_screen_radius() {
+        let marker = Marker {
+            longitude: 110.0,
+            latitude: 30.0,
+            color: START,
+        };
+        let view = map::View {
+            x: [-10.0, 10.0],
+            y: [-10.0, 10.0],
+        };
+        let area = Rect::new(0, 0, 100, 30);
+        let started_at = Instant::now();
+        let rings = ripple_rings(
+            marker,
+            started_at,
+            started_at + Duration::from_millis(900),
+            view,
+            area,
+            (1.0, 2.0),
+        );
+        assert_eq!(rings.len(), 3);
+        assert!(
+            rings
+                .iter()
+                .all(|(_, color)| *color == fade_color(START, 0.5))
+        );
+        let (radius_x, radius_y) = ripple_radius(view, area, (1.0, 2.0), 0.5);
+        assert!(radius_x > 0.0);
+        assert!(radius_y > radius_x);
+    }
+}

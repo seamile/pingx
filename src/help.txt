@@ -64,7 +64,7 @@ Notes:
     JSON is emitted only after the target is reached.
   • JSON mode writes PingX-{P|R|G}-{target}.json in the current directory.
     A URL target contributes only its host; Ping and GeoIP add +N for extra targets.
-  • TUI falls back to text in non-interactive terminals, quiet Ping, and GeoIP lookup.
+  • TUI falls back to text in non-interactive terminals and quiet Ping.
   • Closed TCP ports and UDP port-unreachable replies count as received responses.
   • TCP Ping ignores -s; TCP traceroute requires 40 bytes (IPv4) or 60 (IPv6).
   • macOS offers to install or update the privileged helper when needed.

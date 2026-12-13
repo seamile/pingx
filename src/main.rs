@@ -57,9 +57,8 @@ async fn main() {
     let (output_mode, fallback_reason) = resolve_output_mode(
         requested_output,
         OutputContext {
-            geo: args.geo,
             fetch_geo: args.fetch_geo,
-            quiet_ping: args.quiet && !args.traceroute,
+            quiet_ping: args.quiet && !args.traceroute && !args.geo,
             interactive_terminal,
         },
     );
@@ -154,12 +153,25 @@ async fn main() {
         }
 
         let mut records = Vec::new();
+        let mut tui_targets = Vec::new();
         for target in &args.targets {
             match utils::resolve_host(target, utils::IpVersion::Any).await {
                 Ok(ips) => {
                     for ip in ips {
                         if let Some(record) = geo_manager.lookup(ip) {
-                            records.push(record);
+                            if output_mode == OutputMode::Tui {
+                                let coordinates = geo_manager
+                                    .lookup_coordinates(ip)
+                                    .map(tui::TuiGeoCoordinates::from_lookup);
+                                tui_targets.push(tui::TuiGeoIpTarget::from_record(
+                                    utils::target_label(target, ip),
+                                    record,
+                                    geo_manager.country_code(ip),
+                                    coordinates,
+                                ));
+                            } else {
+                                records.push(record);
+                            }
                         }
                     }
                 }
@@ -167,6 +179,16 @@ async fn main() {
                     eprintln!("pingx: Failed to resolve {}: {}", target, e);
                 }
             }
+        }
+
+        if output_mode == OutputMode::Tui {
+            if !tui_targets.is_empty()
+                && let Err(error) = tui::run_geoip(tui_targets).await
+            {
+                eprintln!("pingx: {error}");
+                std::process::exit(1);
+            }
+            return;
         }
 
         if !records.is_empty() {
@@ -215,7 +237,6 @@ async fn main() {
 
 #[derive(Clone, Copy)]
 struct OutputContext {
-    geo: bool,
     fetch_geo: bool,
     quiet_ping: bool,
     interactive_terminal: bool,
@@ -249,9 +270,7 @@ fn resolve_output_mode(
     if requested != OutputMode::Tui || context.fetch_geo {
         return (requested, None);
     }
-    let reason = if context.geo {
-        Some("GeoIP lookup")
-    } else if !context.interactive_terminal {
+    let reason = if !context.interactive_terminal {
         Some("a non-interactive terminal")
     } else if context.quiet_ping {
         Some("quiet Ping mode")
@@ -270,7 +289,6 @@ mod tests {
 
     fn context() -> OutputContext {
         OutputContext {
-            geo: false,
             fetch_geo: false,
             quiet_ping: false,
             interactive_terminal: true,
@@ -296,13 +314,6 @@ mod tests {
     #[test]
     fn tui_falls_back_to_text_when_unavailable() {
         let mut cases = Vec::new();
-        cases.push((
-            OutputContext {
-                geo: true,
-                ..context()
-            },
-            "GeoIP lookup",
-        ));
         cases.push((
             OutputContext {
                 interactive_terminal: false,

@@ -32,7 +32,42 @@ pub(super) struct MapCache {
     buffer: Buffer,
 }
 
-pub(super) fn view(locations: &[(f64, f64, &TuiTraceNode)], size: Rect, cell_ratio: f64) -> View {
+pub(super) struct ViewCache {
+    locations: Vec<(f64, f64, Option<String>)>,
+    size: Rect,
+    cell_ratio_bits: u64,
+    pub(super) view: View,
+}
+
+pub(super) fn cached_view(
+    locations: &[(f64, f64, Option<&str>)],
+    size: Rect,
+    cell_ratio: f64,
+    cache: &std::cell::RefCell<Option<ViewCache>>,
+) -> View {
+    let keys = locations
+        .iter()
+        .map(|(longitude, latitude, country)| (*longitude, *latitude, country.map(str::to_string)))
+        .collect::<Vec<_>>();
+    let mut cache = cache.borrow_mut();
+    if let Some(cached) = cache.as_ref()
+        && cached.locations == keys
+        && cached.size == size
+        && cached.cell_ratio_bits == cell_ratio.to_bits()
+    {
+        return cached.view;
+    }
+    let view = view(locations, size, cell_ratio);
+    *cache = Some(ViewCache {
+        locations: keys,
+        size,
+        cell_ratio_bits: cell_ratio.to_bits(),
+        view,
+    });
+    view
+}
+
+pub(super) fn view(locations: &[(f64, f64, Option<&str>)], size: Rect, cell_ratio: f64) -> View {
     if locations.is_empty() {
         return fit(
             View {
@@ -43,10 +78,10 @@ pub(super) fn view(locations: &[(f64, f64, &TuiTraceNode)], size: Rect, cell_rat
             cell_ratio,
         );
     }
-    let country = locations[0].2.country.as_deref().filter(|country| {
+    let country = locations[0].2.filter(|country| {
         locations
             .iter()
-            .all(|location| location.2.country.as_deref() == Some(country))
+            .all(|location| location.2 == Some(*country))
     });
     let points: Vec<(f64, f64)> = country
         .and_then(|code| countries().iter().find(|country| country.0 == code))
@@ -198,7 +233,10 @@ mod tests {
         );
         let cn = node(Some("CN"));
         let view = view(
-            &[(116.4, 39.9, &cn), (113.3, 23.1, &cn)],
+            &[
+                (116.4, 39.9, cn.country.as_deref()),
+                (113.3, 23.1, cn.country.as_deref()),
+            ],
             Rect::new(0, 0, 100, 30),
             0.5,
         );
@@ -209,7 +247,10 @@ mod tests {
     fn international_missing_country_and_dateline() {
         let unknown = node(None);
         let view = view(
-            &[(179.0, 30.0, &unknown), (-179.0, 32.0, &unknown)],
+            &[
+                (179.0, 30.0, unknown.country.as_deref()),
+                (-179.0, 32.0, unknown.country.as_deref()),
+            ],
             Rect::new(0, 0, 100, 30),
             0.5,
         );

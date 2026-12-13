@@ -17,11 +17,15 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+mod geoip;
+mod location;
 mod map;
+mod map_effect;
 mod notification;
 mod ping;
 mod trace;
 
+use geoip::draw_geoip;
 use notification::Notifications;
 use ping::draw_ping;
 use trace::draw_trace;
@@ -39,8 +43,6 @@ const INTERMEDIATE: Color = Color::Rgb(250, 204, 21);
 const ROUTE: Color = Color::Rgb(251, 146, 60);
 const FLOW: Color = Color::Rgb(255, 214, 102);
 const PING_FRAME_INTERVAL: Duration = Duration::from_millis(100);
-const TRACE_FRAME_INTERVAL: Duration = Duration::from_millis(33);
-const PULSE_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_TERMINAL_WIDTH: u16 = 76;
 const MIN_TERMINAL_HEIGHT: u16 = 24;
 
@@ -340,6 +342,13 @@ mod tests {
     }
 
     #[test]
+    fn geo_coordinates_keep_longitude_and_latitude_in_their_own_fields() {
+        let coordinates = TuiGeoCoordinates::from_lookup((-33.9, 151.2));
+        assert_eq!(coordinates.latitude, -33.9);
+        assert_eq!(coordinates.longitude, 151.2);
+    }
+
+    #[test]
     fn ping_setup_without_sort_field_is_compatible_with_old_helpers() {
         let event = serde_json::from_str::<TuiEvent>(
             r#"{"PingSetup":{"target":"127.0.0.1","protocol":"ICMP","addresses":["127.0.0.1"],"interval_secs":1.0}}"#,
@@ -429,6 +438,46 @@ pub struct TuiTraceNode {
     pub destination: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct TuiGeoCoordinates {
+    pub longitude: f64,
+    pub latitude: f64,
+}
+
+impl TuiGeoCoordinates {
+    /// `GeoIpManager::lookup_coordinates` returns `(latitude, longitude)`.
+    pub fn from_lookup((latitude, longitude): (f64, f64)) -> Self {
+        Self {
+            longitude,
+            latitude,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TuiGeoIpTarget {
+    pub label: String,
+    pub location: Option<String>,
+    pub country_code: Option<String>,
+    pub coordinates: Option<TuiGeoCoordinates>,
+}
+
+impl TuiGeoIpTarget {
+    pub fn from_record(
+        label: String,
+        record: crate::geoip::GeoRecord,
+        country_code: Option<String>,
+        coordinates: Option<TuiGeoCoordinates>,
+    ) -> Self {
+        Self {
+            label,
+            location: crate::geoip::location_label(&record),
+            country_code,
+            coordinates,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub struct TuiPingStats {
     pub sent: u64,
@@ -479,7 +528,21 @@ struct TraceState {
     hops: Vec<TuiTraceHop>,
     endpoint: Option<TuiTraceNode>,
     map_cache: std::cell::RefCell<Option<map::MapCache>>,
-    map_view_cache: std::cell::RefCell<Option<trace::MapViewCache>>,
+    map_view_cache: std::cell::RefCell<Option<map::ViewCache>>,
+    notifications: Notifications,
+}
+
+#[derive(Default)]
+struct GeoIpState {
+    targets: Vec<TuiGeoIpTarget>,
+    selected: usize,
+    show_all: bool,
+    status: String,
+    pulse: bool,
+    ripple_selected: Option<usize>,
+    ripple_started_at: Option<Instant>,
+    map_cache: std::cell::RefCell<Option<map::MapCache>>,
+    map_view_cache: std::cell::RefCell<Option<map::ViewCache>>,
     notifications: Notifications,
 }
 
@@ -718,12 +781,46 @@ pub async fn run_trace<T: Send + 'static>(
         &cancel,
         TuiLoopState {
             state: &mut state,
-            frame_interval: TRACE_FRAME_INTERVAL,
+            frame_interval: map_effect::FRAME_INTERVAL,
         },
         draw_trace,
         update_trace,
     )
     .await
+}
+
+pub async fn run_geoip(targets: Vec<TuiGeoIpTarget>) -> Result<()> {
+    let (_guard, mut terminal) = TerminalGuard::enter()?;
+    let mut state = geoip_state(targets);
+
+    let (_update_tx, mut updates) = mpsc::channel(1);
+    let mut task = tokio::spawn(async { Ok::<(), anyhow::Error>(()) });
+    let (cancel, _cancel_rx) = watch::channel(false);
+    run_loop(
+        &mut terminal,
+        &mut task,
+        &mut updates,
+        &cancel,
+        TuiLoopState {
+            state: &mut state,
+            frame_interval: map_effect::FRAME_INTERVAL,
+        },
+        draw_geoip,
+        update_geoip,
+    )
+    .await?;
+    Ok(())
+}
+
+fn geoip_state(targets: Vec<TuiGeoIpTarget>) -> GeoIpState {
+    let mut state = GeoIpState {
+        show_all: targets.len() > 1,
+        targets,
+        status: "Ready".to_string(),
+        ..Default::default()
+    };
+    refresh_geoip_ripple(&mut state);
+    state
 }
 
 fn update_trace(state: &mut TraceState, event: TuiEvent) {
@@ -800,6 +897,69 @@ fn update_trace(state: &mut TraceState, event: TuiEvent) {
     }
 }
 
+fn update_geoip(state: &mut GeoIpState, event: TuiEvent) {
+    match event {
+        TuiEvent::Mouse {
+            column,
+            row,
+            width,
+            height,
+        } => {
+            let area = Rect::new(0, 0, width, height);
+            if let Some(selected) = geoip::hit_test(state, area, column, row) {
+                state.selected = selected;
+                state.show_all = false;
+                refresh_geoip_ripple(state);
+            }
+        }
+        TuiEvent::Navigate(delta) => {
+            if state.targets.is_empty() {
+                return;
+            }
+            if state.show_all {
+                state.selected = if delta < 0 {
+                    state.targets.len() - 1
+                } else {
+                    0
+                };
+                state.show_all = false;
+            } else {
+                state.selected = state
+                    .selected
+                    .saturating_add_signed(delta as isize)
+                    .min(state.targets.len() - 1);
+            }
+            refresh_geoip_ripple(state);
+        }
+        TuiEvent::ToggleAll => {
+            if state.targets.len() > 1 {
+                state.show_all = !state.show_all;
+                refresh_geoip_ripple(state);
+            }
+        }
+        TuiEvent::Tick => state.pulse = !state.pulse,
+        TuiEvent::Finished(Some(error)) => {
+            state.notifications.error(error);
+            state.status = "Error".to_string();
+        }
+        TuiEvent::Error(error) => state.notifications.error(error),
+        _ => {}
+    }
+}
+
+fn refresh_geoip_ripple(state: &mut GeoIpState) {
+    let selected = (!state.show_all
+        && state
+            .targets
+            .get(state.selected)
+            .is_some_and(|target| target.coordinates.is_some()))
+    .then_some(state.selected);
+    if state.ripple_selected != selected {
+        state.ripple_selected = selected;
+        state.ripple_started_at = selected.map(|_| Instant::now());
+    }
+}
+
 fn refresh_trace_ripple(state: &mut TraceState) {
     let selected = trace::selected_identity(state).map(|(ttl, ip)| (ttl, ip.to_string()));
     if state.ripple_selected != selected {
@@ -873,7 +1033,7 @@ where
                 while let Ok(update) = updates.try_recv() {
                     apply(state, update);
                 }
-                if pulse_at.elapsed() >= PULSE_INTERVAL {
+                if pulse_at.elapsed() >= map_effect::BLINK_INTERVAL {
                     pulse_at = Instant::now();
                     apply(state, TuiEvent::Tick);
                 }

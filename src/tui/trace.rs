@@ -1,16 +1,14 @@
 use super::*;
+use map_effect::{
+    Marker as EffectMarker, marker_cell, marker_label_position, ripple_rings,
+    screen_units_per_pixel, selected_marker_visible,
+};
 use ratatui::layout::{Alignment, Constraint, Layout};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::canvas::{Canvas, Line as CanvasLine, Points};
 use ratatui::widgets::{Cell, Row, Table, TableState};
 
-const RIPPLE_PERIOD_SECS: f64 = 1.8;
-const RIPPLE_SAMPLE_COUNT: usize = 96;
-const RIPPLE_MAX_ROWS: f64 = 3.0;
-const RIPPLE_MAX_AREA_FRACTION: f64 = 0.2;
-const RIPPLE_MIN_PROGRESS: f64 = 0.02;
-const RIPPLE_MAX_PROGRESS: f64 = 0.98;
 const FLOW_ROWS_PER_SEC: f64 = 6.0;
 const FLOW_SPAWN_INTERVAL_SECS: f64 = 1.0;
 
@@ -37,41 +35,6 @@ struct TraceLayout {
     map: Rect,
     hops: Rect,
     footer: Rect,
-}
-
-pub(super) struct MapViewCache {
-    locations: Vec<(f64, f64, Option<String>)>,
-    size: Rect,
-    cell_ratio_bits: u64,
-    view: map::View,
-}
-
-fn cached_map_view(
-    locations: &[(f64, f64, &TuiTraceNode)],
-    size: Rect,
-    cell_ratio: f64,
-    cache: &std::cell::RefCell<Option<MapViewCache>>,
-) -> map::View {
-    let keys = locations
-        .iter()
-        .map(|(longitude, latitude, node)| (*longitude, *latitude, node.country.clone()))
-        .collect::<Vec<_>>();
-    let mut cache = cache.borrow_mut();
-    if let Some(cached) = cache.as_ref()
-        && cached.locations == keys
-        && cached.size == size
-        && cached.cell_ratio_bits == cell_ratio.to_bits()
-    {
-        return cached.view;
-    }
-    let view = map::view(locations, size, cell_ratio);
-    *cache = Some(MapViewCache {
-        locations: keys,
-        size,
-        cell_ratio_bits: cell_ratio.to_bits(),
-        view,
-    });
-    view
 }
 
 fn trace_layout(area: Rect) -> TraceLayout {
@@ -208,7 +171,16 @@ fn draw_map(frame: &mut Frame, state: &TraceState, area: ratatui::layout::Rect) 
         .filter_map(|node| Some((node.longitude?, node.latitude?, node)))
         .collect();
     let cell = cell_dimensions();
-    let view = cached_map_view(&locations, inner, cell.0 / cell.1, &state.map_view_cache);
+    let map_locations = locations
+        .iter()
+        .map(|(longitude, latitude, node)| (*longitude, *latitude, node.country.as_deref()))
+        .collect::<Vec<_>>();
+    let view = map::cached_view(
+        &map_locations,
+        inner,
+        cell.0 / cell.1,
+        &state.map_view_cache,
+    );
     let route = trace_route(state);
     map::draw_base(frame, inner, view, &state.map_cache);
     let selected = selected_node(state);
@@ -249,7 +221,20 @@ fn draw_map(frame: &mut Frame, state: &TraceState, area: ratatui::layout::Rect) 
     let ripple_marker = markers.values().find(|marker| marker.selected).copied();
     let ripples = ripple_marker
         .zip(ripple_started_at)
-        .map(|(marker, started_at)| ripple_rings(marker, started_at, now, view, inner, cell))
+        .map(|(marker, started_at)| {
+            ripple_rings(
+                EffectMarker {
+                    longitude: marker.longitude,
+                    latitude: marker.latitude,
+                    color: marker.color,
+                },
+                started_at,
+                now,
+                view,
+                inner,
+                cell,
+            )
+        })
         .unwrap_or_default();
     let moving_dashes = flow_dashes(&route, flow_started_at, now, view, inner, cell);
     frame.render_widget(
@@ -285,7 +270,7 @@ fn draw_map(frame: &mut Frame, state: &TraceState, area: ratatui::layout::Rect) 
                     context.draw(&Points::new(points, *color));
                 }
                 for ((column, row), marker) in &markers {
-                    if marker.selected && pulse {
+                    if marker.selected && !selected_marker_visible(pulse) {
                         continue;
                     }
                     let (longitude, latitude) = marker_label_position(*column, *row, view, inner);
@@ -301,30 +286,6 @@ fn draw_map(frame: &mut Frame, state: &TraceState, area: ratatui::layout::Rect) 
             }),
         inner,
     );
-}
-
-fn marker_cell(longitude: f64, latitude: f64, view: map::View, area: Rect) -> (u16, u16) {
-    let width = f64::from(area.width.max(1));
-    let height = f64::from(area.height.max(1));
-    let dot_x = ((longitude - view.x[0]) / (view.x[1] - view.x[0]) * (width * 2.0 - 1.0)).round();
-    let dot_y = ((view.y[1] - latitude) / (view.y[1] - view.y[0]) * (height * 4.0 - 1.0)).round();
-    let column = (dot_x / 2.0).floor().max(0.0) as u16;
-    let row = (dot_y / 4.0).floor().max(0.0) as u16;
-    (
-        column.min(area.width.saturating_sub(1)),
-        row.min(area.height.saturating_sub(1)),
-    )
-}
-
-fn marker_label_position(column: u16, row: u16, view: map::View, area: Rect) -> (f64, f64) {
-    let columns = f64::from(area.width.max(1).saturating_sub(1).max(1));
-    let rows = f64::from(area.height.max(1).saturating_sub(1).max(1));
-    let x = ((f64::from(column) + 0.5) / columns).clamp(0.0, 1.0);
-    let y = ((f64::from(row) + 0.5) / rows).clamp(0.0, 1.0);
-    (
-        view.x[0] + x * (view.x[1] - view.x[0]),
-        view.y[1] - y * (view.y[1] - view.y[0]),
-    )
 }
 
 fn flow_dashes(
@@ -405,86 +366,6 @@ fn flow_pixels_per_second(cell: (f64, f64)) -> f64 {
     FLOW_ROWS_PER_SEC * cell.1
 }
 
-fn ripple_rings(
-    marker: MapMarker,
-    started_at: Instant,
-    now: Instant,
-    view: map::View,
-    area: Rect,
-    cell: (f64, f64),
-) -> Vec<(Vec<(f64, f64)>, Color)> {
-    let elapsed = now.saturating_duration_since(started_at).as_secs_f64();
-    let mut ripples = Vec::new();
-    for phase in [0.0, 0.5] {
-        let progress = (elapsed / RIPPLE_PERIOD_SECS + phase).rem_euclid(1.0);
-        if !(RIPPLE_MIN_PROGRESS..=RIPPLE_MAX_PROGRESS).contains(&progress) {
-            continue;
-        }
-        let (radius_x, radius_y) = ripple_radius(view, area, cell, progress);
-        let color = fade_color(marker.color, 1.0 - progress);
-        for shift in [-360.0, 0.0, 360.0] {
-            ripples.push((
-                ripple_points(
-                    marker.longitude + shift,
-                    marker.latitude,
-                    radius_x,
-                    radius_y,
-                ),
-                color,
-            ));
-        }
-    }
-    ripples
-}
-
-fn ripple_radius(view: map::View, area: Rect, cell: (f64, f64), progress: f64) -> (f64, f64) {
-    let columns = f64::from(area.width.max(1).saturating_sub(1).max(1));
-    let rows = f64::from(area.height.max(1).saturating_sub(1).max(1));
-    let screen_width = columns * cell.0;
-    let screen_height = rows * cell.1;
-    let max_pixels =
-        (RIPPLE_MAX_ROWS * cell.1).min(screen_width.min(screen_height) * RIPPLE_MAX_AREA_FRACTION);
-    let radius_pixels = max_pixels * progress;
-    let (x_units_per_pixel, y_units_per_pixel) = screen_units_per_pixel(view, area, cell);
-    (
-        radius_pixels * x_units_per_pixel,
-        radius_pixels * y_units_per_pixel,
-    )
-}
-
-fn screen_units_per_pixel(view: map::View, area: Rect, cell: (f64, f64)) -> (f64, f64) {
-    let columns = f64::from(area.width.max(1).saturating_sub(1).max(1));
-    let rows = f64::from(area.height.max(1).saturating_sub(1).max(1));
-    (
-        (view.x[1] - view.x[0]) / (columns * cell.0),
-        (view.y[1] - view.y[0]) / (rows * cell.1),
-    )
-}
-
-fn ripple_points(longitude: f64, latitude: f64, radius_x: f64, radius_y: f64) -> Vec<(f64, f64)> {
-    (0..RIPPLE_SAMPLE_COUNT)
-        .map(|index| {
-            let angle = index as f64 / RIPPLE_SAMPLE_COUNT as f64 * std::f64::consts::TAU;
-            (
-                longitude + radius_x * angle.cos(),
-                latitude + radius_y * angle.sin(),
-            )
-        })
-        .collect()
-}
-
-fn fade_color(color: Color, opacity: f64) -> Color {
-    let opacity = opacity.clamp(0.0, 1.0);
-    match color {
-        Color::Rgb(red, green, blue) => Color::Rgb(
-            (f64::from(red) * opacity).round() as u8,
-            (f64::from(green) * opacity).round() as u8,
-            (f64::from(blue) * opacity).round() as u8,
-        ),
-        color => color,
-    }
-}
-
 pub(super) fn trace_route(state: &TraceState) -> Vec<(f64, f64)> {
     let mut route = Vec::new();
     for hop in &state.hops {
@@ -552,7 +433,11 @@ pub(super) fn hit_test(state: &TraceState, area: Rect, column: u16, row: u16) ->
         .filter_map(|node| Some((node.longitude?, node.latitude?, node)))
         .collect();
     let cell = cell_dimensions();
-    let view = cached_map_view(&locations, map, cell.0 / cell.1, &state.map_view_cache);
+    let map_locations = locations
+        .iter()
+        .map(|(longitude, latitude, node)| (*longitude, *latitude, node.country.as_deref()))
+        .collect::<Vec<_>>();
+    let view = map::cached_view(&map_locations, map, cell.0 / cell.1, &state.map_view_cache);
     let clicked = (column - map.x, row - map.y);
     let mut selected = 0;
     for hop in &state.hops {
@@ -880,9 +765,13 @@ mod tests {
             .flat_map(|hop| hop.nodes.iter())
             .filter_map(|node| Some((node.longitude?, node.latitude?, node)))
             .collect();
+        let map_locations = locations
+            .iter()
+            .map(|(longitude, latitude, node)| (*longitude, *latitude, node.country.as_deref()))
+            .collect::<Vec<_>>();
         let cell = cell_dimensions();
         let map = panel("Map").inner(map_area);
-        let view = map::view(&locations, map, cell.0 / cell.1);
+        let view = map::view(&map_locations, map, cell.0 / cell.1);
         let marker = marker_cell(view.longitude(110.0), 30.0, view, map);
         assert_eq!(
             hit_test(&state, area, map.x + marker.0, map.y + marker.1),
@@ -956,20 +845,23 @@ mod tests {
     fn map_view_is_cached_until_locations_or_size_change() {
         let first = node("192.0.2.1", 1.0, Some(30.0), Some(110.0), false);
         let second = node("192.0.2.2", 2.0, Some(40.0), Some(120.0), false);
-        let locations = [(110.0, 30.0, &first), (120.0, 40.0, &second)];
+        let locations = [
+            (110.0, 30.0, first.country.as_deref()),
+            (120.0, 40.0, second.country.as_deref()),
+        ];
         let cache = std::cell::RefCell::new(None);
         let area = Rect::new(0, 0, 100, 30);
-        let first_view = cached_map_view(&locations, area, 0.5, &cache);
-        assert_eq!(cached_map_view(&locations, area, 0.5, &cache), first_view);
+        let first_view = map::cached_view(&locations, area, 0.5, &cache);
+        assert_eq!(map::cached_view(&locations, area, 0.5, &cache), first_view);
 
         let sentinel = map::View {
             x: [-10.0, 10.0],
             y: [-5.0, 5.0],
         };
         cache.borrow_mut().as_mut().unwrap().view = sentinel;
-        assert_eq!(cached_map_view(&locations, area, 0.5, &cache), sentinel);
+        assert_eq!(map::cached_view(&locations, area, 0.5, &cache), sentinel);
         assert_ne!(
-            cached_map_view(&locations, Rect::new(0, 0, 80, 20), 0.5, &cache),
+            map::cached_view(&locations, Rect::new(0, 0, 80, 20), 0.5, &cache),
             sentinel
         );
     }
@@ -1085,41 +977,6 @@ mod tests {
                     .chars()
                     .any(|character| ('\u{2800}'..='\u{28ff}').contains(&character))
         }));
-    }
-
-    #[test]
-    fn ripple_rings_use_two_phases_and_screen_radius() {
-        let marker = MapMarker {
-            priority: 1,
-            longitude: 110.0,
-            latitude: 30.0,
-            symbol: "●",
-            color: START,
-            selected: true,
-        };
-        let view = map::View {
-            x: [-10.0, 10.0],
-            y: [-10.0, 10.0],
-        };
-        let area = Rect::new(0, 0, 100, 30);
-        let started_at = Instant::now();
-        let rings = ripple_rings(
-            marker,
-            started_at,
-            started_at + Duration::from_millis(900),
-            view,
-            area,
-            (1.0, 2.0),
-        );
-        assert_eq!(rings.len(), 3);
-        assert!(
-            rings
-                .iter()
-                .all(|(_, color)| *color == fade_color(START, 0.5))
-        );
-        let (radius_x, radius_y) = ripple_radius(view, area, (1.0, 2.0), 0.5);
-        assert!(radius_x > 0.0);
-        assert!(radius_y > radius_x);
     }
 
     #[test]
