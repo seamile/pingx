@@ -290,6 +290,12 @@ mod platform {
         fallback_target: Option<Node>,
     }
 
+    #[derive(Clone, Default)]
+    struct TuiGeo {
+        coordinates: Option<(f64, f64)>,
+        country: Option<String>,
+    }
+
     struct ProbeRequest {
         target: IpAddr,
         local: IpAddr,
@@ -507,6 +513,7 @@ mod platform {
         let mut terminal_error = None::<u8>;
         let mut direct_probes_sent = false;
         let mut last_active = 0usize;
+        let mut geo_cache = HashMap::<IpAddr, TuiGeo>::new();
         let geo = if let Some(updates) = updates {
             match GeoIpManager::new() {
                 Ok(geo) => Some(geo),
@@ -657,7 +664,7 @@ mod platform {
             }
             last_active = active;
             if changed {
-                send_trace_update(updates, &probes, &geo, target).await;
+                send_trace_update(updates, &probes, &geo, &mut geo_cache, target).await;
             }
             let wait = probes
                 .values()
@@ -676,7 +683,7 @@ mod platform {
                             &mut stop_hops,
                             &mut terminal_error,
                         );
-                        send_trace_update(updates, &probes, &geo, target).await;
+                        send_trace_update(updates, &probes, &geo, &mut geo_cache, target).await;
                     }
                 }
                 _ = tokio::time::sleep(wait) => {}
@@ -689,7 +696,7 @@ mod platform {
             .map(|probe| probe.ttl)
             .max()
             .unwrap_or(0);
-        send_trace_update(updates, &probes, &geo, target).await;
+        send_trace_update(updates, &probes, &geo, &mut geo_cache, target).await;
         let fallback_target = if stop_hops.is_empty() && terminal_error.is_none() {
             collect_fallback_target(&probes, target)
         } else {
@@ -708,6 +715,7 @@ mod platform {
         updates: Option<&mpsc::Sender<crate::tui::TuiEvent>>,
         probes: &HashMap<u16, Probe>,
         geo: &Option<GeoIpManager>,
+        geo_cache: &mut HashMap<IpAddr, TuiGeo>,
         target: IpAddr,
     ) {
         let Some(updates) = updates else {
@@ -744,7 +752,9 @@ mod platform {
                 nodes: row
                     .nodes
                     .into_iter()
-                    .map(|node| tui_trace_node(&node, geo.as_ref(), reached && node.ip == target))
+                    .map(|node| {
+                        tui_trace_node(&node, geo.as_ref(), reached && node.ip == target, geo_cache)
+                    })
                     .collect(),
             })
             .collect();
@@ -759,7 +769,7 @@ mod platform {
         let endpoint = (!has_terminal_reply)
             .then(|| collect_fallback_target(probes, target))
             .flatten()
-            .map(|node| tui_trace_node(&node, geo.as_ref(), true));
+            .map(|node| tui_trace_node(&node, geo.as_ref(), true, geo_cache));
         let _ = updates
             .send(crate::tui::TuiEvent::TraceUpdate {
                 hops,
@@ -773,16 +783,25 @@ mod platform {
         node: &Node,
         geo: Option<&GeoIpManager>,
         destination: bool,
+        geo_cache: &mut HashMap<IpAddr, TuiGeo>,
     ) -> crate::tui::TuiTraceNode {
-        let external_geo = geo.filter(|_| !is_internal_ip(node.ip));
-        let coordinates = external_geo.and_then(|geo| geo.lookup_coordinates(node.ip));
+        let location = geo
+            .filter(|_| !is_internal_ip(node.ip))
+            .map(|geo| {
+                geo_cache.entry(node.ip).or_insert_with(|| TuiGeo {
+                    coordinates: geo.lookup_coordinates(node.ip),
+                    country: geo.country_code(node.ip),
+                })
+            })
+            .cloned()
+            .unwrap_or_default();
         crate::tui::TuiTraceNode {
             ip: node.ip.to_string(),
             rtt_ms: node.rtts.iter().map(Duration::as_secs_f64).sum::<f64>() * 1000.0
                 / node.rtts.len().max(1) as f64,
-            latitude: coordinates.map(|point| point.0),
-            longitude: coordinates.map(|point| point.1),
-            country: external_geo.and_then(|geo| geo.country_code(node.ip)),
+            latitude: location.coordinates.map(|point| point.0),
+            longitude: location.coordinates.map(|point| point.1),
+            country: location.country,
             destination,
         }
     }
@@ -4179,7 +4198,15 @@ mod platform {
                 reservation: None,
             };
             let (tx, mut rx) = mpsc::channel(4);
-            send_trace_update(Some(&tx), &HashMap::from([(1, probe(true))]), &None, target).await;
+            let mut geo_cache = HashMap::new();
+            send_trace_update(
+                Some(&tx),
+                &HashMap::from([(1, probe(true))]),
+                &None,
+                &mut geo_cache,
+                target,
+            )
+            .await;
             let crate::tui::TuiEvent::TraceUpdate {
                 endpoint: Some(endpoint),
                 hops,
@@ -4197,6 +4224,7 @@ mod platform {
                 Some(&tx),
                 &HashMap::from([(1, probe(false))]),
                 &None,
+                &mut geo_cache,
                 target,
             )
             .await;
@@ -4238,7 +4266,7 @@ mod platform {
                 (4, probe(4, 15, None, true)),
             ]);
             let (tx, mut rx) = mpsc::channel(4);
-            send_trace_update(Some(&tx), &probes, &None, target).await;
+            send_trace_update(Some(&tx), &probes, &None, &mut HashMap::new(), target).await;
             let crate::tui::TuiEvent::TraceUpdate {
                 hops,
                 sent_hops,
