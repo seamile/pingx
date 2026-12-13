@@ -344,6 +344,7 @@ struct PingState {
     elapsed_ms: f64,
     samples: Vec<BTreeMap<u64, Option<f64>>>,
     stats: Vec<TuiPingStats>,
+    settled: Vec<u64>,
     latest: Vec<u64>,
 }
 
@@ -417,6 +418,7 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
             state.protocol = protocol;
             state.samples = vec![BTreeMap::new(); addresses.len()];
             state.stats = vec![TuiPingStats::default(); addresses.len()];
+            state.settled = vec![0; addresses.len()];
             state.latest = vec![0; addresses.len()];
             state.addresses = addresses;
             state.selected = 0;
@@ -443,6 +445,9 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
             stats,
         } => {
             record_sample(state, index, sequence, rtt_ms);
+            if let Some(settled) = state.settled.get_mut(index) {
+                *settled += 1;
+            }
             if let Some(current) = state.stats.get_mut(index) {
                 *current = stats;
             }
@@ -563,7 +568,7 @@ async fn run_loop<S, T: Send + 'static>(
 where
     S: Sized,
 {
-    let mut ticker = tokio::time::interval(Duration::from_millis(50));
+    let mut ticker = tokio::time::interval(Duration::from_millis(100));
     let mut ticks = 0_u8;
     let mut complete = false;
     let mut close_when_complete = false;

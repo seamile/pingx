@@ -80,7 +80,8 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
     } else {
         state.stats.get(state.selected).copied().unwrap_or_default()
     };
-    draw_statistics(frame, stats, content[1], state.show_all);
+    let settled = state.settled.get(state.selected).copied().unwrap_or(0);
+    draw_statistics(frame, stats, settled, content[1], state.show_all);
     let mut shortcuts = vec![("↑/↓", "select target")];
     if state.addresses.len() > 1 {
         shortcuts.push(("a", "toggle all"));
@@ -312,15 +313,25 @@ fn all_statistics(stats: &[TuiPingStats]) -> TuiPingStats {
     }
 }
 
-fn draw_statistics(frame: &mut Frame, stats: TuiPingStats, area: Rect, show_all: bool) {
+fn loss_percent(received: u64, settled: u64) -> f64 {
+    if settled == 0 {
+        0.0
+    } else {
+        settled.saturating_sub(received) as f64 * 100.0 / settled as f64
+    }
+}
+
+fn draw_statistics(
+    frame: &mut Frame,
+    stats: TuiPingStats,
+    settled: u64,
+    area: Rect,
+    show_all: bool,
+) {
     let block = panel("Statistics");
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let loss = if stats.sent == 0 {
-        0.0
-    } else {
-        stats.sent.saturating_sub(stats.received) as f64 * 100.0 / stats.sent as f64
-    };
+    let loss = loss_percent(stats.received, settled);
     let groups: [StatGroup; 4] = [
         (
             ("send", stats.sent.to_string()),
@@ -516,6 +527,71 @@ mod tests {
     }
 
     #[test]
+    fn loss_changes_only_when_a_probe_settles() {
+        let mut state = state();
+        let stats = |sent, received| TuiPingStats {
+            sent,
+            received,
+            ..Default::default()
+        };
+
+        update_ping(
+            &mut state,
+            TuiEvent::PingSent {
+                index: 0,
+                sequence: 1,
+                stats: stats(1, 0),
+            },
+        );
+        assert_eq!(state.settled[0], 0);
+        assert_eq!(loss_percent(state.stats[0].received, state.settled[0]), 0.0);
+
+        update_ping(
+            &mut state,
+            TuiEvent::PingProbe {
+                index: 0,
+                sequence: 1,
+                rtt_ms: None,
+                stats: stats(1, 0),
+            },
+        );
+        assert_eq!(state.settled[0], 1);
+        assert_eq!(
+            loss_percent(state.stats[0].received, state.settled[0]),
+            100.0
+        );
+
+        update_ping(
+            &mut state,
+            TuiEvent::PingSent {
+                index: 0,
+                sequence: 2,
+                stats: stats(2, 0),
+            },
+        );
+        assert_eq!(state.settled[0], 1);
+        assert_eq!(
+            loss_percent(state.stats[0].received, state.settled[0]),
+            100.0
+        );
+
+        update_ping(
+            &mut state,
+            TuiEvent::PingProbe {
+                index: 0,
+                sequence: 2,
+                rtt_ms: Some(20.0),
+                stats: stats(2, 1),
+            },
+        );
+        assert_eq!(state.settled[0], 2);
+        assert_eq!(
+            loss_percent(state.stats[0].received, state.settled[0]),
+            50.0
+        );
+    }
+
+    #[test]
     fn selection_switches_between_all_and_addresses() {
         let mut state = state();
         assert!(state.show_all);
@@ -581,6 +657,7 @@ mod tests {
             time_ms: 128_000.0,
             ..Default::default()
         };
+        state.settled[0] = 128;
         state.elapsed_ms = 128_000.0;
         state.stats[1] = TuiPingStats {
             sent: 2,
@@ -589,6 +666,7 @@ mod tests {
             max_ms: Some(90.0),
             ..Default::default()
         };
+        state.settled[1] = 2;
         update_ping(&mut state, TuiEvent::Finished(None));
         let mut all_terminal = Terminal::new(ratatui::backend::TestBackend::new(160, 50)).unwrap();
         all_terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
@@ -670,7 +748,7 @@ mod tests {
             let mut terminal =
                 Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
             terminal
-                .draw(|frame| draw_statistics(frame, state.stats[0], area, false))
+                .draw(|frame| draw_statistics(frame, state.stats[0], state.settled[0], area, false))
                 .unwrap();
             let buffer = terminal.backend().buffer();
             let text: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
@@ -693,7 +771,9 @@ mod tests {
             let mut terminal =
                 Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
             terminal
-                .draw(|frame| draw_statistics(frame, state.stats[0], area, show_all))
+                .draw(|frame| {
+                    draw_statistics(frame, state.stats[0], state.settled[0], area, show_all)
+                })
                 .unwrap();
             let buffer = terminal.backend().buffer();
             let separators: Vec<u16> = (1..area.width - 1)
@@ -730,7 +810,7 @@ mod tests {
         let mut terminal =
             Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
         terminal
-            .draw(|frame| draw_statistics(frame, state.stats[0], area, false))
+            .draw(|frame| draw_statistics(frame, state.stats[0], state.settled[0], area, false))
             .unwrap();
         let buffer = terminal.backend().buffer();
         let positions = |row: u16, text: &str| {
@@ -795,7 +875,7 @@ mod tests {
             let area = Rect::new(0, 0, width, 4);
             let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, 4)).unwrap();
             terminal
-                .draw(|frame| draw_statistics(frame, stats, area, false))
+                .draw(|frame| draw_statistics(frame, stats, stats.sent, area, false))
                 .unwrap();
             let text: String = terminal
                 .backend()
