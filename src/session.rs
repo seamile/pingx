@@ -1783,7 +1783,7 @@ mod tests {
 
     #[test]
     fn tui_protocol_label_reports_mixed_targets() {
-        let targets = vec!["example.com".to_string(), "example.com:443".to_string()];
+        let targets = ["example.com".to_string(), "example.com:443".to_string()];
         let protocols = HashMap::from([
             ("example.com".to_string(), crate::cli::Protocol::Icmp),
             (
