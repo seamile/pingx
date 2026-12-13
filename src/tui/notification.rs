@@ -1,11 +1,11 @@
-use super::{DESTINATION, TEXT, viewport};
+use super::{DESTINATION, TEXT, truncate, viewport};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 use std::time::{Duration, Instant};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 const DEFAULT_DISPLAY_DURATION: Duration = Duration::from_secs(5);
 const ERROR_BACKGROUND: Color = Color::Rgb(64, 24, 24);
@@ -103,7 +103,7 @@ fn wrap_words(message: &str, max_width: u16) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
     for word in message.split_whitespace() {
-        let word = fit_word(word, max_width);
+        let word = truncate(word, max_width as u16);
         if line.is_empty() {
             line = word;
         } else if line.width() + 1 + word.width() <= max_width {
@@ -121,27 +121,6 @@ fn wrap_words(message: &str, max_width: u16) -> Vec<String> {
         lines.push(String::new());
     }
     lines
-}
-
-fn fit_word(word: &str, max_width: usize) -> String {
-    if word.width() <= max_width {
-        return word.to_string();
-    }
-    if max_width <= 3 {
-        return ".".repeat(max_width);
-    }
-    let mut result = String::new();
-    let mut width = 0;
-    for character in word.chars() {
-        let character_width = character.width().unwrap_or(0);
-        if width + character_width > max_width - 3 {
-            break;
-        }
-        width += character_width;
-        result.push(character);
-    }
-    result.push_str("...");
-    result
 }
 
 #[cfg(test)]
