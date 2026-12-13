@@ -55,14 +55,16 @@ impl TraceSession {
         run_trace(self.cli.clone(), output, None, None).await
     }
 
-    pub async fn run_tui(&self) -> Result<()> {
+    pub async fn run_tui(&self) -> Result<bool> {
         let (update_tx, update_rx) = tokio::sync::mpsc::channel(128);
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let cancelled = cancel_tx.clone();
         let cli = self.cli.clone();
         let task = tokio::spawn(async move {
             run_trace(cli, TraceOutput::Tui, Some(update_tx), Some(cancel_rx)).await
         });
-        crate::tui::run_trace(update_rx, task, cancel_tx).await
+        crate::tui::run_trace(update_rx, task, cancel_tx).await?;
+        Ok(*cancelled.borrow())
     }
 
     #[cfg(target_os = "macos")]

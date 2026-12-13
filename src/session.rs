@@ -366,13 +366,15 @@ impl Session {
         Ok(())
     }
 
-    pub async fn run_tui(&self) -> Result<()> {
+    pub async fn run_tui(&self) -> Result<bool> {
         let (update_tx, update_rx) = tokio::sync::mpsc::channel(128);
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let cancelled = cancel_tx.clone();
         let session = Self::new(self.cli.clone());
         let task =
             tokio::spawn(async move { session.run_impl(false, Some(update_tx), cancel_rx).await });
-        crate::tui::run_ping(update_rx, task, cancel_tx).await
+        crate::tui::run_ping(update_rx, task, cancel_tx).await?;
+        Ok(*cancelled.borrow())
     }
 
     #[cfg(target_os = "macos")]

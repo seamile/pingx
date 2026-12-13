@@ -564,6 +564,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
         if operation_uses_tui(&operation) {
             let (update_tx, update_rx) = tokio::sync::mpsc::channel(128);
             let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+            let cancelled = cancel_tx.clone();
             let task_operation = operation.clone();
             let task = tokio::spawn(async move {
                 let code = run_client_protocol(
@@ -579,10 +580,11 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 );
                 Ok(code)
             });
-            return match operation {
+            let code = match operation {
                 Operation::Ping(_) => crate::tui::run_ping(update_rx, task, cancel_tx).await,
                 Operation::Trace(_) => crate::tui::run_trace(update_rx, task, cancel_tx).await,
-            };
+            }?;
+            return Ok(if *cancelled.borrow() { 130 } else { code });
         }
         run_client_protocol(operation, json_path, None, None).await
     }

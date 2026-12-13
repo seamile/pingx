@@ -115,13 +115,17 @@ async fn main() {
             std::process::exit(1);
         }
         let session = traceroute::TraceSession::new(args);
-        let result = if tui_enabled {
-            session.run_tui().await
-        } else {
-            session.run().await
-        };
-        if let Err(e) = result {
-            eprintln!("pingx: {}", e);
+        if tui_enabled {
+            match session.run_tui().await {
+                Ok(true) => std::process::exit(130),
+                Ok(false) => {}
+                Err(error) => {
+                    eprintln!("pingx: {error}");
+                    std::process::exit(1);
+                }
+            }
+        } else if let Err(error) = session.run().await {
+            eprintln!("pingx: {error}");
             std::process::exit(1);
         }
         return;
@@ -216,14 +220,17 @@ async fn main() {
     }
 
     let session = Session::new(args);
-    let result = if tui_enabled {
-        session.run_tui().await
-    } else {
-        session.run().await
-    };
-
-    if let Err(e) = result {
-        eprintln!("pingx: {}", e);
+    if tui_enabled {
+        match session.run_tui().await {
+            Ok(true) => std::process::exit(130),
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("pingx: {error}");
+                std::process::exit(1);
+            }
+        }
+    } else if let Err(error) = session.run().await {
+        eprintln!("pingx: {error}");
         std::process::exit(1);
     }
 }
