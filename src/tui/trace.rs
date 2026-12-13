@@ -88,6 +88,7 @@ pub(super) fn draw_trace(frame: &mut Frame, state: &TraceState) {
         sections[2],
         &[("↑/↓", "select hop"), ("q/esc", "quit")],
     );
+    state.notifications.draw(frame);
 }
 
 fn draw_map(frame: &mut Frame, state: &TraceState, area: ratatui::layout::Rect) {

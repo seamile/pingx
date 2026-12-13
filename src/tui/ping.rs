@@ -101,6 +101,7 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
     }
     shortcuts.push(("q/esc", "quit"));
     draw_footer(frame, sections[2], &shortcuts);
+    state.notifications.draw(frame);
 }
 
 pub(super) fn hit_test_target(

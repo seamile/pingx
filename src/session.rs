@@ -343,6 +343,17 @@ fn probe_limits(
     if tui { (None, None) } else { (count, deadline) }
 }
 
+async fn report_error(
+    tui_updates: &Option<tokio::sync::mpsc::Sender<crate::tui::TuiEvent>>,
+    message: String,
+) {
+    if let Some(updates) = tui_updates {
+        let _ = updates.send(crate::tui::TuiEvent::Error(message)).await;
+    } else {
+        eprintln!("{message}");
+    }
+}
+
 impl Session {
     pub fn new(cli: Cli) -> Self {
         Self { cli }
@@ -426,7 +437,8 @@ impl Session {
                 match crate::utils::detect_protocol(&self.cli, target_string) {
                     Ok(res) => res,
                     Err(e) => {
-                        eprintln!("pingx: {}: {}", target_string, e);
+                        report_error(&tui_updates, format!("pingx: {}: {}", target_string, e))
+                            .await;
                         if !multi_target {
                             return Err(e);
                         }
@@ -441,7 +453,8 @@ impl Session {
                     let probe_addrs = match addresses_to_probe(addrs, &protocol).await {
                         Ok(addrs) => addrs,
                         Err(e) => {
-                            eprintln!("pingx: {}: {}", target_string, e);
+                            report_error(&tui_updates, format!("pingx: {}: {}", target_string, e))
+                                .await;
                             if !multi_target {
                                 return Err(e);
                             }
@@ -471,7 +484,13 @@ impl Session {
                                     Err(e) => {
                                         let error = anyhow::anyhow!(e);
                                         let family = if is_ipv6 { "IPv6" } else { "IPv4" };
-                                        eprintln!("Failed to create {family} ICMP client: {error}");
+                                        report_error(
+                                            &tui_updates,
+                                            format!(
+                                                "Failed to create {family} ICMP client: {error}"
+                                            ),
+                                        )
+                                        .await;
                                         target_error = Some(error);
                                         continue;
                                     }
@@ -522,7 +541,7 @@ impl Session {
                     }
                 }
                 Err(e) => {
-                    eprintln!("pingx: {}: {}", target_string, e);
+                    report_error(&tui_updates, format!("pingx: {}: {}", target_string, e)).await;
                     if !multi_target {
                         return Err(e);
                     }
@@ -646,7 +665,9 @@ impl Session {
                             }
                             drop(permit);
                         }
-                        Err(error) => eprintln!("Probe task failed: {}", error),
+                        Err(error) => {
+                            report_error(&tui_updates, format!("Probe task failed: {error}")).await;
+                        }
                     }
                     if waiting_for_shutdown && tasks.is_empty() {
                         break;
@@ -1185,6 +1206,16 @@ mod tests {
             addresses: ips.iter().map(|ip| json_address(ip)).collect(),
             timestamp: None,
         }
+    }
+
+    #[tokio::test]
+    async fn tui_errors_are_forwarded_as_events() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        report_error(&Some(tx), "pingx: bad target".into()).await;
+        let crate::tui::TuiEvent::Error(message) = rx.recv().await.unwrap() else {
+            panic!("expected a TUI error event");
+        };
+        assert_eq!(message, "pingx: bad target");
     }
 
     #[test]

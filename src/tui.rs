@@ -17,9 +17,11 @@ use tokio::task::JoinHandle;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 mod map;
+mod notification;
 mod ping;
 mod trace;
 
+use notification::Notifications;
 use ping::draw_ping;
 use trace::draw_trace;
 
@@ -317,6 +319,7 @@ pub enum TuiEvent {
     Tick,
     #[serde(skip)]
     Finished(Option<String>),
+    Error(String),
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -362,6 +365,7 @@ struct PingState {
     stats: Vec<TuiPingStats>,
     settled: Vec<u64>,
     latest: Vec<u64>,
+    notifications: Notifications,
 }
 
 #[derive(Default)]
@@ -381,6 +385,7 @@ struct TraceState {
     hops: Vec<TuiTraceHop>,
     endpoint: Option<TuiTraceNode>,
     map_cache: std::cell::RefCell<Option<map::MapCache>>,
+    notifications: Notifications,
 }
 
 struct TuiLoopState<'a, S> {
@@ -531,8 +536,14 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
                 .started_at
                 .map(|started| started.elapsed().as_secs_f64() * 1000.0)
                 .unwrap_or(state.elapsed_ms);
-            state.status = error.unwrap_or_else(|| "Finished".to_string());
+            if let Some(error) = error {
+                state.notifications.error(error);
+                state.status = "Error".to_string();
+            } else {
+                state.status = "Finished".to_string();
+            }
         }
+        TuiEvent::Error(error) => state.notifications.error(error),
         _ => {}
     }
 }
@@ -624,8 +635,14 @@ fn update_trace(state: &mut TraceState, event: TuiEvent) {
         }
         TuiEvent::Tick => state.pulse = !state.pulse,
         TuiEvent::Finished(error) => {
-            state.status = error.unwrap_or_else(|| "Finished".to_string());
+            if let Some(error) = error {
+                state.notifications.error(error);
+                state.status = "Error".to_string();
+            } else {
+                state.status = "Finished".to_string();
+            }
         }
+        TuiEvent::Error(error) => state.notifications.error(error),
         _ => {}
     }
 }
