@@ -241,6 +241,48 @@ fn x_ticks(first: u64) -> impl Iterator<Item = u64> {
     (0..6).map(move |index| first + index * 5)
 }
 
+fn selected_location(state: &PingState) -> Option<&str> {
+    if state.show_all {
+        return None;
+    }
+    match state.locations.get(state.selected) {
+        Some(Some(location)) => Some(location),
+        _ => Some("unknown location"),
+    }
+}
+
+fn draw_location(frame: &mut Frame, location: &str, area: Rect) {
+    let available_width = area.width.saturating_sub(2);
+    if available_width < 8 || area.height < 3 {
+        return;
+    }
+    let location = truncate(location, available_width.saturating_sub(4));
+    let width = location.width() as u16 + 4;
+    let left = area.right() - width;
+    let bottom = area.y + 2;
+    let text_area = Rect::new(left + 2, area.y + 1, width - 4, 1);
+    let border_style = Style::default().fg(BORDER);
+    let blank = " ".repeat(usize::from(width - 2));
+    let border = "─".repeat(usize::from(width - 2));
+    let buffer = frame.buffer_mut();
+    for row in area.y + 1..=bottom {
+        buffer.set_string(left + 1, row, &blank, Style::default());
+    }
+    buffer.set_string(left, area.y, "┬", border_style);
+    for row in area.y + 1..bottom {
+        buffer.set_string(left, row, "│", border_style);
+    }
+    buffer.set_string(left, bottom, "╰", border_style);
+    buffer.set_string(left + 1, bottom, &border, border_style);
+    buffer.set_string(area.right() - 1, bottom, "┤", border_style);
+    frame.render_widget(
+        Paragraph::new(location)
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(PRIMARY)),
+        text_area,
+    );
+}
+
 fn draw_chart(frame: &mut Frame, state: &PingState, area: Rect) {
     let block = panel("Latency (ms)");
     let inner = block.inner(area);
@@ -321,6 +363,9 @@ fn draw_chart(frame: &mut Frame, state: &PingState, area: Rect) {
             );
             occupied_until = column + label.len() as u16 + 1;
         }
+    }
+    if let Some(location) = selected_location(state) {
+        draw_location(frame, location, area);
     }
 }
 
@@ -593,6 +638,10 @@ mod tests {
                 ],
                 interval_secs: 1.0,
                 sort_mode: crate::cli::SortMode::Default,
+                locations: vec![
+                    Some("Guangzhou, Guangdong, China".into()),
+                    Some("Shanghai, Shanghai, China".into()),
+                ],
             },
         );
         state
@@ -956,6 +1005,7 @@ mod tests {
                 addresses: vec!["example.com".into()],
                 interval_secs: 1.0,
                 sort_mode: crate::cli::SortMode::Default,
+                locations: vec![None],
             },
         );
         assert!(!state.show_all);
@@ -980,6 +1030,79 @@ mod tests {
         assert!(!text.contains("cycle sort"));
         assert!(text.contains("Targets (default order)"));
         assert!(!text.contains("Ctrl+C"));
+    }
+
+    #[test]
+    fn selected_location_switches_with_target_and_hides_in_all_view() {
+        let mut state = state();
+        state.show_all = false;
+        state.selected = 0;
+        let area = Rect::new(0, 0, 120, 30);
+        let layout = ping_layout(area);
+        let chart_area =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(STAT_PANEL_HEIGHT)])
+                .split(layout.content)[0];
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
+
+        terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
+        let (column, row) =
+            find_text(terminal.backend().buffer(), "Guangzhou, Guangdong, China").unwrap();
+        assert_eq!(row, chart_area.y + 1);
+        assert_eq!(
+            column + "Guangzhou, Guangdong, China".len() as u16,
+            chart_area.right() - 2
+        );
+        let left = column - 2;
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(left, chart_area.y)].symbol(), "┬");
+        assert_eq!(buffer[(left, chart_area.y + 2)].symbol(), "╰");
+        assert_eq!(buffer[(chart_area.right() - 1, chart_area.y)].symbol(), "╮");
+        assert_eq!(
+            buffer[(chart_area.right() - 1, chart_area.y + 2)].symbol(),
+            "┤"
+        );
+
+        state.selected = 1;
+        terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
+        assert!(find_text(terminal.backend().buffer(), "Shanghai, Shanghai, China").is_some());
+        assert!(find_text(terminal.backend().buffer(), "Guangzhou, Guangdong, China").is_none());
+
+        state.show_all = true;
+        terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(!text.contains("Shanghai, Shanghai, China"));
+        assert!(!text.contains("unknown location"));
+    }
+
+    #[test]
+    fn missing_location_placeholder_and_long_labels_are_handled() {
+        let mut state = state();
+        state.show_all = false;
+        state.selected = 0;
+        state.locations[0] = None;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
+        assert!(find_text(terminal.backend().buffer(), "unknown location").is_some());
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(20, 5)).unwrap();
+        terminal
+            .draw(|frame| draw_location(frame, &"A".repeat(40), frame.area()))
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("..."));
     }
 
     #[test]

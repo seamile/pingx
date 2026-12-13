@@ -584,6 +584,17 @@ impl Session {
                 .iter()
                 .map(|entry| crate::utils::target_label(&entry._target, entry._address))
                 .collect();
+            let geo = crate::geoip::GeoIpManager::new().ok();
+            let locations = stats
+                .iter()
+                .map(|entry| {
+                    geo.as_ref()
+                        .and_then(|manager| manager.lookup(entry._address))
+                        .and_then(|record| {
+                            Self::location_label(&record.city, &record.region, &record.country)
+                        })
+                })
+                .collect();
             updates
                 .send(crate::tui::TuiEvent::PingSetup {
                     target: targets.join(", "),
@@ -591,6 +602,7 @@ impl Session {
                     addresses,
                     interval_secs: self.cli.interval.as_secs_f64(),
                     sort_mode: self.cli.sort,
+                    locations,
                 })
                 .await
                 .ok();
@@ -995,6 +1007,21 @@ impl Session {
         }
     }
 
+    fn location_label(city: &str, region: &str, country: &str) -> Option<String> {
+        let parts = [city, region, country].map(|value| {
+            let value = value.trim();
+            if value.is_empty() || value == "-" {
+                "-".to_string()
+            } else {
+                value.to_string()
+            }
+        });
+        parts
+            .iter()
+            .any(|part| part != "-")
+            .then(|| parts.join(", "))
+    }
+
     fn styled_label(target: &str, country: Option<&str>, address: std::net::IpAddr) -> String {
         let label = match country {
             Some(code) => format!("[{}] {}", code, target),
@@ -1227,6 +1254,19 @@ mod tests {
             panic!("expected a TUI error event");
         };
         assert_eq!(message, "pingx: bad target");
+    }
+
+    #[test]
+    fn tui_location_label_formats_available_and_missing_parts() {
+        assert_eq!(
+            Session::location_label("Guangzhou", "Guangdong", "China"),
+            Some("Guangzhou, Guangdong, China".to_string())
+        );
+        assert_eq!(
+            Session::location_label("Guangzhou", "", " - "),
+            Some("Guangzhou, -, -".to_string())
+        );
+        assert_eq!(Session::location_label("", "-", " "), None);
     }
 
     #[test]

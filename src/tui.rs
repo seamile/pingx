@@ -346,13 +346,16 @@ mod tests {
         )
         .unwrap();
 
-        assert!(matches!(
-            event,
-            TuiEvent::PingSetup {
-                sort_mode: crate::cli::SortMode::Default,
-                ..
-            }
-        ));
+        let TuiEvent::PingSetup {
+            sort_mode,
+            locations,
+            ..
+        } = event
+        else {
+            panic!("expected a PingSetup event");
+        };
+        assert_eq!(sort_mode, crate::cli::SortMode::Default);
+        assert!(locations.is_empty());
     }
 }
 
@@ -365,6 +368,8 @@ pub enum TuiEvent {
         interval_secs: f64,
         #[serde(default)]
         sort_mode: crate::cli::SortMode,
+        #[serde(default)]
+        locations: Vec<Option<String>>,
     },
     PingSent {
         index: usize,
@@ -441,6 +446,7 @@ pub struct TuiPingStats {
 struct PingState {
     protocol: String,
     addresses: Vec<String>,
+    locations: Vec<Option<String>>,
     selected: usize,
     show_all: bool,
     display_order: Vec<usize>,
@@ -575,6 +581,7 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
             addresses,
             interval_secs,
             sort_mode,
+            locations,
         } => {
             state.protocol = protocol;
             state.samples = vec![BTreeMap::new(); addresses.len()];
@@ -582,6 +589,7 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
             state.settled = vec![0; addresses.len()];
             state.latest = vec![0; addresses.len()];
             state.addresses = addresses;
+            state.locations = locations;
             state.selected = 0;
             state.show_all = state.addresses.len() > 1;
             state.display_order = (0..state.addresses.len()).collect();
