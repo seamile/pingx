@@ -344,15 +344,17 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 anyhow::ensure!(ping.size <= u16::MAX as usize, "packet size is too large");
                 anyhow::ensure!(ping.interval_ns > 0, "interval must be positive");
                 anyhow::ensure!(ping.timeout_ns > 0, "timeout must be positive");
-                anyhow::ensure!(
-                    ping.deadline_ns.is_none_or(|deadline| deadline > 0),
-                    "deadline must be positive"
-                );
-                anyhow::ensure!(
-                    ping.count
-                        .is_none_or(|count| (1..=10_000_000).contains(&count)),
-                    "count is outside the helper limit"
-                );
+                if !ping.tui {
+                    anyhow::ensure!(
+                        ping.deadline_ns.is_none_or(|deadline| deadline > 0),
+                        "deadline must be positive"
+                    );
+                    anyhow::ensure!(
+                        ping.count
+                            .is_none_or(|count| (1..=10_000_000).contains(&count)),
+                        "count is outside the helper limit"
+                    );
+                }
                 validate_interface(ping.interface.as_deref())?;
                 let cli = ping.to_cli();
                 for target in &ping.targets {
@@ -2264,6 +2266,18 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 ping.size = crate::probe::udp_error::MAX_UDP_PAYLOAD + 1;
             }
             assert!(validate_operation(&operation).is_err());
+        }
+
+        #[test]
+        fn tui_ignores_ping_count_and_deadline_helper_limits() {
+            let mut ping = ping_operation();
+            ping.tui = true;
+            ping.count = Some(10_000_001);
+            ping.deadline_ns = Some(0);
+            validate_operation(&Operation::Ping(ping.clone())).unwrap();
+
+            ping.tui = false;
+            assert!(validate_operation(&Operation::Ping(ping)).is_err());
         }
 
         #[test]
