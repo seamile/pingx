@@ -60,6 +60,52 @@ pub(super) fn selected_node(state: &TraceState) -> Option<&TuiTraceNode> {
     state.endpoint.as_ref().filter(|_| row == state.selected)
 }
 
+pub(super) fn selected_identity(state: &TraceState) -> Option<(Option<u8>, &str)> {
+    let mut row = 0;
+    for hop in &state.hops {
+        for node in &hop.nodes {
+            if row == state.selected {
+                return Some((Some(hop.ttl), &node.ip));
+            }
+            row += 1;
+        }
+        if hop.nodes.is_empty() {
+            if row == state.selected {
+                return None;
+            }
+            row += 1;
+        }
+    }
+    state
+        .endpoint
+        .as_ref()
+        .filter(|_| row == state.selected)
+        .map(|node| (None, node.ip.as_str()))
+}
+
+pub(super) fn row_for_identity(
+    hops: &[TuiTraceHop],
+    endpoint: Option<&TuiTraceNode>,
+    ttl: Option<u8>,
+    ip: &str,
+) -> Option<usize> {
+    let mut row = 0;
+    for hop in hops {
+        for node in &hop.nodes {
+            if Some(hop.ttl) == ttl && node.ip == ip {
+                return Some(row);
+            }
+            row += 1;
+        }
+        if hop.nodes.is_empty() {
+            row += 1;
+        }
+    }
+    endpoint
+        .filter(|node| ttl.is_none() && node.ip == ip)
+        .map(|_| row)
+}
+
 pub(super) fn draw_trace(frame: &mut Frame, state: &TraceState) {
     let area = viewport(frame.area());
     let sections = Layout::vertical([
@@ -1174,6 +1220,56 @@ mod tests {
                 .flow_started_at
                 .is_some_and(|started| started > started_at)
         );
+    }
+
+    #[test]
+    fn trace_updates_keep_the_selected_node_when_earlier_hops_expand() {
+        let mut state = TraceState::default();
+        update_trace(
+            &mut state,
+            TuiEvent::TraceUpdate {
+                hops: vec![
+                    TuiTraceHop {
+                        ttl: 1,
+                        nodes: vec![node("192.0.2.1", 1.0, None, None, false)],
+                    },
+                    TuiTraceHop {
+                        ttl: 2,
+                        nodes: vec![node("192.0.2.3", 2.0, None, None, false)],
+                    },
+                ],
+                sent_hops: 2,
+                endpoint: None,
+            },
+        );
+        update_trace(&mut state, TuiEvent::Navigate(1));
+        let ripple_started_at = Instant::now() - Duration::from_secs(1);
+        state.ripple_started_at = Some(ripple_started_at);
+
+        update_trace(
+            &mut state,
+            TuiEvent::TraceUpdate {
+                hops: vec![
+                    TuiTraceHop {
+                        ttl: 1,
+                        nodes: vec![
+                            node("192.0.2.1", 1.0, None, None, false),
+                            node("192.0.2.2", 2.0, None, None, false),
+                        ],
+                    },
+                    TuiTraceHop {
+                        ttl: 2,
+                        nodes: vec![node("192.0.2.3", 2.0, None, None, false)],
+                    },
+                ],
+                sent_hops: 2,
+                endpoint: None,
+            },
+        );
+
+        assert_eq!(state.selected, 2);
+        assert_eq!(selected_node(&state).unwrap().ip, "192.0.2.3");
+        assert_eq!(state.ripple_started_at, Some(ripple_started_at));
     }
 
     #[test]

@@ -406,7 +406,7 @@ struct TraceState {
     status: String,
     selected: usize,
     pulse: bool,
-    ripple_selected: Option<(usize, String)>,
+    ripple_selected: Option<(Option<u8>, String)>,
     ripple_started_at: Option<Instant>,
     flow_route: Vec<(f64, f64)>,
     flow_started_at: Option<Instant>,
@@ -658,11 +658,19 @@ fn update_trace(state: &mut TraceState, event: TuiEvent) {
             sent_hops,
             endpoint,
         } => {
+            let selected_identity =
+                trace::selected_identity(state).map(|(ttl, ip)| (ttl, ip.to_string()));
             state.hops = hops;
             state.sent_hops = sent_hops;
             state.endpoint = endpoint;
             let node_count = trace::row_count(state);
-            state.selected = state.selected.min(node_count.saturating_sub(1));
+            let fallback = state.selected.min(node_count.saturating_sub(1));
+            state.selected = selected_identity
+                .as_ref()
+                .and_then(|(ttl, ip)| {
+                    trace::row_for_identity(&state.hops, state.endpoint.as_ref(), *ttl, ip)
+                })
+                .unwrap_or(fallback);
             refresh_trace_ripple(state);
             refresh_trace_flow(state);
         }
@@ -701,7 +709,7 @@ fn update_trace(state: &mut TraceState, event: TuiEvent) {
 }
 
 fn refresh_trace_ripple(state: &mut TraceState) {
-    let selected = trace::selected_node(state).map(|node| (state.selected, node.ip.clone()));
+    let selected = trace::selected_identity(state).map(|(ttl, ip)| (ttl, ip.to_string()));
     if state.ripple_selected != selected {
         state.ripple_selected = selected;
         state.ripple_started_at = state.ripple_selected.as_ref().map(|_| Instant::now());
