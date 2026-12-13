@@ -542,13 +542,7 @@ impl Session {
                 .to_string();
             let addresses = stats
                 .iter()
-                .map(|entry| {
-                    let count = stats
-                        .iter()
-                        .filter(|other| other._target == entry._target)
-                        .count();
-                    crate::tui::ping_target_label(&entry._target, entry._address, count)
-                })
+                .map(|entry| crate::tui::ping_target_label(&entry._target, entry._address))
                 .collect();
             updates
                 .send(crate::tui::TuiEvent::PingSetup {

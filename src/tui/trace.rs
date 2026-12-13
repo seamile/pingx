@@ -11,8 +11,8 @@ const RIPPLE_MAX_ROWS: f64 = 3.0;
 const RIPPLE_MAX_AREA_FRACTION: f64 = 0.2;
 const RIPPLE_MIN_PROGRESS: f64 = 0.02;
 const RIPPLE_MAX_PROGRESS: f64 = 0.98;
-const FLOW_PERIOD_SECS: f64 = 2.4;
-const FLOW_PULSE_COUNT: usize = 3;
+const FLOW_ROWS_PER_SEC: f64 = 6.0;
+const FLOW_SPAWN_INTERVAL_SECS: f64 = 1.0;
 
 #[derive(Clone, Copy)]
 struct MapMarker {
@@ -264,11 +264,20 @@ fn flow_dashes(
     }
     let dash_pixels = (cell.1 * 0.35).clamp(2.0, 6.0).min(total_length / 12.0);
     let elapsed = now.saturating_duration_since(started_at).as_secs_f64();
-    let mut dashes = Vec::with_capacity(FLOW_PULSE_COUNT);
-    for pulse in 0..FLOW_PULSE_COUNT {
-        let progress =
-            (elapsed / FLOW_PERIOD_SECS + pulse as f64 / FLOW_PULSE_COUNT as f64).rem_euclid(1.0);
-        let mut remaining = progress * total_length;
+    let speed = flow_pixels_per_second(cell);
+    if speed <= 0.0 {
+        return Vec::new();
+    }
+    let travel_secs = total_length / speed;
+    let latest_spawn = (elapsed / FLOW_SPAWN_INTERVAL_SECS).floor() as u64;
+    let first_spawn = ((elapsed - travel_secs).max(0.0) / FLOW_SPAWN_INTERVAL_SECS).ceil() as u64;
+    let mut dashes =
+        Vec::with_capacity(latest_spawn.saturating_sub(first_spawn).saturating_add(1) as usize);
+    for spawn in first_spawn..=latest_spawn {
+        let mut remaining = (elapsed - spawn as f64 * FLOW_SPAWN_INTERVAL_SECS) * speed;
+        if remaining < 0.0 || remaining > total_length {
+            continue;
+        }
         for segment in &segments {
             if remaining <= segment.length {
                 let local = remaining.min(segment.length);
@@ -288,6 +297,10 @@ fn flow_dashes(
         }
     }
     dashes
+}
+
+fn flow_pixels_per_second(cell: (f64, f64)) -> f64 {
+    FLOW_ROWS_PER_SEC * cell.1
 }
 
 fn ripple_rings(
@@ -403,6 +416,77 @@ pub(super) fn trace_route(state: &TraceState) -> Vec<(f64, f64)> {
     route
 }
 
+pub(super) fn hit_test(state: &TraceState, area: Rect, column: u16, row: u16) -> Option<usize> {
+    let area = viewport(area);
+    let sections = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(0),
+        Constraint::Length(3),
+    ])
+    .split(area);
+    let body =
+        Layout::horizontal([Constraint::Min(0), Constraint::Percentage(30)]).split(sections[1]);
+
+    let hops = panel("Hops").inner(body[1]);
+    if column >= hops.x
+        && column < hops.right()
+        && row >= hops.y.saturating_add(1)
+        && row < hops.bottom()
+    {
+        let visible_height = usize::from(hops.height.saturating_sub(1));
+        if visible_height > 0 {
+            let first_visible = state
+                .selected
+                .saturating_add(1)
+                .saturating_sub(visible_height);
+            let row = first_visible + usize::from(row.saturating_sub(hops.y.saturating_add(1)));
+            if row < row_count(state) {
+                return Some(row);
+            }
+        }
+    }
+
+    let map = panel("Map").inner(body[0]);
+    if column < map.x || column >= map.right() || row < map.y || row >= map.bottom() {
+        return None;
+    }
+    let locations: Vec<_> = state
+        .hops
+        .iter()
+        .flat_map(|hop| hop.nodes.iter())
+        .chain(state.endpoint.iter())
+        .filter_map(|node| Some((node.longitude?, node.latitude?, node)))
+        .collect();
+    let cell = cell_dimensions();
+    let view = map::view(&locations, map, cell.0 / cell.1);
+    let clicked = (column - map.x, row - map.y);
+    let mut selected = 0;
+    for hop in &state.hops {
+        if hop.nodes.is_empty() {
+            selected += 1;
+            continue;
+        }
+        for node in &hop.nodes {
+            if let (Some(longitude), Some(latitude)) = (node.longitude, node.latitude) {
+                let longitude = view.longitude(longitude);
+                if marker_cell(longitude, latitude, view, map) == clicked {
+                    return Some(selected);
+                }
+            }
+            selected += 1;
+        }
+    }
+    if let Some(endpoint) = &state.endpoint
+        && let (Some(longitude), Some(latitude)) = (endpoint.longitude, endpoint.latitude)
+    {
+        let longitude = view.longitude(longitude);
+        if marker_cell(longitude, latitude, view, map) == clicked {
+            return Some(selected);
+        }
+    }
+    None
+}
+
 fn draw_hops(frame: &mut Frame, state: &TraceState, area: ratatui::layout::Rect) {
     let block = panel("Hops");
     let inner = block.inner(area);
@@ -469,8 +553,7 @@ fn draw_hops(frame: &mut Frame, state: &TraceState, area: ratatui::layout::Rect)
         .header(header)
         .row_highlight_style(
             Style::default()
-                .fg(PRIMARY)
-                .bg(Color::Rgb(35, 48, 64))
+                .add_modifier(Modifier::REVERSED)
                 .add_modifier(Modifier::BOLD),
         ),
         inner,
@@ -500,6 +583,19 @@ mod tests {
             country: None,
             destination,
         }
+    }
+
+    fn trace_areas(area: Rect) -> (Rect, Rect) {
+        let area = viewport(area);
+        let sections = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Min(0),
+            Constraint::Length(3),
+        ])
+        .split(area);
+        let body =
+            Layout::horizontal([Constraint::Min(0), Constraint::Percentage(30)]).split(sections[1]);
+        (body[0], body[1])
     }
     #[test]
     fn route_skips_missing_hops_and_uses_fastest_node() {
@@ -671,6 +767,76 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(text.contains("203.0.113.99"));
+    }
+
+    #[test]
+    fn mouse_hops_and_map_hit_tests_select_rows() {
+        let mut state = TraceState {
+            hops: vec![TuiTraceHop {
+                ttl: 1,
+                nodes: vec![
+                    node("1.1.1.1", 1.0, Some(30.0), Some(110.0), false),
+                    node("2.2.2.2", 2.0, Some(30.0), Some(110.0), false),
+                ],
+            }],
+            ..Default::default()
+        };
+        let area = Rect::new(0, 0, 120, 30);
+        let (map_area, hops_area) = trace_areas(area);
+        let hops = panel("Hops").inner(hops_area);
+        assert_eq!(hit_test(&state, area, hops.x, hops.y), None);
+        assert_eq!(hit_test(&state, area, hops.x, hops.y + 1), Some(0));
+        assert_eq!(hit_test(&state, area, hops.x, hops.y + 2), Some(1));
+
+        let locations: Vec<_> = state
+            .hops
+            .iter()
+            .flat_map(|hop| hop.nodes.iter())
+            .filter_map(|node| Some((node.longitude?, node.latitude?, node)))
+            .collect();
+        let cell = cell_dimensions();
+        let map = panel("Map").inner(map_area);
+        let view = map::view(&locations, map, cell.0 / cell.1);
+        let marker = marker_cell(view.longitude(110.0), 30.0, view, map);
+        assert_eq!(
+            hit_test(&state, area, map.x + marker.0, map.y + marker.1),
+            Some(0)
+        );
+        update_trace(
+            &mut state,
+            TuiEvent::Mouse {
+                column: map.x + marker.0,
+                row: map.y + marker.1,
+                width: area.width,
+                height: area.height,
+            },
+        );
+        assert_eq!(state.selected, 0);
+    }
+
+    #[test]
+    fn selected_hops_use_reverse_video() {
+        let state = TraceState {
+            hops: vec![TuiTraceHop {
+                ttl: 1,
+                nodes: vec![node("1.1.1.1", 1.0, None, None, false)],
+            }],
+            ..Default::default()
+        };
+        let area = Rect::new(0, 0, 100, 20);
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| draw_hops(frame, &state, frame.area()))
+            .unwrap();
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .any(|cell| cell.modifier.contains(Modifier::REVERSED))
+        );
     }
 
     #[test]
@@ -858,7 +1024,7 @@ mod tests {
         let area = Rect::new(0, 0, 100, 30);
         let started_at = Instant::now();
         let first = flow_dashes(&route, Some(started_at), started_at, view, area, (1.0, 2.0));
-        assert_eq!(first.len(), 3);
+        assert_eq!(first.len(), 1);
         assert!(first[0].0 < 1.0 && first[0].2 < 1.0);
         let later = flow_dashes(
             &route,
@@ -868,7 +1034,18 @@ mod tests {
             area,
             (1.0, 2.0),
         );
+        assert_eq!(later.len(), 1);
         assert_ne!(first[0], later[0]);
+        let one_second = flow_dashes(
+            &route,
+            Some(started_at),
+            started_at + Duration::from_secs(1),
+            view,
+            area,
+            (1.0, 2.0),
+        );
+        assert_eq!(one_second.len(), 2);
+        assert!(one_second[1].0 < 1.0 && one_second[1].2 < 1.0);
         assert!(
             flow_dashes(
                 &route[..1],
@@ -881,6 +1058,12 @@ mod tests {
             .is_empty()
         );
         assert!(flow_dashes(&route, None, started_at, view, area, (1.0, 2.0)).is_empty());
+    }
+
+    #[test]
+    fn flow_speed_is_independent_of_route_length() {
+        assert!((flow_pixels_per_second((1.0, 2.0)) - 12.0).abs() < 1e-9);
+        assert!((flow_pixels_per_second((1.0, 4.0)) - 24.0).abs() < 1e-9);
     }
 
     #[test]

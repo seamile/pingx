@@ -1,5 +1,8 @@
 use anyhow::{Context, Result};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    MouseButton, MouseEventKind,
+};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -113,14 +116,12 @@ fn truncate(text: &str, width: u16) -> String {
     result
 }
 
-pub fn ping_target_label(target: &str, address: std::net::IpAddr, address_count: usize) -> String {
+pub fn ping_target_label(target: &str, address: std::net::IpAddr) -> String {
     if target.parse::<std::net::IpAddr>().is_ok() || target.parse::<std::net::SocketAddr>().is_ok()
     {
         address.to_string()
-    } else if address_count > 1 {
-        format!("{target} ({address})")
     } else {
-        target.to_string()
+        format!("{target} ({address})")
     }
 }
 
@@ -206,9 +207,9 @@ mod tests {
     #[test]
     fn target_labels_and_width() {
         let ip = "1.2.3.4".parse().unwrap();
-        assert_eq!(ping_target_label("abc.com", ip, 2), "abc.com (1.2.3.4)");
-        assert_eq!(ping_target_label("abc.com", ip, 1), "abc.com");
-        assert_eq!(ping_target_label("1.2.3.4", ip, 1), "1.2.3.4");
+        assert_eq!(ping_target_label("abc.com", ip), "abc.com (1.2.3.4)");
+        assert_eq!(ping_target_label("qq.com", ip), "qq.com (1.2.3.4)");
+        assert_eq!(ping_target_label("1.2.3.4", ip), "1.2.3.4");
         assert_eq!(truncate("abc.com (1.2.3.4)", 12), "abc.com (...");
         assert_eq!(truncate("中国abcde", 7), "中国...");
         assert_eq!(truncate("abc", 2), "..");
@@ -304,6 +305,13 @@ pub enum TuiEvent {
     #[serde(skip)]
     Navigate(i8),
     #[serde(skip)]
+    Mouse {
+        column: u16,
+        row: u16,
+        width: u16,
+        height: u16,
+    },
+    #[serde(skip)]
     ToggleAll,
     #[serde(skip)]
     Tick,
@@ -385,11 +393,18 @@ struct TerminalGuard;
 impl TerminalGuard {
     fn enter() -> Result<(Self, TuiTerminal)> {
         crossterm::terminal::enable_raw_mode().context("enable terminal raw mode")?;
-        if let Err(error) =
-            crossterm::execute!(io::stdout(), crossterm::terminal::EnterAlternateScreen)
-        {
+        if let Err(error) = crossterm::execute!(
+            io::stdout(),
+            crossterm::terminal::EnterAlternateScreen,
+            EnableMouseCapture
+        ) {
+            let _ = crossterm::execute!(
+                io::stdout(),
+                DisableMouseCapture,
+                crossterm::terminal::LeaveAlternateScreen
+            );
             let _ = crossterm::terminal::disable_raw_mode();
-            return Err(error).context("enter alternate terminal screen");
+            return Err(error).context("enter alternate terminal screen with mouse capture");
         }
         let guard = Self;
         let terminal =
@@ -401,7 +416,11 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = crossterm::terminal::disable_raw_mode();
-        let _ = crossterm::execute!(io::stdout(), crossterm::terminal::LeaveAlternateScreen);
+        let _ = crossterm::execute!(
+            io::stdout(),
+            DisableMouseCapture,
+            crossterm::terminal::LeaveAlternateScreen
+        );
     }
 }
 
@@ -470,6 +489,18 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
             }
             if let Some(current) = state.stats.get_mut(index) {
                 *current = stats;
+            }
+        }
+        TuiEvent::Mouse {
+            column,
+            row,
+            width,
+            height,
+        } => {
+            let area = Rect::new(0, 0, width, height);
+            if let Some(index) = ping::hit_test_target(state, area, column, row) {
+                state.selected = index;
+                state.show_all = false;
             }
         }
         TuiEvent::Navigate(delta) => {
@@ -571,6 +602,18 @@ fn update_trace(state: &mut TraceState, event: TuiEvent) {
             refresh_trace_ripple(state);
             refresh_trace_flow(state);
         }
+        TuiEvent::Mouse {
+            column,
+            row,
+            width,
+            height,
+        } => {
+            let area = Rect::new(0, 0, width, height);
+            if let Some(selected) = trace::hit_test(state, area, column, row) {
+                state.selected = selected;
+                refresh_trace_ripple(state);
+            }
+        }
         TuiEvent::Navigate(delta) => {
             let node_count = trace::row_count(state);
             state.selected = state
@@ -654,23 +697,38 @@ where
                     apply(state, TuiEvent::Tick);
                 }
                 while event::poll(Duration::ZERO).context("poll terminal input")? {
-                    if let Event::Key(key) = event::read().context("read terminal input")?
-                        && key.kind == KeyEventKind::Press
-                    {
-                        if is_exit_key(key) {
-                            if complete { break 'ui; }
-                            let _ = cancel.send(true);
-                            close_when_complete = true;
-                        } else {
-                            match key.code {
-                                KeyCode::Char('a') => apply(state, TuiEvent::ToggleAll),
-                                KeyCode::Left => apply(state, TuiEvent::Navigate(-1)),
-                                KeyCode::Right => apply(state, TuiEvent::Navigate(1)),
-                                KeyCode::Up => apply(state, TuiEvent::Navigate(-1)),
-                                KeyCode::Down => apply(state, TuiEvent::Navigate(1)),
-                                _ => {}
+                    match event::read().context("read terminal input")? {
+                        Event::Key(key) if key.kind == KeyEventKind::Press => {
+                            if is_exit_key(key) {
+                                if complete { break 'ui; }
+                                let _ = cancel.send(true);
+                                close_when_complete = true;
+                            } else {
+                                match key.code {
+                                    KeyCode::Char('a') => apply(state, TuiEvent::ToggleAll),
+                                    KeyCode::Left => apply(state, TuiEvent::Navigate(-1)),
+                                    KeyCode::Right => apply(state, TuiEvent::Navigate(1)),
+                                    KeyCode::Up => apply(state, TuiEvent::Navigate(-1)),
+                                    KeyCode::Down => apply(state, TuiEvent::Navigate(1)),
+                                    _ => {}
+                                }
                             }
                         }
+                        Event::Mouse(mouse)
+                            if mouse.kind == MouseEventKind::Down(MouseButton::Left) =>
+                        {
+                            let size = terminal.size().context("read terminal size")?;
+                            apply(
+                                state,
+                                TuiEvent::Mouse {
+                                    column: mouse.column,
+                                    row: mouse.row,
+                                    width: size.width,
+                                    height: size.height,
+                                },
+                            );
+                        }
+                        _ => {}
                     }
                 }
             }

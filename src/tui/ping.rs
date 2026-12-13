@@ -75,7 +75,7 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
     frame.render_stateful_widget(
         List::new(items).block(panel("Targets")).highlight_style(
             Style::default()
-                .bg(Color::Rgb(35, 48, 64))
+                .add_modifier(Modifier::REVERSED)
                 .add_modifier(Modifier::BOLD),
         ),
         body[1],
@@ -101,6 +101,42 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
     }
     shortcuts.push(("q/esc", "quit"));
     draw_footer(frame, sections[2], &shortcuts);
+}
+
+pub(super) fn hit_test_target(
+    state: &PingState,
+    area: Rect,
+    column: u16,
+    row: u16,
+) -> Option<usize> {
+    let area = viewport(area);
+    let sections = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(0),
+        Constraint::Length(3),
+    ])
+    .split(area);
+    let body =
+        Layout::horizontal([Constraint::Min(0), Constraint::Percentage(27)]).split(sections[1]);
+    let inner = panel("Targets").inner(body[1]);
+    if column < inner.x || column >= inner.right() || row < inner.y || row >= inner.bottom() {
+        return None;
+    }
+    let visible_height = usize::from(inner.height);
+    if visible_height == 0 || state.addresses.is_empty() {
+        return None;
+    }
+    let first_visible = if state.show_all {
+        0
+    } else {
+        state
+            .selected
+            .min(state.addresses.len() - 1)
+            .saturating_add(1)
+            .saturating_sub(visible_height)
+    };
+    let index = first_visible + usize::from(row - inner.y);
+    (index < state.addresses.len()).then_some(index)
 }
 
 fn window(state: &PingState) -> (u64, u64) {
@@ -490,6 +526,19 @@ mod tests {
         state
     }
 
+    fn target_area(area: Rect) -> Rect {
+        let area = viewport(area);
+        let sections = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Min(0),
+            Constraint::Length(3),
+        ])
+        .split(area);
+        let body =
+            Layout::horizontal([Constraint::Min(0), Constraint::Percentage(27)]).split(sections[1]);
+        panel("Targets").inner(body[1])
+    }
+
     #[test]
     fn rolling_window_out_of_order_and_shared_axes() {
         let mut state = state();
@@ -657,6 +706,43 @@ mod tests {
         update_ping(&mut state, TuiEvent::ToggleAll);
         assert!(!state.show_all);
         assert_eq!(state.selected, 1);
+    }
+
+    #[test]
+    fn mouse_target_hit_test_and_selection_work() {
+        let mut state = state();
+        let area = Rect::new(0, 0, 120, 30);
+        let inner = target_area(area);
+        assert_eq!(hit_test_target(&state, area, inner.x, inner.y), Some(0));
+        assert_eq!(hit_test_target(&state, area, inner.x, inner.y + 1), Some(1));
+        update_ping(
+            &mut state,
+            TuiEvent::Mouse {
+                column: inner.x,
+                row: inner.y + 1,
+                width: area.width,
+                height: area.height,
+            },
+        );
+        assert_eq!(state.selected, 1);
+        assert!(!state.show_all);
+    }
+
+    #[test]
+    fn selected_targets_use_reverse_video() {
+        let mut state = state();
+        state.show_all = false;
+        state.selected = 1;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .any(|cell| cell.modifier.contains(Modifier::REVERSED))
+        );
     }
 
     #[test]
