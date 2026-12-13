@@ -41,7 +41,7 @@ const FLOW: Color = Color::Rgb(255, 214, 102);
 const PING_FRAME_INTERVAL: Duration = Duration::from_millis(100);
 const TRACE_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const PULSE_INTERVAL: Duration = Duration::from_secs(1);
-const MIN_TERMINAL_WIDTH: u16 = 80;
+const MIN_TERMINAL_WIDTH: u16 = 76;
 const MIN_TERMINAL_HEIGHT: u16 = 24;
 
 type TuiTerminal = Terminal<CrosstermBackend<Stdout>>;
@@ -240,10 +240,20 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(text.contains("Terminal too small"));
-        assert!(text.contains("Resize to at least 80x24"));
+        assert!(text.contains("Resize to at least 76x24"));
         assert!(text.contains("Current size: 60x18"));
 
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(75, 24)).unwrap();
+        terminal
+            .draw(|frame| assert!(draw_minimum_size_notice(frame)))
+            .unwrap();
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(76, 24)).unwrap();
+        terminal
+            .draw(|frame| assert!(!draw_minimum_size_notice(frame)))
+            .unwrap();
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(79, 24)).unwrap();
         terminal
             .draw(|frame| assert!(!draw_minimum_size_notice(frame)))
             .unwrap();
