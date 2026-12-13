@@ -733,14 +733,12 @@ where
         frame_interval,
     } = runtime;
     let mut ticker = tokio::time::interval(frame_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pulse_at = Instant::now();
     let mut complete = false;
     let mut close_when_complete = false;
     let mut task_result = None;
     'ui: loop {
-        terminal
-            .draw(|frame| draw(frame, state))
-            .context("draw terminal UI")?;
         tokio::select! {
             joined = &mut *task, if !complete => {
                 let result = joined.context("run probe session")?;
@@ -750,12 +748,25 @@ where
                 apply(state, TuiEvent::Finished(result.as_ref().err().map(ToString::to_string)));
                 task_result = Some(result);
                 complete = true;
-                if close_when_complete { break; }
+                if close_when_complete {
+                    terminal
+                        .draw(|frame| draw(frame, state))
+                        .context("draw terminal UI")?;
+                    break;
+                }
             }
             update = updates.recv(), if !complete => {
-                if let Some(update) = update { apply(state, update); }
+                if let Some(update) = update {
+                    apply(state, update);
+                    while let Ok(update) = updates.try_recv() {
+                        apply(state, update);
+                    }
+                }
             }
             _ = ticker.tick() => {
+                while let Ok(update) = updates.try_recv() {
+                    apply(state, update);
+                }
                 if pulse_at.elapsed() >= PULSE_INTERVAL {
                     pulse_at = Instant::now();
                     apply(state, TuiEvent::Tick);
@@ -796,6 +807,9 @@ where
                         _ => {}
                     }
                 }
+                terminal
+                    .draw(|frame| draw(frame, state))
+                    .context("draw terminal UI")?;
             }
         }
     }
