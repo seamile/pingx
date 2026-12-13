@@ -380,6 +380,27 @@ fn metric(value: Option<f64>) -> String {
         .unwrap_or_else(|| "-".into())
 }
 
+fn fit_stat_value(value: &str, width: usize) -> String {
+    if value.width() <= width {
+        return value.to_string();
+    }
+    for suffix in [" ms", " %"] {
+        let Some(number) = value
+            .strip_suffix(suffix)
+            .and_then(|number| number.parse::<f64>().ok())
+        else {
+            continue;
+        };
+        for decimals in (0..=3).rev() {
+            let compact = format!("{number:.decimals$}{suffix}");
+            if compact.width() <= width {
+                return compact;
+            }
+        }
+    }
+    truncate(value, width as u16)
+}
+
 fn all_statistics(stats: &[TuiPingStats]) -> TuiPingStats {
     TuiPingStats {
         sent: stats.iter().map(|stats| stats.sent).sum(),
@@ -499,18 +520,7 @@ fn draw_stat_panel(frame: &mut Frame, stat_panel: &StatPanel, area: Rect) {
         } else {
             box_width.saturating_sub(label.width() + 1)
         };
-        let value = if value.width() <= value_width {
-            value.clone()
-        } else {
-            value
-                .chars()
-                .rev()
-                .take(value_width)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect()
-        };
+        let value = fit_stat_value(value, value_width);
         let gap = box_width.saturating_sub(label.width() + value.width());
         Line::from(vec![
             Span::styled(*label, Style::default().fg(SECONDARY)),
@@ -1144,5 +1154,33 @@ mod tests {
                 .collect();
             assert!(text.contains("8.0 %"), "width {width}: {text}");
         }
+    }
+
+    #[test]
+    fn narrow_statistics_never_drop_leading_digits_silently() {
+        let stats = TuiPingStats {
+            max_ms: Some(137.238),
+            min_ms: Some(126.791),
+            jitter_ms: Some(4.321),
+            ..Default::default()
+        };
+        let area = Rect::new(0, 0, 70, 4);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(70, 4)).unwrap();
+        terminal
+            .draw(|frame| draw_statistics(frame, stats, 0, area, false))
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+
+        assert!(text.contains("max 137.24 ms"), "{text}");
+        assert!(text.contains("min 126.79 ms"), "{text}");
+        assert!(text.contains("jitter 4.3 ms"), "{text}");
+        assert!(!text.contains("37.238 ms"), "{text}");
+        assert!(!text.contains("26.791 ms"), "{text}");
     }
 }
