@@ -29,6 +29,31 @@ struct StatPanel {
     color: Color,
 }
 
+struct PingLayout {
+    header: Rect,
+    content: Rect,
+    targets: Rect,
+    footer: Rect,
+}
+
+fn ping_layout(area: Rect) -> PingLayout {
+    let area = viewport(area);
+    let sections = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(0),
+        Constraint::Length(3),
+    ])
+    .split(area);
+    let body =
+        Layout::horizontal([Constraint::Min(0), Constraint::Percentage(27)]).split(sections[1]);
+    PingLayout {
+        header: sections[0],
+        content: body[0],
+        targets: body[1],
+        footer: sections[2],
+    }
+}
+
 fn color(index: usize) -> Color {
     if let Some(color) = COLORS.get(index) {
         return *color;
@@ -62,13 +87,7 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
     if draw_minimum_size_notice(frame) {
         return;
     }
-    let area = viewport(frame.area());
-    let sections = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Min(0),
-        Constraint::Length(3),
-    ])
-    .split(area);
+    let layout = ping_layout(frame.area());
     let elapsed = state
         .started_at
         .filter(|_| state.status == "Probing")
@@ -78,21 +97,19 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
     details.push(format!("-i {:.2}s", state.interval_secs));
     draw_header(
         frame,
-        sections[0],
+        layout.header,
         "PING",
         &details,
         &state.status,
         Some(format!("time {:.3} s", elapsed / 1000.0)),
     );
-    let body =
-        Layout::horizontal([Constraint::Min(0), Constraint::Percentage(27)]).split(sections[1]);
     let items = state
         .display_order
         .iter()
         .map(|&index| {
             ListItem::new(truncate(
                 &state.addresses[index],
-                body[1].width.saturating_sub(4),
+                layout.targets.width.saturating_sub(4),
             ))
             .style(Style::default().fg(color(index)))
         })
@@ -103,22 +120,22 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
         selected_position(state)
     };
     let mut selection = ListState::default().with_selected(selected);
-    let target_title = target_title(body[1].width, state.sort_by_quality);
+    let target_title = target_title(layout.targets.width, state.sort_by_quality);
     frame.render_stateful_widget(
         List::new(items).block(panel(target_title)).highlight_style(
             Style::default()
                 .add_modifier(Modifier::REVERSED)
                 .add_modifier(Modifier::BOLD),
         ),
-        body[1],
+        layout.targets,
         &mut selection,
     );
-    let stats_rows = statistics_rows(body[0].width, state.show_all);
+    let stats_rows = statistics_rows(layout.content.width, state.show_all);
     let content = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(STAT_PANEL_HEIGHT * stats_rows),
     ])
-    .split(body[0]);
+    .split(layout.content);
     draw_chart(frame, state, content[0]);
     let stats = if state.show_all {
         all_statistics(&state.stats)
@@ -133,7 +150,7 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
         shortcuts.push(("s", "toggle sort"));
     }
     shortcuts.push(("q/esc", "quit"));
-    draw_footer(frame, sections[2], &shortcuts);
+    draw_footer(frame, layout.footer, &shortcuts);
     state.notifications.draw(frame);
 }
 
@@ -143,16 +160,7 @@ pub(super) fn hit_test_target(
     column: u16,
     row: u16,
 ) -> Option<usize> {
-    let area = viewport(area);
-    let sections = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Min(0),
-        Constraint::Length(3),
-    ])
-    .split(area);
-    let body =
-        Layout::horizontal([Constraint::Min(0), Constraint::Percentage(27)]).split(sections[1]);
-    let inner = panel("Targets").inner(body[1]);
+    let inner = panel("Targets").inner(ping_layout(area).targets);
     if column < inner.x || column >= inner.right() || row < inner.y || row >= inner.bottom() {
         return None;
     }
@@ -590,16 +598,7 @@ mod tests {
     }
 
     fn target_area(area: Rect) -> Rect {
-        let area = viewport(area);
-        let sections = Layout::vertical([
-            Constraint::Length(3),
-            Constraint::Min(0),
-            Constraint::Length(3),
-        ])
-        .split(area);
-        let body =
-            Layout::horizontal([Constraint::Min(0), Constraint::Percentage(27)]).split(sections[1]);
-        panel("Targets").inner(body[1])
+        panel("Targets").inner(ping_layout(area).targets)
     }
 
     #[test]

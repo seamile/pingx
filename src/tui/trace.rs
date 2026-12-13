@@ -32,6 +32,31 @@ struct FlowSegment {
     length: f64,
 }
 
+struct TraceLayout {
+    header: Rect,
+    map: Rect,
+    hops: Rect,
+    footer: Rect,
+}
+
+fn trace_layout(area: Rect) -> TraceLayout {
+    let area = viewport(area);
+    let sections = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(0),
+        Constraint::Length(3),
+    ])
+    .split(area);
+    let body =
+        Layout::horizontal([Constraint::Min(0), Constraint::Percentage(30)]).split(sections[1]);
+    TraceLayout {
+        header: sections[0],
+        map: body[0],
+        hops: body[1],
+        footer: sections[2],
+    }
+}
+
 pub(super) fn row_count(state: &TraceState) -> usize {
     state
         .hops
@@ -110,16 +135,10 @@ pub(super) fn draw_trace(frame: &mut Frame, state: &TraceState) {
     if draw_minimum_size_notice(frame) {
         return;
     }
-    let area = viewport(frame.area());
-    let sections = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Min(0),
-        Constraint::Length(3),
-    ])
-    .split(area);
+    let layout = trace_layout(frame.area());
     draw_header(
         frame,
-        sections[0],
+        layout.header,
         "TRACEROUTE",
         &[
             trace_target_label(&state.target, &state.target_ip),
@@ -128,13 +147,11 @@ pub(super) fn draw_trace(frame: &mut Frame, state: &TraceState) {
         &state.status,
         None,
     );
-    let body =
-        Layout::horizontal([Constraint::Min(0), Constraint::Percentage(30)]).split(sections[1]);
-    draw_map(frame, state, body[0]);
-    draw_hops(frame, state, body[1]);
+    draw_map(frame, state, layout.map);
+    draw_hops(frame, state, layout.hops);
     draw_footer(
         frame,
-        sections[2],
+        layout.footer,
         &[("↑/↓", "select hop"), ("q/esc", "quit")],
     );
     state.notifications.draw(frame);
@@ -467,17 +484,9 @@ pub(super) fn trace_route(state: &TraceState) -> Vec<(f64, f64)> {
 }
 
 pub(super) fn hit_test(state: &TraceState, area: Rect, column: u16, row: u16) -> Option<usize> {
-    let area = viewport(area);
-    let sections = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Min(0),
-        Constraint::Length(3),
-    ])
-    .split(area);
-    let body =
-        Layout::horizontal([Constraint::Min(0), Constraint::Percentage(30)]).split(sections[1]);
+    let layout = trace_layout(area);
 
-    let hops = panel("Hops").inner(body[1]);
+    let hops = panel("Hops").inner(layout.hops);
     if column >= hops.x
         && column < hops.right()
         && row >= hops.y.saturating_add(1)
@@ -496,7 +505,7 @@ pub(super) fn hit_test(state: &TraceState, area: Rect, column: u16, row: u16) ->
         }
     }
 
-    let map = panel("Map").inner(body[0]);
+    let map = panel("Map").inner(layout.map);
     if column < map.x || column >= map.right() || row < map.y || row >= map.bottom() {
         return None;
     }
@@ -636,16 +645,8 @@ mod tests {
     }
 
     fn trace_areas(area: Rect) -> (Rect, Rect) {
-        let area = viewport(area);
-        let sections = Layout::vertical([
-            Constraint::Length(3),
-            Constraint::Min(0),
-            Constraint::Length(3),
-        ])
-        .split(area);
-        let body =
-            Layout::horizontal([Constraint::Min(0), Constraint::Percentage(30)]).split(sections[1]);
-        (body[0], body[1])
+        let layout = trace_layout(area);
+        (layout.map, layout.hops)
     }
     #[test]
     fn route_skips_missing_hops_and_uses_fastest_node() {
