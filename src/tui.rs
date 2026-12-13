@@ -100,6 +100,12 @@ fn draw_minimum_size_notice(frame: &mut Frame) -> bool {
     true
 }
 
+#[cfg(test)]
+fn cell_dimensions() -> (f64, f64) {
+    (1.0, 2.0)
+}
+
+#[cfg(not(test))]
 fn cell_dimensions() -> (f64, f64) {
     crossterm::terminal::window_size()
         .ok()
