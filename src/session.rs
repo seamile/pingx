@@ -569,6 +569,7 @@ impl Session {
                     protocol,
                     addresses,
                     interval_secs: self.cli.interval.as_secs_f64(),
+                    sort_by_quality: self.cli.sort,
                 })
                 .await
                 .ok();
@@ -1060,18 +1061,11 @@ fn unique_targets(targets: &[String]) -> Vec<&str> {
 }
 
 fn address_order(stats: &[models::PingStats], sort: bool) -> Vec<usize> {
-    let mut order = (0..stats.len()).collect::<Vec<_>>();
     if sort {
-        order.sort_by(|&a, &b| {
-            let (loss_a, avg_a, mdev_a) = sort_metrics(&stats[a]);
-            let (loss_b, avg_b, mdev_b) = sort_metrics(&stats[b]);
-            loss_a
-                .total_cmp(&loss_b)
-                .then_with(|| avg_a.total_cmp(&avg_b))
-                .then_with(|| mdev_a.total_cmp(&mdev_b))
-        });
+        crate::ordering::quality_order(stats.len(), |index| sort_metrics(&stats[index]))
+    } else {
+        (0..stats.len()).collect()
     }
-    order
 }
 
 fn ordered_targets<'a>(pingers: &'a [ScheduledPinger], order: &[usize]) -> Vec<&'a str> {

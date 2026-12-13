@@ -3,6 +3,7 @@ mod config;
 mod geoip;
 mod happy_eyeballs;
 mod helper;
+mod ordering;
 mod pinger;
 mod probe;
 mod session;

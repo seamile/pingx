@@ -36,6 +36,28 @@ fn color(index: usize) -> Color {
     Color::Indexed((index + 16) as u8)
 }
 
+pub(super) fn selected_position(state: &PingState) -> Option<usize> {
+    state
+        .display_order
+        .iter()
+        .position(|&index| index == state.selected)
+}
+
+pub(super) fn quality_order(state: &PingState) -> Vec<usize> {
+    crate::ordering::quality_order(state.addresses.len(), |index| {
+        let stats = state.stats.get(index).copied().unwrap_or_default();
+        let loss = loss_percent(
+            stats.received,
+            state.settled.get(index).copied().unwrap_or(0),
+        );
+        (
+            loss,
+            stats.avg_ms.unwrap_or(f64::INFINITY),
+            stats.mdev_ms.unwrap_or(f64::INFINITY),
+        )
+    })
+}
+
 pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
     let area = viewport(frame.area());
     let sections = Layout::vertical([
@@ -62,18 +84,29 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
     let body =
         Layout::horizontal([Constraint::Min(0), Constraint::Percentage(27)]).split(sections[1]);
     let items = state
-        .addresses
+        .display_order
         .iter()
-        .enumerate()
-        .map(|(index, address)| {
-            ListItem::new(truncate(address, body[1].width.saturating_sub(4)))
-                .style(Style::default().fg(color(index)))
+        .map(|&index| {
+            ListItem::new(truncate(
+                &state.addresses[index],
+                body[1].width.saturating_sub(4),
+            ))
+            .style(Style::default().fg(color(index)))
         })
         .collect::<Vec<_>>();
-    let mut selection =
-        ListState::default().with_selected((!state.show_all).then_some(state.selected));
+    let selected = if state.show_all {
+        None
+    } else {
+        selected_position(state)
+    };
+    let mut selection = ListState::default().with_selected(selected);
+    let target_title = if state.sort_by_quality {
+        "Targets (sort by quality)"
+    } else {
+        "Targets (sort by input)"
+    };
     frame.render_stateful_widget(
-        List::new(items).block(panel("Targets")).highlight_style(
+        List::new(items).block(panel(target_title)).highlight_style(
             Style::default()
                 .add_modifier(Modifier::REVERSED)
                 .add_modifier(Modifier::BOLD),
@@ -98,6 +131,7 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
     let mut shortcuts = vec![("↑/↓", "select target")];
     if state.addresses.len() > 1 {
         shortcuts.push(("a", "toggle all"));
+        shortcuts.push(("s", "toggle sort"));
     }
     shortcuts.push(("q/esc", "quit"));
     draw_footer(frame, sections[2], &shortcuts);
@@ -130,14 +164,13 @@ pub(super) fn hit_test_target(
     let first_visible = if state.show_all {
         0
     } else {
-        state
-            .selected
-            .min(state.addresses.len() - 1)
+        selected_position(state)
+            .unwrap_or(0)
             .saturating_add(1)
             .saturating_sub(visible_height)
     };
-    let index = first_visible + usize::from(row - inner.y);
-    (index < state.addresses.len()).then_some(index)
+    let order_index = first_visible + usize::from(row - inner.y);
+    state.display_order.get(order_index).copied()
 }
 
 fn window(state: &PingState) -> (u64, u64) {
@@ -522,6 +555,7 @@ mod tests {
                     "example.com (1.2.3.5)".into(),
                 ],
                 interval_secs: 1.0,
+                sort_by_quality: false,
             },
         );
         state
@@ -710,6 +744,107 @@ mod tests {
     }
 
     #[test]
+    fn quality_order_uses_loss_then_avg_then_mdev() {
+        let mut state = state();
+        state.addresses = ["slow", "lossy", "jittery", "fast"]
+            .map(str::to_string)
+            .to_vec();
+        state.stats = vec![
+            TuiPingStats {
+                received: 10,
+                avg_ms: Some(30.0),
+                mdev_ms: Some(1.0),
+                ..Default::default()
+            },
+            TuiPingStats {
+                received: 5,
+                avg_ms: Some(10.0),
+                mdev_ms: Some(1.0),
+                ..Default::default()
+            },
+            TuiPingStats {
+                received: 10,
+                avg_ms: Some(10.0),
+                mdev_ms: Some(5.0),
+                ..Default::default()
+            },
+            TuiPingStats {
+                received: 10,
+                avg_ms: Some(10.0),
+                mdev_ms: Some(2.0),
+                ..Default::default()
+            },
+        ];
+        state.settled = vec![10; 4];
+        assert_eq!(quality_order(&state), [3, 2, 0, 1]);
+    }
+
+    #[test]
+    fn sort_shortcut_toggles_order_and_targets_title() {
+        let mut state = state();
+        state.stats[0] = TuiPingStats {
+            received: 1,
+            avg_ms: Some(40.0),
+            ..Default::default()
+        };
+        state.stats[1] = TuiPingStats {
+            received: 1,
+            avg_ms: Some(10.0),
+            ..Default::default()
+        };
+        state.settled = vec![1, 1];
+        update_ping(&mut state, TuiEvent::ToggleSort);
+        assert!(state.sort_by_quality);
+        assert_eq!(state.display_order, [1, 0]);
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(160, 50)).unwrap();
+        terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("Targets (sort by quality)"));
+        assert!(text.contains("toggle sort"));
+
+        update_ping(&mut state, TuiEvent::ToggleSort);
+        assert!(!state.sort_by_quality);
+        assert_eq!(state.display_order, [0, 1]);
+    }
+
+    #[test]
+    fn quality_order_refreshes_on_the_one_second_tick() {
+        let mut state = state();
+        state.sort_by_quality = true;
+        state.stats[0] = TuiPingStats {
+            received: 1,
+            avg_ms: Some(40.0),
+            ..Default::default()
+        };
+        state.settled[0] = 1;
+        update_ping(
+            &mut state,
+            TuiEvent::PingProbe {
+                index: 1,
+                sequence: 1,
+                rtt_ms: Some(10.0),
+                stats: TuiPingStats {
+                    sent: 1,
+                    received: 1,
+                    avg_ms: Some(10.0),
+                    ..Default::default()
+                },
+            },
+        );
+        assert_eq!(state.display_order, [0, 1]);
+
+        update_ping(&mut state, TuiEvent::Tick);
+        assert_eq!(state.display_order, [1, 0]);
+    }
+
+    #[test]
     fn mouse_target_hit_test_and_selection_work() {
         let mut state = state();
         let area = Rect::new(0, 0, 120, 30);
@@ -756,6 +891,7 @@ mod tests {
                 protocol: "ICMP".into(),
                 addresses: vec!["example.com".into()],
                 interval_secs: 1.0,
+                sort_by_quality: false,
             },
         );
         assert!(!state.show_all);
@@ -777,6 +913,8 @@ mod tests {
         assert!(text.contains("avg"));
         assert!(text.contains("loss"));
         assert!(!text.contains("toggle all"));
+        assert!(!text.contains("toggle sort"));
+        assert!(text.contains("Targets (sort by input)"));
         assert!(!text.contains("Ctrl+C"));
     }
 

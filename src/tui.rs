@@ -281,6 +281,7 @@ pub enum TuiEvent {
         protocol: String,
         addresses: Vec<String>,
         interval_secs: f64,
+        sort_by_quality: bool,
     },
     PingSent {
         index: usize,
@@ -315,6 +316,8 @@ pub enum TuiEvent {
     },
     #[serde(skip)]
     ToggleAll,
+    #[serde(skip)]
+    ToggleSort,
     #[serde(skip)]
     Tick,
     #[serde(skip)]
@@ -357,6 +360,8 @@ struct PingState {
     addresses: Vec<String>,
     selected: usize,
     show_all: bool,
+    display_order: Vec<usize>,
+    sort_by_quality: bool,
     interval_secs: f64,
     status: String,
     started_at: Option<Instant>,
@@ -458,6 +463,7 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
             protocol,
             addresses,
             interval_secs,
+            sort_by_quality,
         } => {
             state.protocol = protocol;
             state.samples = vec![BTreeMap::new(); addresses.len()];
@@ -467,6 +473,9 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
             state.addresses = addresses;
             state.selected = 0;
             state.show_all = state.addresses.len() > 1;
+            state.display_order = (0..state.addresses.len()).collect();
+            state.sort_by_quality = sort_by_quality;
+            refresh_ping_order(state);
             state.interval_secs = interval_secs;
             state.status = "Probing".to_string();
             state.started_at = Some(Instant::now());
@@ -513,22 +522,35 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
                 return;
             }
             if state.show_all {
-                state.selected = if delta < 0 {
-                    state.addresses.len() - 1
+                let position = if delta < 0 {
+                    state.display_order.len() - 1
                 } else {
                     0
                 };
+                state.selected = state.display_order[position];
                 state.show_all = false;
             } else {
-                state.selected = state
-                    .selected
+                let position = ping::selected_position(state)
+                    .unwrap_or(0)
                     .saturating_add_signed(delta as isize)
-                    .min(state.addresses.len() - 1);
+                    .min(state.display_order.len() - 1);
+                state.selected = state.display_order[position];
             }
         }
         TuiEvent::ToggleAll => {
             if state.addresses.len() > 1 {
                 state.show_all = !state.show_all;
+            }
+        }
+        TuiEvent::ToggleSort => {
+            if state.addresses.len() > 1 {
+                state.sort_by_quality = !state.sort_by_quality;
+                refresh_ping_order(state);
+            }
+        }
+        TuiEvent::Tick => {
+            if state.sort_by_quality {
+                state.display_order = ping::quality_order(state);
             }
         }
         TuiEvent::Finished(error) => {
@@ -546,6 +568,14 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
         TuiEvent::Error(error) => state.notifications.error(error),
         _ => {}
     }
+}
+
+fn refresh_ping_order(state: &mut PingState) {
+    state.display_order = if state.sort_by_quality {
+        ping::quality_order(state)
+    } else {
+        (0..state.addresses.len()).collect()
+    };
 }
 
 fn record_sample(state: &mut PingState, index: usize, sequence: u64, rtt: Option<f64>) {
@@ -723,6 +753,7 @@ where
                             } else {
                                 match key.code {
                                     KeyCode::Char('a') => apply(state, TuiEvent::ToggleAll),
+                                    KeyCode::Char('s') => apply(state, TuiEvent::ToggleSort),
                                     KeyCode::Left => apply(state, TuiEvent::Navigate(-1)),
                                     KeyCode::Right => apply(state, TuiEvent::Navigate(1)),
                                     KeyCode::Up => apply(state, TuiEvent::Navigate(-1)),
