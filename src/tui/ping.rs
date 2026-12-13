@@ -59,6 +59,9 @@ pub(super) fn quality_order(state: &PingState) -> Vec<usize> {
 }
 
 pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
+    if draw_minimum_size_notice(frame) {
+        return;
+    }
     let area = viewport(frame.area());
     let sections = Layout::vertical([
         Constraint::Length(3),

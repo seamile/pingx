@@ -7,7 +7,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use std::collections::BTreeMap;
 use std::io::{self, Stdout};
@@ -41,6 +41,8 @@ const FLOW: Color = Color::Rgb(255, 214, 102);
 const PING_FRAME_INTERVAL: Duration = Duration::from_millis(100);
 const TRACE_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const PULSE_INTERVAL: Duration = Duration::from_secs(1);
+const MIN_TERMINAL_WIDTH: u16 = 80;
+const MIN_TERMINAL_HEIGHT: u16 = 24;
 
 type TuiTerminal = Terminal<CrosstermBackend<Stdout>>;
 
@@ -69,6 +71,33 @@ fn bar_panel() -> Block<'static> {
 
 fn viewport(area: Rect) -> Rect {
     centered_area(area, cell_dimensions())
+}
+
+fn draw_minimum_size_notice(frame: &mut Frame) -> bool {
+    let area = frame.area();
+    if area.width >= MIN_TERMINAL_WIDTH && area.height >= MIN_TERMINAL_HEIGHT {
+        return false;
+    }
+    let width = area.width.saturating_sub(2).clamp(1, 60);
+    let height = area.height.min(5);
+    let notice = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(format!(
+            "Resize to at least {MIN_TERMINAL_WIDTH}x{MIN_TERMINAL_HEIGHT}\nCurrent size: {}x{}",
+            area.width, area.height
+        ))
+        .alignment(Alignment::Center)
+        .wrap(Wrap { trim: true })
+        .block(panel("Terminal too small")),
+        notice,
+    );
+    true
 }
 
 fn cell_dimensions() -> (f64, f64) {
@@ -206,6 +235,29 @@ mod tests {
             centered_area(Rect::new(0, 0, 100, 50), (10.0, 20.0)),
             Rect::new(0, 9, 100, 31)
         );
+    }
+
+    #[test]
+    fn small_terminal_explains_the_minimum_size() {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(60, 18)).unwrap();
+        terminal
+            .draw(|frame| assert!(draw_minimum_size_notice(frame)))
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("Terminal too small"));
+        assert!(text.contains("Resize to at least 80x24"));
+        assert!(text.contains("Current size: 60x18"));
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| assert!(!draw_minimum_size_notice(frame)))
+            .unwrap();
     }
 
     #[test]

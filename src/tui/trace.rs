@@ -107,6 +107,9 @@ pub(super) fn row_for_identity(
 }
 
 pub(super) fn draw_trace(frame: &mut Frame, state: &TraceState) {
+    if draw_minimum_size_notice(frame) {
+        return;
+    }
     let area = viewport(frame.area());
     let sections = Layout::vertical([
         Constraint::Length(3),
