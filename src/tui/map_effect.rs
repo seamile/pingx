@@ -55,6 +55,23 @@ pub(super) fn marker_label_position(
     )
 }
 
+// Canvas labels use character cells, while shapes use a 2×4 Braille grid.
+// Invert the Braille projection at the center of the label's cell.
+pub(super) fn marker_display_position(
+    longitude: f64,
+    latitude: f64,
+    view: map::View,
+    area: Rect,
+) -> (f64, f64) {
+    let (column, row) = marker_cell(longitude, latitude, view, area);
+    let x = (f64::from(column) * 2.0 + 0.5) / (f64::from(area.width.max(1)) * 2.0 - 1.0);
+    let y = (f64::from(row) * 4.0 + 1.5) / (f64::from(area.height.max(1)) * 4.0 - 1.0);
+    (
+        view.x[0] + x * (view.x[1] - view.x[0]),
+        view.y[1] - y * (view.y[1] - view.y[0]),
+    )
+}
+
 pub(super) fn screen_units_per_pixel(view: map::View, area: Rect, cell: (f64, f64)) -> (f64, f64) {
     let columns = f64::from(area.width.max(1).saturating_sub(1).max(1));
     let rows = f64::from(area.height.max(1).saturating_sub(1).max(1));
@@ -72,6 +89,8 @@ pub(super) fn ripple_rings(
     area: Rect,
     cell: (f64, f64),
 ) -> Vec<(Vec<(f64, f64)>, Color)> {
+    let (longitude, latitude) =
+        marker_display_position(marker.longitude, marker.latitude, view, area);
     let elapsed = now.saturating_duration_since(started_at).as_secs_f64();
     let mut ripples = Vec::new();
     for phase in [0.0, 0.5] {
@@ -83,12 +102,7 @@ pub(super) fn ripple_rings(
         let color = fade_color(marker.color, 1.0 - progress);
         for shift in [-360.0, 0.0, 360.0] {
             ripples.push((
-                ripple_points(
-                    marker.longitude + shift,
-                    marker.latitude,
-                    radius_x,
-                    radius_y,
-                ),
+                ripple_points(longitude + shift, latitude, radius_x, radius_y),
                 color,
             ));
         }
@@ -149,6 +163,47 @@ mod tests {
             pulse = !pulse;
         }
         assert_eq!(visible, [true, false, true, false]);
+    }
+
+    #[test]
+    fn display_position_centers_ripples_in_the_marker_cell() {
+        let view = map::View {
+            x: [-180.0, 180.0],
+            y: [-90.0, 90.0],
+        };
+        for (width, height) in [(120, 30), (41, 17), (1, 1)] {
+            let area = Rect::new(0, 0, width, height);
+            for (longitude, latitude) in [(121.468948, 31.224333), (-180.0, 90.0), (180.0, -90.0)] {
+                let (column, row) = marker_cell(longitude, latitude, view, area);
+                let (x, y) = marker_display_position(longitude, latitude, view, area);
+                let dot_x =
+                    (x - view.x[0]) / (view.x[1] - view.x[0]) * (f64::from(width) * 2.0 - 1.0);
+                let dot_y =
+                    (view.y[1] - y) / (view.y[1] - view.y[0]) * (f64::from(height) * 4.0 - 1.0);
+                assert!((dot_x - (f64::from(column) * 2.0 + 0.5)).abs() < 1e-10);
+                assert!((dot_y - (f64::from(row) * 4.0 + 1.5)).abs() < 1e-10);
+                let start = Instant::now();
+                let rings = ripple_rings(
+                    Marker {
+                        longitude,
+                        latitude,
+                        color: START,
+                    },
+                    start,
+                    start + Duration::from_millis(450),
+                    view,
+                    area,
+                    (1.0, 2.0),
+                );
+                let points = &rings[1].0;
+                let center_x =
+                    points.iter().map(|point| point.0).sum::<f64>() / points.len() as f64;
+                let center_y =
+                    points.iter().map(|point| point.1).sum::<f64>() / points.len() as f64;
+                assert!((center_x - x).abs() < 1e-10);
+                assert!((center_y - y).abs() < 1e-10);
+            }
+        }
     }
 
     #[test]

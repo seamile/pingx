@@ -1,7 +1,7 @@
 use super::*;
 use map_effect::{
-    Marker as EffectMarker, marker_cell, marker_label_position, ripple_rings,
-    screen_units_per_pixel, selected_marker_visible,
+    Marker as EffectMarker, marker_cell, marker_display_position, marker_label_position,
+    ripple_rings, screen_units_per_pixel, selected_marker_visible,
 };
 use ratatui::layout::{Alignment, Constraint, Layout};
 use ratatui::style::Modifier;
@@ -241,6 +241,12 @@ fn draw_map(frame: &mut Frame, state: &TraceState, area: ratatui::layout::Rect) 
             )
         })
         .unwrap_or_default();
+    let route = route
+        .iter()
+        .map(|(longitude, latitude)| {
+            marker_display_position(view.longitude(*longitude), *latitude, view, inner)
+        })
+        .collect::<Vec<_>>();
     let moving_dashes = flow_dashes(&route, flow_started_at, now, view, inner, cell);
     frame.render_widget(
         Canvas::default()
