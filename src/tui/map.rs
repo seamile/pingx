@@ -214,6 +214,7 @@ mod tests {
         TuiTraceNode {
             ip: "1.1.1.1".into(),
             rtt_ms: 1.0,
+            location: None,
             latitude: Some(0.0),
             longitude: Some(0.0),
             country: country.map(str::to_string),

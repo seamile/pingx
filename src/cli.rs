@@ -63,6 +63,14 @@ impl SortMode {
     version,
     about = "A versatile network diagnostic tool to replace system ping/ping6.",
     long_about = None,
+    disable_version_flag = true,
+    arg(
+        clap::Arg::new("version")
+            .short('v')
+            .long("version")
+            .action(clap::ArgAction::Version)
+            .help("Print version")
+    ),
     override_help = include_str!("help.txt")
 )]
 pub struct Cli {
@@ -418,6 +426,15 @@ mod tests {
             parse(&["--output=json", "example.com"]).unwrap().output,
             Some(OutputMode::Json)
         );
+    }
+
+    #[test]
+    fn version_uses_a_lowercase_short_flag() {
+        for flag in ["-v", "--version"] {
+            let error = parse(&[flag]).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::DisplayVersion);
+        }
+        assert!(parse(&["-V"]).is_err());
     }
 
     #[test]

@@ -382,6 +382,7 @@ mod platform {
 
     #[derive(Clone, Default)]
     struct TuiGeo {
+        location: Option<String>,
         coordinates: Option<(f64, f64)>,
         country: Option<String>,
     }
@@ -894,6 +895,9 @@ mod platform {
             .filter(|_| !is_internal_ip(node.ip))
             .map(|geo| {
                 geo_cache.entry(node.ip).or_insert_with(|| TuiGeo {
+                    location: geo
+                        .lookup(node.ip)
+                        .and_then(|record| crate::geoip::location_label(&record)),
                     coordinates: geo.lookup_coordinates(node.ip),
                     country: geo.country_code(node.ip),
                 })
@@ -904,6 +908,7 @@ mod platform {
             ip: node.ip.to_string(),
             rtt_ms: node.rtts.iter().map(Duration::as_secs_f64).sum::<f64>() * 1000.0
                 / node.rtts.len().max(1) as f64,
+            location: location.location,
             latitude: location.coordinates.map(|point| point.0),
             longitude: location.coordinates.map(|point| point.1),
             country: location.country,

@@ -83,6 +83,16 @@ pub(super) fn selected_node(state: &TraceState) -> Option<&TuiTraceNode> {
     state.endpoint.as_ref().filter(|_| row == state.selected)
 }
 
+fn selected_location(state: &TraceState) -> Option<&str> {
+    if row_count(state) == 0 {
+        return None;
+    }
+    Some(match selected_node(state) {
+        Some(node) => node.location.as_deref().unwrap_or("unknown location"),
+        None => "timeout",
+    })
+}
+
 pub(super) fn selected_identity(state: &TraceState) -> Option<(Option<u8>, &str)> {
     let mut row = 0;
     for hop in &state.hops {
@@ -161,10 +171,7 @@ pub(super) fn draw_trace(frame: &mut Frame, state: &TraceState) {
 }
 
 fn draw_map(frame: &mut Frame, state: &TraceState, area: ratatui::layout::Rect) {
-    let block = panel(format!(
-        "Map · {} · {}/{} hops",
-        state.protocol, state.sent_hops, state.max_hops
-    ));
+    let block = panel("Map");
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let nodes = state
@@ -297,6 +304,9 @@ fn draw_map(frame: &mut Frame, state: &TraceState, area: ratatui::layout::Rect) 
             }),
         inner,
     );
+    if let Some(location) = selected_location(state) {
+        location::draw(frame, location, area);
+    }
 }
 
 fn flow_dashes(
@@ -478,7 +488,7 @@ pub(super) fn hit_test(state: &TraceState, area: Rect, column: u16, row: u16) ->
 }
 
 fn draw_hops(frame: &mut Frame, state: &TraceState, area: ratatui::layout::Rect) {
-    let block = panel("Hops");
+    let block = panel(format!("Hops ({} / {})", state.sent_hops, state.max_hops));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let rows: Vec<(String, String, String)> = state
@@ -568,6 +578,7 @@ mod tests {
         TuiTraceNode {
             ip: ip.into(),
             rtt_ms: rtt,
+            location: None,
             latitude: lat,
             longitude: lon,
             country: None,
@@ -1259,5 +1270,87 @@ mod tests {
             && cell.modifier.contains(Modifier::BOLD)));
         let text: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
         assert!(!text.contains("Ctrl+C"));
+    }
+
+    #[test]
+    fn map_title_is_plain_and_hops_title_carries_the_hop_count() {
+        let state = TraceState {
+            protocol: "ICMP".into(),
+            sent_hops: 16,
+            max_hops: 32,
+            hops: vec![TuiTraceHop {
+                ttl: 1,
+                nodes: vec![node("1.1.1.1", 1.0, None, None, false)],
+            }],
+            ..Default::default()
+        };
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| draw_trace(frame, &state)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("Hops (16 / 32)"));
+        assert!(!text.contains("16/32 hops"));
+    }
+
+    #[test]
+    fn map_shows_the_selected_node_location_and_timeout_for_missing_hops() {
+        let mut located = node("1.1.1.1", 1.0, Some(30.0), Some(110.0), false);
+        located.location = Some("Guangzhou, Guangdong, China".into());
+        let mut state = TraceState {
+            hops: vec![
+                TuiTraceHop {
+                    ttl: 1,
+                    nodes: vec![located],
+                },
+                TuiTraceHop {
+                    ttl: 2,
+                    nodes: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| draw_trace(frame, &state)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("Guangzhou, Guangdong, China"));
+
+        state.selected = 1;
+        terminal.draw(|frame| draw_trace(frame, &state)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("timeout"));
+        assert!(!text.contains("unknown location"));
+    }
+
+    #[test]
+    fn map_hides_the_location_when_there_are_no_rows() {
+        let state = TraceState::default();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| draw_trace(frame, &state)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(!text.contains("timeout"));
+        assert!(!text.contains("unknown location"));
     }
 }

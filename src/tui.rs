@@ -925,6 +925,8 @@ pub struct TuiTraceHop {
 pub struct TuiTraceNode {
     pub ip: String,
     pub rtt_ms: f64,
+    #[serde(default)]
+    pub location: Option<String>,
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
     pub country: Option<String>,
