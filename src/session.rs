@@ -337,6 +337,72 @@ pub struct Session {
     cli: Cli,
 }
 
+pub struct PingLauncher {
+    cli: Cli,
+}
+
+impl PingLauncher {
+    pub fn new(cli: Cli) -> Self {
+        Self { cli }
+    }
+
+    pub fn cli(&self) -> &Cli {
+        &self.cli
+    }
+
+    pub fn spawn(&self) -> Result<crate::tui::PingSession> {
+        #[cfg(target_os = "macos")]
+        if crate::helper::ping_needs_helper(&self.cli)? {
+            return crate::helper::spawn_tui_ping(&self.cli);
+        }
+        Ok(Self::spawn_local(self.cli.clone()))
+    }
+
+    fn spawn_local(cli: Cli) -> crate::tui::PingSession {
+        let (update_tx, update_rx) = tokio::sync::mpsc::channel(128);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let session = Session::new(cli);
+        let task = tokio::spawn(async move {
+            session
+                .run_impl(false, Some(update_tx), cancel_rx, false)
+                .await
+        });
+        crate::tui::PingSession {
+            updates: update_rx,
+            task,
+            cancel: cancel_tx,
+        }
+    }
+
+    pub async fn authorization_needed(&self) -> Result<Option<String>> {
+        #[cfg(target_os = "macos")]
+        if crate::helper::ping_needs_helper(&self.cli)? && !crate::helper::helper_ready().await {
+            return Ok(Some(
+                "Privileged ping needs the PingX helper. Authorize now?".to_string(),
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if crate::utils::raw_socket_denied(&self.cli)? {
+            return Ok(Some(
+                "Ping needs raw socket privileges. Authorize now?".to_string(),
+            ));
+        }
+        Ok(None)
+    }
+
+    pub async fn authorize(&self) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if crate::helper::ping_needs_helper(&self.cli)? {
+            return crate::helper::authorize_tui_ping().await;
+        }
+        #[cfg(target_os = "linux")]
+        if crate::utils::raw_socket_denied(&self.cli)? {
+            crate::utils::grant_raw_socket_capability().await?;
+        }
+        Ok(())
+    }
+}
+
 struct ScheduledPinger {
     target: String,
     pinger: Arc<dyn Pinger>,
@@ -441,17 +507,9 @@ impl Session {
     }
 
     pub async fn run_tui(&self) -> Result<bool> {
-        let (update_tx, update_rx) = tokio::sync::mpsc::channel(128);
-        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        let cancelled = cancel_tx.clone();
-        let session = Self::new(self.cli.clone());
-        let task = tokio::spawn(async move {
-            session
-                .run_impl(false, Some(update_tx), cancel_rx, false)
-                .await
-        });
-        crate::tui::run_ping(update_rx, task, cancel_tx).await?;
-        Ok(*cancelled.borrow())
+        let launcher = PingLauncher::new(self.cli.clone());
+        let session = launcher.spawn()?;
+        crate::tui::run_ping(launcher, session).await
     }
 
     #[cfg(target_os = "macos")]

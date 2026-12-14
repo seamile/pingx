@@ -82,6 +82,37 @@ pub async fn run_if_needed(_cli: &crate::cli::Cli) -> Result<Option<i32>> {
     }
 }
 
+pub async fn prepare_tui_ping(_cli: &crate::cli::Cli) -> Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        if macos::ping_needs_helper(_cli)? {
+            macos::ensure_helper_ready().await?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "macos")]
+pub fn ping_needs_helper(cli: &crate::cli::Cli) -> Result<bool> {
+    macos::ping_needs_helper(cli)
+}
+
+#[cfg(target_os = "macos")]
+pub async fn helper_ready() -> bool {
+    macos::helper_ready().await
+}
+
+#[cfg(target_os = "macos")]
+pub fn spawn_tui_ping(cli: &crate::cli::Cli) -> Result<crate::tui::PingSession> {
+    macos::spawn_ping_tui(cli)
+}
+
+#[cfg(target_os = "macos")]
+pub async fn authorize_tui_ping() -> Result<()> {
+    macos::authorize_helper().await
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use crate::cli::Cli;
@@ -497,41 +528,41 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
         }
     }
 
-    async fn ensure_helper_ready() -> Result<()> {
+    pub(super) async fn helper_status() -> Result<()> {
         let uid = unsafe { libc::geteuid() } as u32;
+        let state = read_state()?;
+        anyhow::ensure!(
+            state.protocol_version == PROTOCOL_VERSION,
+            "helper protocol is {} but this client expects {PROTOCOL_VERSION}",
+            state.protocol_version
+        );
+        anyhow::ensure!(
+            state.allowed_uid == uid,
+            "helper is authorized for UID {} instead of {uid}",
+            state.allowed_uid
+        );
+        let response = send_request(Request {
+            protocol_version: PROTOCOL_VERSION,
+            action: Action::Status,
+        })
+        .await?;
+        anyhow::ensure!(
+            response.protocol_version == PROTOCOL_VERSION,
+            "helper protocol changed while checking availability"
+        );
+        match response.result {
+            ResponseResult::Status { allowed_uid } if allowed_uid == uid => Ok(()),
+            ResponseResult::Status { allowed_uid } => Err(anyhow::anyhow!(
+                "helper authorized UID {allowed_uid} instead of {uid}"
+            )),
+            ResponseResult::Error(error) => Err(anyhow::anyhow!(error)),
+            _ => Err(anyhow::anyhow!("unexpected helper status response")),
+        }
+    }
+
+    pub(super) async fn ensure_helper_ready() -> Result<()> {
         for attempt in 0..2 {
-            let result = async {
-                let state = read_state()?;
-                anyhow::ensure!(
-                    state.protocol_version == PROTOCOL_VERSION,
-                    "helper protocol is {} but this client expects {PROTOCOL_VERSION}",
-                    state.protocol_version
-                );
-                anyhow::ensure!(
-                    state.allowed_uid == uid,
-                    "helper is authorized for UID {} instead of {uid}",
-                    state.allowed_uid
-                );
-                let response = send_request(Request {
-                    protocol_version: PROTOCOL_VERSION,
-                    action: Action::Status,
-                })
-                .await?;
-                anyhow::ensure!(
-                    response.protocol_version == PROTOCOL_VERSION,
-                    "helper protocol changed while checking availability"
-                );
-                match response.result {
-                    ResponseResult::Status { allowed_uid } if allowed_uid == uid => Ok(()),
-                    ResponseResult::Status { allowed_uid } => Err(anyhow::anyhow!(
-                        "helper authorized UID {allowed_uid} instead of {uid}"
-                    )),
-                    ResponseResult::Error(error) => Err(anyhow::anyhow!(error)),
-                    _ => Err(anyhow::anyhow!("unexpected helper status response")),
-                }
-            }
-            .await;
-            match result {
+            match helper_status().await {
                 Ok(()) => return Ok(()),
                 Err(error) if attempt == 0 => {
                     offer_helper_install(&error)?;
@@ -541,6 +572,44 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
             }
         }
         unreachable!()
+    }
+
+    pub(super) fn ping_needs_helper(cli: &Cli) -> Result<bool> {
+        if unsafe { libc::geteuid() } == 0 {
+            return Ok(false);
+        }
+        Ok(operation_from_cli(cli)?.is_some())
+    }
+
+    pub(super) async fn helper_ready() -> bool {
+        helper_status().await.is_ok()
+    }
+
+    pub(super) async fn authorize_helper() -> Result<()> {
+        ensure_helper_ready().await
+    }
+
+    pub(super) fn spawn_ping_tui(cli: &Cli) -> Result<crate::tui::PingSession> {
+        let operation = operation_from_cli(cli)?
+            .ok_or_else(|| anyhow::anyhow!("ping does not need the privileged helper"))?;
+        validate_operation(&operation)?;
+        let json_path = operation_json_path(&operation);
+        let (update_tx, update_rx) = tokio::sync::mpsc::channel(128);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            let code =
+                run_client_protocol(operation, json_path, Some(update_tx), Some(cancel_rx)).await?;
+            anyhow::ensure!(
+                code == 0 || code == 130,
+                "helper probe failed (exit {code})"
+            );
+            Ok(())
+        });
+        Ok(crate::tui::PingSession {
+            updates: update_rx,
+            task,
+            cancel: cancel_tx,
+        })
     }
 
     fn offer_helper_install(reason: &anyhow::Error) -> Result<()> {
@@ -568,6 +637,9 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
 
     async fn run_client(operation: Operation, json_path: Option<PathBuf>) -> Result<i32> {
         if operation_uses_tui(&operation) {
+            let Operation::Trace(_) = &operation else {
+                anyhow::bail!("TUI ping sessions are started by the TUI");
+            };
             let (update_tx, update_rx) = tokio::sync::mpsc::channel(128);
             let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
             let cancelled = cancel_tx.clone();
@@ -587,8 +659,8 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 Ok(code)
             });
             let code = match operation {
-                Operation::Ping(_) => crate::tui::run_ping(update_rx, task, cancel_tx).await,
                 Operation::Trace(_) => crate::tui::run_trace(update_rx, task, cancel_tx).await,
+                Operation::Ping(_) => unreachable!("only traceroute uses the helper TUI client"),
             }?;
             return Ok(if *cancelled.borrow() { 130 } else { code });
         }

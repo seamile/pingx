@@ -149,6 +149,7 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
         shortcuts.push(("a", "toggle all"));
         shortcuts.push(("s", "cycle sort"));
     }
+    shortcuts.push(("g", "geoip"));
     shortcuts.push(("q/esc", "quit"));
     draw_footer(frame, layout.footer, &shortcuts);
     state.notifications.draw(frame);
@@ -1328,5 +1329,20 @@ mod tests {
         assert!(text.contains("jitter 4.3 ms"), "{text}");
         assert!(!text.contains("37.238 ms"), "{text}");
         assert!(!text.contains("26.791 ms"), "{text}");
+    }
+
+    #[test]
+    fn footer_offers_geoip_switch() {
+        let state = state();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("geoip"), "{text}");
     }
 }

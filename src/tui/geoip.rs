@@ -71,6 +71,7 @@ pub(super) fn draw_geoip(frame: &mut Frame, state: &GeoIpState) {
     if target_count > 1 {
         shortcuts.push(("a", "toggle all"));
     }
+    shortcuts.push(("p", "ping"));
     shortcuts.push(("q/esc", "quit"));
     draw_footer(frame, layout.footer, &shortcuts);
     state.notifications.draw(frame);
@@ -617,5 +618,20 @@ mod tests {
             "●"
         );
         assert_eq!(marker_locations(&state).len(), 2);
+    }
+
+    #[test]
+    fn footer_offers_ping_switch() {
+        let state = geoip_state(vec![target("1.1.1.1", None, None, None)]);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| draw_geoip(frame, &state)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("ping"), "{text}");
     }
 }

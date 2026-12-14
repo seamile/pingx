@@ -230,6 +230,7 @@ Traceroute JSON contains `target_name`, the resolved IP in `target`, `max_hops`,
 - All views use a muted blue theme, rounded borders, bold panel titles, and a centered visual 16:10 layout. Terminal pixel dimensions are preferred, with a 1:2 character aspect fallback. Use the arrow keys or mouse to select targets or scroll hops. In traceroute, clicking a map node selects the earliest matching Hops row when several nodes share a location. Selected target and hop rows use reverse video. The interface remains open after probing. Press `q` or `Esc` to close. The macOS helper protocol is version 15; reinstall the helper with `pingx helper install` when upgrading from an older protocol.
 - TUI errors appear in a top-right notification bar that dismisses automatically after five seconds.
 - The GeoIP map starts with all targets in the all view when there are several results, showing the world unless every located target shares one country. Arrow-key or mouse selection switches to the chosen target's country or regional map with a red triangle, and targets in the same country or region stay visible as yellow markers. Press `a` to toggle the all and selected-target views. A single target starts in its local view and does not show `a`. Missing coordinates stay in the target list and fall back to the world map.
+- In the Ping view press `g` to switch to the GeoIP view, and in the GeoIP view press `p` to start a fresh Ping session; leaving the Ping view stops its probes. The switch keeps the `all`/selected view by row (clamped when the GeoIP list is shorter), and switching to GeoIP requires the local database (`pingx --fetch-geo`).
 - TUI automatically falls back to text for non-interactive terminals and quiet Ping.
 
 - `-c <COUNT>`: Stop after sending count packets to each resolved ICMP/TCP/UDP address.
@@ -488,6 +489,7 @@ pingx -R example.com -o json
 - 三种界面均使用英文、低饱和度蓝色主题、圆角框线、加粗面板标题和居中的视觉 16:10 布局。优先使用终端像素尺寸，无法获取时按字符宽高比 1:2 估算。可使用方向键或鼠标选择目标或滚动节点。traceroute 地图中若多个节点共享同一位置，点击该位置会选中 Hops 列表中最靠前的节点。选中的 target 和 hop 行使用反色显示。探测完成后保留界面。按 `q` 或 `Esc` 关闭。macOS helper 协议升级至 15，从旧协议升级后需执行 `pingx helper install` 重新安装。
 - TUI 错误会在右上角通知条中显示，并在五秒后自动消失。
 - GeoIP 有多个结果时默认显示 all 视图，全球范围显示；若所有可定位目标同属一个国家，则直接显示该国家。方向键或鼠标可切换到所选目标的国家或地区地图，并显示红色三角，同一国家或地区的其他目标以黄色圆点显示。按 `a` 切换 all 视图和所选目标视图；只有一个目标时直接显示局部视图，不显示 `a`。缺少坐标的结果仍保留在列表中，选中时回退到全球地图。
+- Ping 视图按 `g` 切换到 GeoIP 视图，GeoIP 视图按 `p` 重新启动一次 Ping；离开 Ping 视图时原会话会停止。切换会按行保留 `all`/选中状态（GeoIP 列表更短时取最近的可用项），切换到 GeoIP 需要本地数据库（`pingx --fetch-geo`）。
 - TUI 在非交互终端和 Ping 静默模式下自动回退到文本输出。
 
 - `-c <COUNT>`: 向每个解析到的 ICMP/TCP/UDP 地址发送指定数量的数据包。

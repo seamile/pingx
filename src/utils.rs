@@ -328,55 +328,62 @@ fn raw_protocol_for_cli(cli: &crate::cli::Cli) -> Result<Option<socket2::Protoco
     }))
 }
 
-#[cfg(target_os = "linux")]
-pub async fn check_and_acquire_privileges(cli: &crate::cli::Cli) -> Result<()> {
-    let Some(raw_protocol) = raw_protocol_for_cli(cli)? else {
-        return Ok(());
-    };
-
+#[cfg(unix)]
+pub fn raw_socket_denied(cli: &crate::cli::Cli) -> Result<bool> {
     use socket2::{Domain, Protocol, Socket, Type};
-    use std::io::{self, Write};
-    use std::os::unix::process::CommandExt;
-    use std::process::Command;
 
-    // Helper to detect Chinese locale
-    fn is_chinese_locale() -> bool {
-        let vars = ["LC_ALL", "LC_MESSAGES", "LANG"];
-        for var in vars {
-            if let Ok(val) = std::env::var(var)
-                && val.to_lowercase().contains("zh")
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    if !cli.traceroute && matches!(raw_protocol, Protocol::ICMPV4 | Protocol::ICMPV6) {
-        let domain = if raw_protocol == Protocol::ICMPV6 {
+    let Some(protocol) = raw_protocol_for_cli(cli)? else {
+        return Ok(false);
+    };
+    if !cli.traceroute && matches!(protocol, Protocol::ICMPV4 | Protocol::ICMPV6) {
+        let domain = if protocol == Protocol::ICMPV6 {
             Domain::IPV6
         } else {
             Domain::IPV4
         };
-        if Socket::new(domain, Type::DGRAM, Some(raw_protocol)).is_ok() {
-            return Ok(());
+        if Socket::new(domain, Type::DGRAM, Some(protocol)).is_ok() {
+            return Ok(false);
         }
     }
-
-    let domain = if raw_protocol == Protocol::ICMPV6 || cli.ipv6 {
+    let domain = if protocol == Protocol::ICMPV6 || cli.ipv6 {
         Domain::IPV6
     } else {
         Domain::IPV4
     };
-    match Socket::new(domain, Type::RAW, Some(raw_protocol)) {
-        Ok(_) => return Ok(()),
-        Err(e) => {
-            // If it's not a permission error, return it
-            if e.kind() != std::io::ErrorKind::PermissionDenied {
-                return Err(e.into());
-            }
-        }
+    match Socket::new(domain, Type::RAW, Some(protocol)) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(true),
+        Err(error) => Err(error.into()),
     }
+}
+
+#[cfg(target_os = "linux")]
+pub async fn check_and_acquire_privileges(cli: &crate::cli::Cli) -> Result<()> {
+    if !raw_socket_denied(cli)? {
+        return Ok(());
+    }
+    grant_raw_socket_capability().await?;
+
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    if is_chinese_locale() {
+        println!("授权成功！正在重启...");
+    } else {
+        println!("Authorization successful! Restarting...");
+    }
+    println!("--------------------------------------------------");
+
+    let current_exe = std::env::current_exe()?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let err = Command::new(current_exe).args(&args).exec();
+    Err(anyhow::anyhow!("Failed to restart process: {}", err))
+}
+
+#[cfg(target_os = "linux")]
+pub async fn grant_raw_socket_capability() -> Result<()> {
+    use std::io::{self, Write};
+    use std::process::Command;
 
     let is_zh = is_chinese_locale();
 
@@ -439,51 +446,30 @@ pub async fn check_and_acquire_privileges(cli: &crate::cli::Cli) -> Result<()> {
         };
         return Err(anyhow::anyhow!("{}", msg));
     }
+    Ok(())
+}
 
-    if is_zh {
-        println!("授权成功！正在重启...");
-    } else {
-        println!("Authorization successful! Restarting...");
+#[cfg(target_os = "linux")]
+fn is_chinese_locale() -> bool {
+    let vars = ["LC_ALL", "LC_MESSAGES", "LANG"];
+    for var in vars {
+        if let Ok(val) = std::env::var(var)
+            && val.to_lowercase().contains("zh")
+        {
+            return true;
+        }
     }
-    println!("--------------------------------------------------");
-
-    // Get current arguments and restart process
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let err = Command::new(current_exe).args(&args).exec();
-
-    // exec only returns on failure
-    Err(anyhow::anyhow!("Failed to restart process: {}", err))
+    false
 }
 
 #[cfg(target_os = "macos")]
 pub async fn check_and_acquire_privileges(cli: &crate::cli::Cli) -> Result<()> {
-    use socket2::{Domain, Protocol, Socket, Type};
-
-    let Some(protocol) = raw_protocol_for_cli(cli)? else {
-        return Ok(());
-    };
-    if !cli.traceroute && matches!(protocol, Protocol::ICMPV4 | Protocol::ICMPV6) {
-        let domain = if protocol == Protocol::ICMPV6 {
-            Domain::IPV6
-        } else {
-            Domain::IPV4
-        };
-        if Socket::new(domain, Type::DGRAM, Some(protocol)).is_ok() {
-            return Ok(());
-        }
-    }
-    let domain = if protocol == Protocol::ICMPV6 || cli.ipv6 {
-        Domain::IPV6
-    } else {
-        Domain::IPV4
-    };
-    match Socket::new(domain, Type::RAW, Some(protocol)) {
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Err(anyhow::anyhow!(
+    if raw_socket_denied(cli)? {
+        return Err(anyhow::anyhow!(
             "raw socket probing requires root privileges on macOS; run with sudo"
-        )),
-        Err(error) => Err(error.into()),
+        ));
     }
+    Ok(())
 }
 
 #[cfg(windows)]

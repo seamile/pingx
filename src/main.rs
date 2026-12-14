@@ -182,11 +182,20 @@ async fn main() {
         }
 
         if output_mode == OutputMode::Tui {
-            if !tui_targets.is_empty()
-                && let Err(error) = tui::run_geoip(tui_targets).await
-            {
-                eprintln!("pingx: {error}");
-                std::process::exit(1);
+            if !tui_targets.is_empty() {
+                let mut ping_cli = args.clone();
+                ping_cli.geo = false;
+                ping_cli.fetch_geo = false;
+                ping_cli.output = Some(OutputMode::Tui);
+                let launcher = session::PingLauncher::new(ping_cli);
+                match tui::run_geoip(launcher, tui_targets).await {
+                    Ok(true) => std::process::exit(130),
+                    Ok(false) => {}
+                    Err(error) => {
+                        eprintln!("pingx: {error}");
+                        std::process::exit(1);
+                    }
+                }
             }
             return;
         }
@@ -205,6 +214,30 @@ async fn main() {
         return;
     }
 
+    if tui_enabled {
+        let via_helper = match helper::prepare_tui_ping(&args).await {
+            Ok(via_helper) => via_helper,
+            Err(error) => {
+                eprintln!("pingx: {error:#}");
+                std::process::exit(1);
+            }
+        };
+        if !via_helper && let Err(e) = utils::check_and_acquire_privileges(&args).await {
+            eprintln!("pingx: {}", e);
+            std::process::exit(1);
+        }
+        let session = Session::new(args);
+        match session.run_tui().await {
+            Ok(true) => std::process::exit(130),
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("pingx: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     match helper::run_if_needed(&args).await {
         Ok(Some(code)) => std::process::exit(code),
         Ok(None) => {}
@@ -220,16 +253,7 @@ async fn main() {
     }
 
     let session = Session::new(args);
-    if tui_enabled {
-        match session.run_tui().await {
-            Ok(true) => std::process::exit(130),
-            Ok(false) => {}
-            Err(error) => {
-                eprintln!("pingx: {error}");
-                std::process::exit(1);
-            }
-        }
-    } else if let Err(error) = session.run().await {
+    if let Err(error) = session.run().await {
         eprintln!("pingx: {error}");
         std::process::exit(1);
     }
