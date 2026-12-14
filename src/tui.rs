@@ -2099,6 +2099,19 @@ pub(crate) async fn resolve_geoip_targets(
     for target in hosts {
         match crate::utils::resolve_host(&target.host, crate::utils::IpVersion::Any).await {
             Ok(addresses) => targets.extend(addresses.into_iter().filter_map(|address| {
+                if crate::geoip::is_internal_ip(address) {
+                    return Some(TuiGeoIpTarget {
+                        label: crate::utils::target_label(&target.host, address),
+                        target_ref: TuiTargetRef {
+                            target: target.target.clone(),
+                            host: target.host.clone(),
+                            address: address.to_string(),
+                        },
+                        location: Some("internal node".into()),
+                        country_code: None,
+                        coordinates: None,
+                    });
+                }
                 let record = manager.lookup(address)?;
                 Some(TuiGeoIpTarget::from_record(
                     crate::utils::target_label(&target.host, address),

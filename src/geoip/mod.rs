@@ -331,6 +331,9 @@ pub fn location_part(value: &str) -> &str {
 
 /// `city, region, country` label, or `None` when the record has no usable field.
 pub fn location_label(record: &GeoRecord) -> Option<String> {
+    if is_internal_ip(record.ip) {
+        return Some("internal node".into());
+    }
     let parts = [
         location_part(&record.city),
         location_part(&record.region),
@@ -340,6 +343,31 @@ pub fn location_label(record: &GeoRecord) -> Option<String> {
         .iter()
         .any(|part| *part != "-")
         .then(|| parts.join(", "))
+}
+
+pub fn is_internal_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.octets()[0] == 0
+        }
+        std::net::IpAddr::V6(ip) => {
+            ip.to_ipv4_mapped()
+                .is_some_and(|address| is_internal_ip(address.into()))
+                || ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+        }
+    }
+}
+
+pub fn ip_location_label(manager: Option<&GeoIpManager>, ip: std::net::IpAddr) -> Option<String> {
+    if is_internal_ip(ip) {
+        return Some("internal node".into());
+    }
+    manager
+        .and_then(|manager| manager.lookup(ip))
+        .and_then(|record| location_label(&record))
 }
 
 fn prompt_for_token() -> Result<String> {
@@ -501,6 +529,36 @@ mod tests {
             Some("Guangzhou, -, -")
         );
         assert_eq!(location_label(&record("", "-", " ")), None);
+    }
+
+    #[test]
+    fn internal_location_labels_do_not_require_a_database() {
+        for address in [
+            "192.168.1.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "127.0.0.1",
+            "169.254.1.1",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:192.168.1.1",
+        ] {
+            let ip = address.parse().unwrap();
+            assert!(is_internal_ip(ip), "{address}");
+            assert_eq!(
+                ip_location_label(None, ip).as_deref(),
+                Some("internal node")
+            );
+        }
+        for address in [
+            "1.1.1.1",
+            "172.15.0.1",
+            "172.32.0.1",
+            "2001:4860:4860::8888",
+        ] {
+            assert!(!is_internal_ip(address.parse().unwrap()), "{address}");
+        }
     }
 
     #[test]

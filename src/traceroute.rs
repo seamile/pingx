@@ -171,7 +171,7 @@ async fn run_trace(
 mod platform {
     use super::*;
     use crate::cli::Protocol as ProbeProtocol;
-    use crate::geoip::{GeoIpManager, location_part};
+    use crate::geoip::{GeoIpManager, is_internal_ip, location_part};
     use crate::pinger::icmp_packet::IcmpPacket;
     use crate::utils::{IpVersion, resolve_host};
     #[cfg(windows)]
@@ -908,7 +908,7 @@ mod platform {
             ip: node.ip.to_string(),
             rtt_ms: node.rtts.iter().map(Duration::as_secs_f64).sum::<f64>() * 1000.0
                 / node.rtts.len().max(1) as f64,
-            location: location.location,
+            location: crate::geoip::ip_location_label(None, node.ip).or(location.location),
             latitude: location.coordinates.map(|point| point.0),
             longitude: location.coordinates.map(|point| point.1),
             country: location.country,
@@ -2165,26 +2165,6 @@ mod platform {
                 )
             },
         )
-    }
-
-    fn is_internal_ip(ip: IpAddr) -> bool {
-        match ip {
-            IpAddr::V4(ip) => {
-                let [a, b, ..] = ip.octets();
-                ip.is_private()
-                    || ip.is_loopback()
-                    || ip.is_link_local()
-                    || a == 0
-                    || (a == 172 && (16..=31).contains(&b))
-            }
-            IpAddr::V6(ip) => {
-                let [first, ..] = ip.segments();
-                ip.is_loopback()
-                    || ip.is_unspecified()
-                    || (first & 0xfe00) == 0xfc00
-                    || (first & 0xffc0) == 0xfe80
-            }
-        }
     }
 
     #[cfg(test)]

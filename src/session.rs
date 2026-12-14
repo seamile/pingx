@@ -712,11 +712,7 @@ impl Session {
             let geo = crate::geoip::GeoIpManager::new().ok();
             let locations = stats
                 .iter()
-                .map(|entry| {
-                    geo.as_ref()
-                        .and_then(|manager| manager.lookup(entry._address))
-                        .and_then(|record| crate::geoip::location_label(&record))
-                })
+                .map(|entry| crate::geoip::ip_location_label(geo.as_ref(), entry._address))
                 .collect();
             updates
                 .send(crate::tui::TuiEvent::PingSetup {

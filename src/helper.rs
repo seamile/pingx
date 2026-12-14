@@ -743,6 +743,29 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
         Ok(())
     }
 
+    fn fill_trace_locations(
+        event: &mut crate::tui::TuiEvent,
+        geo: Option<&crate::geoip::GeoIpManager>,
+        locations: &mut std::collections::HashMap<std::net::IpAddr, Option<String>>,
+    ) {
+        if let crate::tui::TuiEvent::TraceUpdate { hops, endpoint, .. } = event {
+            for node in hops
+                .iter_mut()
+                .flat_map(|hop| &mut hop.nodes)
+                .chain(endpoint.iter_mut())
+            {
+                if let Ok(ip) = node.ip.parse::<std::net::IpAddr>()
+                    && (node.location.is_none() || crate::geoip::is_internal_ip(ip))
+                {
+                    node.location = locations
+                        .entry(ip)
+                        .or_insert_with(|| crate::geoip::ip_location_label(geo, ip))
+                        .clone();
+                }
+            }
+        }
+    }
+
     async fn run_client_protocol(
         operation: Operation,
         json_path: Option<PathBuf>,
@@ -771,6 +794,10 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
         let mut json_data = String::new();
         let mut json_line_count = 0usize;
         let mut last_stderr = None;
+        let geo = updates
+            .as_ref()
+            .and_then(|_| crate::geoip::GeoIpManager::new().ok());
+        let mut locations = std::collections::HashMap::new();
         let mut interrupted = false;
         let mut interrupt_deadline = None;
         loop {
@@ -828,8 +855,9 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                             println!("{}", crate::traceroute::render_trace_data(&data).await?);
                         }
                         ResponseResult::TuiData { data } => {
-                            let event: crate::tui::TuiEvent = serde_json::from_str(&data)
+                            let mut event: crate::tui::TuiEvent = serde_json::from_str(&data)
                                 .context("decode TUI update from PingX helper")?;
+                            fill_trace_locations(&mut event, geo.as_ref(), &mut locations);
                             if let Some(updates) = &updates {
                                 updates.send(event).await.ok();
                             }
@@ -1816,6 +1844,51 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn legacy_trace_updates_receive_locations_without_losing_coordinates() {
+            let mut event: crate::tui::TuiEvent = serde_json::from_value(serde_json::json!({
+                "TraceUpdate": {
+                    "hops": [{"ttl": 1, "nodes": [
+                        {"ip": "1.1.1.1", "rtt_ms": 1.0, "latitude": -33.0,
+                         "longitude": 151.0, "country": "AU", "destination": false},
+                        {"ip": "10.0.0.1", "rtt_ms": 1.0, "location": "unknown location",
+                         "destination": false},
+                        {"ip": "8.8.8.8", "rtt_ms": 1.0, "location": "Existing location",
+                         "destination": false}
+                    ]}],
+                    "sent_hops": 1,
+                    "endpoint": {"ip": "1.0.0.1", "rtt_ms": 2.0, "destination": true}
+                }
+            }))
+            .unwrap();
+            let mut locations = std::collections::HashMap::from([
+                (
+                    "1.1.1.1".parse().unwrap(),
+                    Some("Sydney, NSW, Australia".into()),
+                ),
+                ("1.0.0.1".parse().unwrap(), Some("Endpoint location".into())),
+            ]);
+            fill_trace_locations(&mut event, None, &mut locations);
+            let crate::tui::TuiEvent::TraceUpdate { hops, endpoint, .. } = event else {
+                panic!("expected trace update");
+            };
+            assert_eq!(
+                hops[0].nodes[0].location.as_deref(),
+                Some("Sydney, NSW, Australia")
+            );
+            assert_eq!(hops[0].nodes[0].latitude, Some(-33.0));
+            assert_eq!(hops[0].nodes[0].longitude, Some(151.0));
+            assert_eq!(hops[0].nodes[1].location.as_deref(), Some("internal node"));
+            assert_eq!(
+                hops[0].nodes[2].location.as_deref(),
+                Some("Existing location")
+            );
+            assert_eq!(
+                endpoint.unwrap().location.as_deref(),
+                Some("Endpoint location")
+            );
+        }
 
         fn ping_operation() -> PingOperation {
             PingOperation {

@@ -88,7 +88,18 @@ fn selected_location(state: &TraceState) -> Option<&str> {
         return None;
     }
     Some(match selected_node(state) {
-        Some(node) => node.location.as_deref().unwrap_or("unknown location"),
+        Some(node) => {
+            if node
+                .ip
+                .parse()
+                .ok()
+                .is_some_and(crate::geoip::is_internal_ip)
+            {
+                "internal node"
+            } else {
+                node.location.as_deref().unwrap_or("unknown location")
+            }
+        }
         None => "timeout",
     })
 }

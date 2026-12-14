@@ -249,6 +249,14 @@ fn selected_location(state: &PingState) -> Option<&str> {
     if state.show_all {
         return None;
     }
+    if state
+        .target_refs
+        .get(state.selected)
+        .and_then(|target| target.address.parse().ok())
+        .is_some_and(crate::geoip::is_internal_ip)
+    {
+        return Some("internal node");
+    }
     match state.locations.get(state.selected) {
         Some(Some(location)) => Some(location),
         _ => Some("unknown location"),
