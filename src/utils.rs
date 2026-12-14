@@ -6,6 +6,61 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 use tokio::net::TcpStream;
 
+pub async fn probe_authorization_needed(cli: &crate::cli::Cli) -> Result<Option<String>> {
+    let _ = cli;
+    #[cfg(target_os = "macos")]
+    {
+        let needs_helper = if cli.traceroute {
+            crate::helper::trace_needs_helper(cli)?
+        } else {
+            crate::helper::ping_needs_helper(cli)?
+        };
+        if needs_helper && !crate::helper::helper_ready().await {
+            return Ok(Some(
+                "Install or update the root-owned PingX helper via sudo?".into(),
+            ));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if raw_socket_denied(cli)? {
+        let mode = if cli.traceroute { "traceroute" } else { "Ping" };
+        return Ok(Some(format!(
+            "Grant CAP_NET_RAW to PingX via sudo and restart into {mode}?"
+        )));
+    }
+    Ok(None)
+}
+
+pub async fn authorize_probe(cli: &crate::cli::Cli, resume: &str) -> Result<()> {
+    let _ = (cli, resume);
+    #[cfg(target_os = "macos")]
+    if cli.traceroute {
+        if crate::helper::trace_needs_helper(cli)? {
+            return crate::helper::authorize_tui_trace().await;
+        }
+    } else if crate::helper::ping_needs_helper(cli)? {
+        return crate::helper::authorize_tui_ping().await;
+    }
+    #[cfg(target_os = "linux")]
+    if raw_socket_denied(cli)? {
+        use std::os::unix::process::CommandExt;
+        grant_raw_socket_capability()?;
+        let variable = if cli.traceroute {
+            "PINGX_RESUME_TRACE"
+        } else {
+            "PINGX_RESUME_PING"
+        };
+        let error = std::process::Command::new(std::env::current_exe()?)
+            .args(std::env::args_os().skip(1))
+            .env_remove("PINGX_RESUME_PING")
+            .env_remove("PINGX_RESUME_TRACE")
+            .env(variable, resume)
+            .exec();
+        anyhow::bail!("Failed to restart PingX: {error}");
+    }
+    Ok(())
+}
+
 pub fn target_label(target: &str, address: IpAddr) -> String {
     let is_ip_target =
         crate::probe::TargetSpec::parse(target, crate::probe::ProtocolMode::Auto, false)

@@ -387,39 +387,11 @@ impl PingLauncher {
     }
 
     pub async fn authorization_needed(&self) -> Result<Option<String>> {
-        #[cfg(target_os = "macos")]
-        if crate::helper::ping_needs_helper(&self.cli)? && !crate::helper::helper_ready().await {
-            return Ok(Some(
-                "Install or update the root-owned PingX helper via sudo?".to_string(),
-            ));
-        }
-        #[cfg(target_os = "linux")]
-        if crate::utils::raw_socket_denied(&self.cli)? {
-            return Ok(Some(
-                "Grant CAP_NET_RAW to PingX via sudo and restart into Ping?".to_string(),
-            ));
-        }
-        Ok(None)
+        crate::utils::probe_authorization_needed(&self.cli).await
     }
 
     pub async fn authorize(&self, _resume: &str) -> Result<()> {
-        #[cfg(target_os = "macos")]
-        if crate::helper::ping_needs_helper(&self.cli)? {
-            return crate::helper::authorize_tui_ping().await;
-        }
-        #[cfg(target_os = "linux")]
-        if crate::utils::raw_socket_denied(&self.cli)? {
-            use std::os::unix::process::CommandExt;
-            crate::utils::grant_raw_socket_capability()?;
-            let mut command = std::process::Command::new(std::env::current_exe()?);
-            command
-                .args(std::env::args_os().skip(1))
-                .env_remove("PINGX_RESUME_TRACE")
-                .env("PINGX_RESUME_PING", _resume);
-            let error = command.exec();
-            anyhow::bail!("Failed to restart PingX: {error}");
-        }
-        Ok(())
+        crate::utils::authorize_probe(&self.cli, _resume).await
     }
 }
 

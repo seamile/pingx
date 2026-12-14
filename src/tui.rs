@@ -643,7 +643,7 @@ mod tests {
     }
 
     #[test]
-    fn target_identity_falls_back_to_the_same_host_when_the_ip_changes() {
+    fn target_identity_does_not_cross_target_when_the_ip_changes() {
         let refs = vec![
             target_ref("first.example", "192.0.2.1"),
             TuiTargetRef {
@@ -657,17 +657,15 @@ mod tests {
                 address: "192.0.2.11".into(),
             },
         ];
-        let (position, matched) = target_position(
+        let matched = target_position(
             refs.into_iter(),
             &TuiTargetRef {
                 target: "https://example.com/path".into(),
                 host: "example.com".into(),
                 address: "192.0.2.99".into(),
             },
-        )
-        .unwrap();
-        assert_eq!(position, 1);
-        assert_eq!(matched.address, "192.0.2.10");
+        );
+        assert!(matched.is_none());
     }
 
     #[test]
@@ -765,6 +763,26 @@ mod tests {
             app.session_error.as_ref().unwrap().to_string(),
             "probe failed"
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_trace_size_preserves_running_ping() {
+        use clap::Parser;
+        let mut app = switching_app();
+        app.base = AppBase::new(
+            crate::cli::Cli::try_parse_from(["pingx", "-T", "-s", "56", "192.0.2.1"]).unwrap(),
+            AppMode::Ping,
+        );
+        app.ping.addresses = vec!["192.0.2.1".into()];
+        app.ping.target_refs = vec![target_ref("192.0.2.1", "192.0.2.1")];
+        app.session = Some(PingSession::spawn(|_, _| async {
+            std::future::pending().await
+        }));
+        request_trace(&mut app).await.unwrap();
+        assert_eq!(app.mode, AppMode::Ping);
+        assert!(!app.session.as_ref().unwrap().task.is_finished());
+        assert!(app.prompt.is_none());
+        app.stop_session().await;
     }
 
     #[tokio::test]
@@ -1585,8 +1603,6 @@ fn target_position(
     target: &TuiTargetRef,
 ) -> Option<(usize, TuiTargetRef)> {
     let mut same_target = None;
-    let mut same_address_host = None;
-    let mut same_host = None;
     for (index, candidate) in refs.enumerate() {
         if candidate.matches(target) {
             return Some((index, candidate));
@@ -1595,17 +1611,8 @@ fn target_position(
             same_target = Some((index, candidate));
             continue;
         }
-        if same_address_host.is_none()
-            && candidate.address == target.address
-            && candidate.host == target.host
-        {
-            same_address_host = Some((index, candidate.clone()));
-        }
-        if same_host.is_none() && candidate.host == target.host {
-            same_host = Some((index, candidate));
-        }
     }
-    same_target.or(same_address_host).or(same_host)
+    same_target
 }
 
 fn apply_ping_view(state: &mut PingState, pending: PendingView) {
@@ -1905,6 +1912,10 @@ async fn request_trace(app: &mut PingGeoIpApp) -> Result<Option<bool>> {
             return Ok(None);
         }
     };
+    if let Err(error) = crate::traceroute::validate_trace_target(&cli, target_ip) {
+        notify_error(app, error);
+        return Ok(None);
+    }
     let launcher = crate::traceroute::TraceLauncher::new(cli.clone()).with_target(target_ip);
     match launcher.authorization_needed().await {
         Ok(Some(reason)) => {

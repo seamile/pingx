@@ -4,6 +4,13 @@ use anyhow::Context;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+pub(crate) fn validate_trace_target(cli: &Cli, target: std::net::IpAddr) -> Result<()> {
+    #[cfg(any(unix, windows))]
+    return platform::validate_trace_target(cli, target).map(|_| ());
+    #[cfg(not(any(unix, windows)))]
+    anyhow::bail!("traceroute is unsupported on this platform: {}", target);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TraceOutput {
     Human,
@@ -134,40 +141,11 @@ impl TraceLauncher {
     }
 
     pub async fn authorization_needed(&self) -> Result<Option<String>> {
-        #[cfg(target_os = "macos")]
-        if crate::helper::trace_needs_helper(&self.cli)? && !crate::helper::helper_ready().await {
-            return Ok(Some(
-                "Install or update the root-owned PingX helper via sudo?".to_string(),
-            ));
-        }
-        #[cfg(target_os = "linux")]
-        if crate::utils::raw_socket_denied(&self.cli)? {
-            return Ok(Some(
-                "Grant CAP_NET_RAW to PingX via sudo and restart into traceroute?".to_string(),
-            ));
-        }
-        Ok(None)
+        crate::utils::probe_authorization_needed(&self.cli).await
     }
 
     pub async fn authorize(&self, _resume: &str) -> Result<()> {
-        let _ = _resume;
-        #[cfg(target_os = "macos")]
-        if crate::helper::trace_needs_helper(&self.cli)? {
-            return crate::helper::authorize_tui_trace().await;
-        }
-        #[cfg(target_os = "linux")]
-        if crate::utils::raw_socket_denied(&self.cli)? {
-            use std::os::unix::process::CommandExt;
-            crate::utils::grant_raw_socket_capability()?;
-            let mut command = std::process::Command::new(std::env::current_exe()?);
-            command
-                .args(std::env::args_os().skip(1))
-                .env_remove("PINGX_RESUME_PING")
-                .env("PINGX_RESUME_TRACE", _resume);
-            let error = command.exec();
-            anyhow::bail!("Failed to restart PingX: {error}");
-        }
-        Ok(())
+        crate::utils::authorize_probe(&self.cli, _resume).await
     }
 }
 
@@ -243,6 +221,33 @@ mod platform {
         Icmp,
         Udp,
         Tcp,
+    }
+
+    pub(super) fn validate_trace_target(cli: &Cli, target: IpAddr) -> Result<usize> {
+        let spec = cli.trace_target()?;
+        anyhow::ensure!(
+            !cli.ipv4 || target.is_ipv4(),
+            "selected traceroute target is not IPv4"
+        );
+        anyhow::ensure!(
+            !cli.ipv6 || target.is_ipv6(),
+            "selected traceroute target is not IPv6"
+        );
+        let (protocol, port) = match spec.protocol {
+            ProbeProtocol::Icmp => (TraceProtocol::Icmp, 33434),
+            ProbeProtocol::Tcp(port) => (TraceProtocol::Tcp, port),
+            ProbeProtocol::Udp(port) => (TraceProtocol::Udp, port),
+            ProbeProtocol::Http(_) => unreachable!("HTTP traceroute is rejected by target parsing"),
+        };
+        anyhow::ensure!(
+            cli.timeout > Duration::ZERO,
+            "traceroute timeout must be greater than zero"
+        );
+        let size = packet_size(target, cli.size, protocol)?;
+        if protocol == TraceProtocol::Udp {
+            validate_udp_port_range(port, cli.max_hops)?;
+        }
+        Ok(size)
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -430,29 +435,14 @@ mod platform {
             IpVersion::Any
         };
         let target = if let Some(target) = target_ip {
-            anyhow::ensure!(
-                !cli.ipv4 || target.is_ipv4(),
-                "selected traceroute target is not IPv4"
-            );
-            anyhow::ensure!(
-                !cli.ipv6 || target.is_ipv6(),
-                "selected traceroute target is not IPv6"
-            );
             target
         } else {
             let addrs = resolve_host(&spec.host, version).await?;
             select_target(addrs)?
         };
         let max_hops = cli.max_hops;
-        anyhow::ensure!(
-            cli.timeout > Duration::ZERO,
-            "traceroute timeout must be greater than zero"
-        );
         let timeout = cli.timeout;
-        let size = packet_size(target, cli.size, protocol)?;
-        if protocol == TraceProtocol::Udp {
-            validate_udp_port_range(trace_port, max_hops)?;
-        }
+        let size = validate_trace_target(&cli, target)?;
         let local = crate::probe::tcp_syn::local_address_for(target)?;
         let socket = Arc::new(TraceSocket::new(local, target, protocol, trace_port)?);
 
