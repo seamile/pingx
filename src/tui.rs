@@ -367,6 +367,14 @@ mod tests {
         assert!(locations.is_empty());
     }
 
+    fn target_ref(name: &str, address: &str) -> TuiTargetRef {
+        TuiTargetRef {
+            target: name.to_string(),
+            host: name.to_string(),
+            address: address.to_string(),
+        }
+    }
+
     fn ping_setup(addresses: &[&str]) -> TuiEvent {
         TuiEvent::PingSetup {
             target: "example.com".into(),
@@ -375,73 +383,75 @@ mod tests {
             interval_secs: 1.0,
             sort_mode: crate::cli::SortMode::Default,
             locations: vec![None; addresses.len()],
+            target_refs: addresses
+                .iter()
+                .map(|address| target_ref("example.com", address))
+                .collect(),
         }
     }
 
     #[test]
-    fn ping_selection_carries_over_and_clamps() {
-        let mut app = PingGeoIpApp {
-            mode: AppMode::Ping,
-            ping: PingState::default(),
-            geoip: GeoIpState::default(),
-            session: None,
-            session_error: None,
-            ping_selection: Some(Selection {
-                selected: 1,
-                show_all: false,
-            }),
-            geoip_selection: None,
-            geoip_loader: Default::default(),
-            prompt: None,
-        };
+    fn ping_view_restores_the_selected_target_identity() {
+        let mut app = switching_app();
+        app.pending_view = Some(PendingView {
+            show_all: false,
+            target: Some(target_ref("example.com", "b")),
+            fallback: None,
+        });
         apply_event(&mut app, ping_setup(&["a", "b", "c"]));
         assert_eq!(app.ping.selected, 1);
         assert!(!app.ping.show_all);
 
-        app.ping_selection = Some(Selection {
-            selected: 8,
+        app.pending_view = Some(PendingView {
             show_all: true,
+            target: None,
+            fallback: None,
         });
         apply_event(&mut app, ping_setup(&["a", "b", "c"]));
-        assert_eq!(app.ping.selected, 2);
+        assert_eq!(app.ping.selected, 0);
         assert!(app.ping.show_all);
 
-        app.ping_selection = Some(Selection {
-            selected: 4,
-            show_all: true,
+        app.pending_view = Some(PendingView {
+            show_all: false,
+            target: Some(target_ref("gone", "missing")),
+            fallback: None,
         });
-        apply_event(&mut app, ping_setup(&["a"]));
+        apply_event(&mut app, ping_setup(&["a", "b"]));
         assert_eq!(app.ping.selected, 0);
-        assert!(!app.ping.show_all);
+        assert!(app.ping.show_all);
+        assert!(app.ping.notifications.has_active(Instant::now()));
     }
 
     #[test]
-    fn geoip_selection_carries_over_and_clamps() {
-        let target = |label: &str| TuiGeoIpTarget {
+    fn geoip_view_restores_the_selected_target_identity() {
+        let target = |label: &str, address: &str| TuiGeoIpTarget {
             label: label.to_string(),
+            target_ref: target_ref(label, address),
             location: None,
             country_code: None,
             coordinates: None,
         };
-        let mut state = geoip_state(vec![target("a"), target("b")]);
-        apply_geoip_selection(
+        let mut state = geoip_state(vec![target("a", "1"), target("b", "2")]);
+        apply_geoip_view(
             &mut state,
-            Selection {
-                selected: 5,
+            PendingView {
                 show_all: false,
+                target: Some(target_ref("b", "2")),
+                fallback: None,
             },
         );
         assert_eq!(state.selected, 1);
         assert!(!state.show_all);
 
-        apply_geoip_selection(
+        apply_geoip_view(
             &mut state,
-            Selection {
-                selected: 0,
+            PendingView {
                 show_all: true,
+                target: None,
+                fallback: None,
             },
         );
-        assert_eq!(state.selected, 0);
+        assert_eq!(state.selected, 1);
         assert!(state.show_all);
     }
 
@@ -479,33 +489,40 @@ mod tests {
 
     fn switching_app() -> PingGeoIpApp {
         PingGeoIpApp {
+            base: test_base(),
             mode: AppMode::Ping,
             ping: PingState::default(),
+            trace: TraceState::default(),
             geoip: GeoIpState::default(),
             session: None,
             session_error: None,
-            ping_selection: None,
-            geoip_selection: None,
+            pending_view: None,
+            trace_origin: None,
             geoip_loader: Default::default(),
             prompt: None,
         }
     }
 
+    fn test_base() -> AppBase {
+        use clap::Parser;
+        AppBase::new(
+            crate::cli::Cli::try_parse_from(["pingx", "example.com"]).unwrap(),
+            AppMode::Ping,
+        )
+    }
+
     #[test]
-    fn pending_selection_survives_both_loading_modes() {
+    fn trace_is_available_only_for_a_selected_target() {
         let mut app = switching_app();
-        for show_all in [false, true] {
-            let selection = Selection {
-                selected: 2,
-                show_all,
-            };
-            app.ping_selection = Some(selection);
-            assert_eq!(app.selection().clamp(3), (2, show_all));
-            app.mode = AppMode::GeoIp;
-            app.geoip_selection = Some(selection);
-            assert_eq!(app.selection().clamp(3), (2, show_all));
-            app.mode = AppMode::Ping;
-        }
+        assert!(app.selected_target().is_none());
+        apply_event(&mut app, ping_setup(&["a", "b"]));
+        app.ping.show_all = true;
+        assert!(app.selected_target().is_none());
+        app.ping.show_all = false;
+        assert_eq!(
+            app.selected_target().unwrap(),
+            target_ref("example.com", "a")
+        );
     }
 
     #[test]
@@ -515,15 +532,220 @@ mod tests {
         app.ping.display_order = vec![2, 0, 1];
         app.ping.selected = 2;
         app.ping.show_all = false;
-        assert_eq!(app.selection().selected, 0);
-        apply_ping_selection(
+        apply_ping_view(
             &mut app.ping,
-            Selection {
-                selected: 1,
+            PendingView {
                 show_all: false,
+                target: None,
+                fallback: Some(Selection {
+                    selected: 1,
+                    show_all: false,
+                }),
             },
         );
         assert_eq!(app.ping.selected, 0);
+    }
+
+    #[test]
+    fn trace_cli_inherits_ping_protocol_and_extracts_http_hosts() {
+        use clap::Parser;
+        let tcp = crate::cli::Cli::try_parse_from(["pingx", "-T", "example.com:443"]).unwrap();
+        let cli = trace_cli(
+            &AppBase::new(tcp, AppMode::Ping),
+            AppMode::Ping,
+            &TuiTargetRef {
+                target: "example.com:443".into(),
+                host: "example.com".into(),
+                address: "192.0.2.1".into(),
+            },
+        )
+        .unwrap();
+        assert!(cli.traceroute);
+        assert!(cli.tcp);
+        assert_eq!(cli.targets, ["example.com:443"]);
+
+        let http = crate::cli::Cli::try_parse_from(["pingx", "https://example.com/path"]).unwrap();
+        let cli = trace_cli(
+            &AppBase::new(http, AppMode::Ping),
+            AppMode::Ping,
+            &TuiTargetRef {
+                target: "https://example.com/path".into(),
+                host: "example.com".into(),
+                address: "192.0.2.1".into(),
+            },
+        )
+        .unwrap();
+        assert!(!cli.tcp && !cli.udp && !cli.http);
+        assert_eq!(cli.targets, ["example.com"]);
+    }
+
+    #[test]
+    fn trace_cli_inherits_udp_and_uses_icmp_after_geoip() {
+        use clap::Parser;
+        let udp_target = TuiTargetRef {
+            target: "example.com:33434".into(),
+            host: "example.com".into(),
+            address: "192.0.2.1".into(),
+        };
+        let udp = crate::cli::Cli::try_parse_from(["pingx", "-U", "example.com:33434"]).unwrap();
+        let cli = trace_cli(
+            &AppBase::new(udp, AppMode::Ping),
+            AppMode::Ping,
+            &udp_target,
+        )
+        .unwrap();
+        assert!(cli.udp);
+        assert!(!cli.tcp);
+        assert_eq!(cli.targets, ["example.com:33434"]);
+
+        let geo_target = TuiTargetRef {
+            target: "example.com".into(),
+            host: "example.com".into(),
+            address: "192.0.2.1".into(),
+        };
+        let geo = crate::cli::Cli::try_parse_from(["pingx", "-g", "example.com"]).unwrap();
+        let cli = trace_cli(
+            &AppBase::new(geo, AppMode::GeoIp),
+            AppMode::GeoIp,
+            &geo_target,
+        )
+        .unwrap();
+        assert!(!cli.tcp && !cli.udp && !cli.http);
+        assert_eq!(cli.targets, ["example.com"]);
+    }
+
+    #[test]
+    fn ping_cli_preserves_ping_protocol_and_resets_sort_after_trace() {
+        use clap::Parser;
+        let ping =
+            crate::cli::Cli::try_parse_from(["pingx", "-U", "-S", "loss", "example.com"]).unwrap();
+        let base = AppBase::new(ping, AppMode::Ping);
+        let cli = base.ping_cli(true);
+        assert!(cli.udp);
+        assert!(!cli.tcp);
+        assert_eq!(cli.sort, crate::cli::SortMode::Default);
+        assert_eq!(cli.targets, ["example.com"]);
+
+        let trace =
+            crate::cli::Cli::try_parse_from(["pingx", "-R", "-T", "example.com:443"]).unwrap();
+        let base = AppBase::new(trace, AppMode::Trace);
+        let cli = base.ping_cli(false);
+        assert!(!cli.traceroute);
+        assert!(cli.tcp);
+        assert_eq!(cli.targets, ["example.com:443"]);
+
+        let geo = crate::cli::Cli::try_parse_from(["pingx", "-g", "example.com"]).unwrap();
+        let base = AppBase::new(geo, AppMode::GeoIp);
+        let cli = base.ping_cli(false);
+        assert!(!cli.geo);
+        assert!(!cli.tcp && !cli.udp && !cli.http);
+        assert_eq!(cli.targets, ["example.com"]);
+    }
+
+    #[test]
+    fn target_identity_falls_back_to_the_same_host_when_the_ip_changes() {
+        let refs = vec![
+            target_ref("first.example", "192.0.2.1"),
+            TuiTargetRef {
+                target: "example.com".into(),
+                host: "example.com".into(),
+                address: "192.0.2.10".into(),
+            },
+            TuiTargetRef {
+                target: "example.com".into(),
+                host: "example.com".into(),
+                address: "192.0.2.11".into(),
+            },
+        ];
+        let (position, matched) = target_position(
+            refs.into_iter(),
+            &TuiTargetRef {
+                target: "https://example.com/path".into(),
+                host: "example.com".into(),
+                address: "192.0.2.99".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(position, 1);
+        assert_eq!(matched.address, "192.0.2.10");
+    }
+
+    #[test]
+    fn target_identity_prefers_the_exact_target_when_ip_and_host_are_shared() {
+        let refs = vec![
+            TuiTargetRef {
+                target: "example.com:443".into(),
+                host: "example.com".into(),
+                address: "192.0.2.1".into(),
+            },
+            TuiTargetRef {
+                target: "example.com:80".into(),
+                host: "example.com".into(),
+                address: "192.0.2.1".into(),
+            },
+        ];
+        let (position, matched) = target_position(
+            refs.into_iter(),
+            &TuiTargetRef {
+                target: "example.com:80".into(),
+                host: "example.com".into(),
+                address: "192.0.2.1".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(position, 1);
+        assert_eq!(matched.target, "example.com:80");
+    }
+
+    #[test]
+    fn target_identity_prefers_a_changed_ip_for_the_same_target_over_a_shared_old_ip() {
+        let refs = vec![
+            TuiTargetRef {
+                target: "example.com:443".into(),
+                host: "example.com".into(),
+                address: "192.0.2.1".into(),
+            },
+            TuiTargetRef {
+                target: "example.com:80".into(),
+                host: "example.com".into(),
+                address: "192.0.2.2".into(),
+            },
+        ];
+        let (position, matched) = target_position(
+            refs.into_iter(),
+            &TuiTargetRef {
+                target: "example.com:80".into(),
+                host: "example.com".into(),
+                address: "192.0.2.1".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(position, 1);
+        assert_eq!(matched.address, "192.0.2.2");
+    }
+
+    #[test]
+    fn pending_view_captures_all_and_selected_states() {
+        let mut app = switching_app();
+        apply_event(&mut app, ping_setup(&["a", "b"]));
+        app.ping.show_all = false;
+        app.ping.selected = 1;
+        let view = pending_view(&app).unwrap();
+        assert!(!view.show_all);
+        assert_eq!(view.target.unwrap().address, "b");
+
+        app.ping.show_all = true;
+        let view = pending_view(&app).unwrap();
+        assert!(view.show_all);
+        assert!(view.target.is_none());
+
+        app.mode = AppMode::Trace;
+        app.trace_origin = Some(TraceOrigin {
+            target: target_ref("example.com", "b"),
+        });
+        let view = pending_view(&app).unwrap();
+        assert!(!view.show_all);
+        assert_eq!(view.target.unwrap().address, "b");
     }
 
     #[tokio::test]
@@ -546,7 +768,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stopping_ping_aborts_work_and_restarts_with_empty_statistics() {
+    async fn stopping_session_aborts_probe_work() {
         let mut app = switching_app();
         let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
         app.session = Some(PingSession::spawn(|_, _| async move {
@@ -554,11 +776,9 @@ mod tests {
             std::future::pending().await
         }));
         apply_event(&mut app, ping_setup(&["a", "b"]));
-        app.stop_ping().await;
+        app.stop_session().await;
         assert!(receiver.await.is_err());
         assert!(app.session.is_none());
-        assert!(app.ping.addresses.is_empty());
-        assert!(app.ping.stats.is_empty());
     }
 
     #[tokio::test]
@@ -570,9 +790,54 @@ mod tests {
             std::future::pending().await
         });
         let session = PingSession::spawn(|_, _| async { Ok(()) });
-        start_ping(&mut app, session, None);
+        start_ping(&mut app, session, None).await;
         assert!(receiver.await.is_err());
         assert!(app.geoip_loader.is_empty());
+    }
+
+    #[tokio::test]
+    async fn starting_ping_discards_previous_session_state() {
+        let mut app = switching_app();
+        apply_event(&mut app, ping_setup(&["a", "b"]));
+        app.trace.status = "Probing".to_string();
+        app.geoip.status = "Ready".to_string();
+        let session = PingSession::spawn(|_, _| async { std::future::pending().await });
+        start_ping(&mut app, session, None).await;
+        assert_eq!(app.mode, AppMode::Ping);
+        assert!(app.ping.addresses.is_empty());
+        assert!(app.trace.hops.is_empty());
+        assert_eq!(app.trace.status, "");
+        assert!(app.geoip.targets.is_empty());
+        assert_eq!(app.geoip.status, "");
+    }
+
+    #[tokio::test]
+    async fn starting_trace_discards_previous_session_state() {
+        let mut app = switching_app();
+        let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+        app.session = Some(PingSession::spawn(|_, _| async move {
+            let _sender = sender;
+            std::future::pending().await
+        }));
+        apply_event(&mut app, ping_setup(&["a", "b"]));
+        let session = PingSession::spawn(|_, _| async { std::future::pending().await });
+        start_trace_session(
+            &mut app,
+            session,
+            TraceOrigin {
+                target: target_ref("example.com", "a"),
+            },
+        )
+        .await;
+        assert!(receiver.await.is_err());
+        assert_eq!(app.mode, AppMode::Trace);
+        assert_eq!(app.trace.status, "Starting");
+        assert!(app.ping.addresses.is_empty());
+        assert!(app.geoip.targets.is_empty());
+        assert_eq!(
+            app.trace_origin.as_ref().unwrap().target,
+            target_ref("example.com", "a")
+        );
     }
 }
 
@@ -587,6 +852,8 @@ pub enum TuiEvent {
         sort_mode: crate::cli::SortMode,
         #[serde(default)]
         locations: Vec<Option<String>>,
+        #[serde(default)]
+        target_refs: Vec<TuiTargetRef>,
     },
     PingSent {
         index: usize,
@@ -662,9 +929,23 @@ impl TuiGeoCoordinates {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TuiTargetRef {
+    pub target: String,
+    pub host: String,
+    pub address: String,
+}
+
+impl TuiTargetRef {
+    pub fn matches(&self, other: &Self) -> bool {
+        self.address == other.address && self.target == other.target
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TuiGeoIpTarget {
     pub label: String,
+    pub target_ref: TuiTargetRef,
     pub location: Option<String>,
     pub country_code: Option<String>,
     pub coordinates: Option<TuiGeoCoordinates>,
@@ -673,12 +954,14 @@ pub struct TuiGeoIpTarget {
 impl TuiGeoIpTarget {
     pub fn from_record(
         label: String,
+        target_ref: TuiTargetRef,
         record: crate::geoip::GeoRecord,
         country_code: Option<String>,
         coordinates: Option<TuiGeoCoordinates>,
     ) -> Self {
         Self {
             label,
+            target_ref,
             location: crate::geoip::location_label(&record),
             country_code,
             coordinates,
@@ -703,6 +986,7 @@ pub struct TuiPingStats {
 struct PingState {
     protocol: String,
     addresses: Vec<String>,
+    target_refs: Vec<TuiTargetRef>,
     locations: Vec<Option<String>>,
     selected: usize,
     show_all: bool,
@@ -752,11 +1036,6 @@ struct GeoIpState {
     map_cache: std::cell::RefCell<Option<map::MapCache>>,
     map_view_cache: std::cell::RefCell<Option<map::ViewCache>>,
     notifications: Notifications,
-}
-
-struct TuiLoopState<'a, S> {
-    state: &'a mut S,
-    frame_interval: Duration,
 }
 
 type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync + 'static>;
@@ -854,14 +1133,15 @@ impl Drop for PingSession {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum AppMode {
     Ping,
+    Trace,
     GeoIp,
 }
 
-#[derive(Clone, Copy)]
-struct Selection {
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Selection {
     selected: usize,
     show_all: bool,
 }
@@ -875,119 +1155,265 @@ impl Selection {
     }
 }
 
+#[derive(Clone)]
+struct AppBase {
+    cli: crate::cli::Cli,
+    initial_mode: AppMode,
+}
+
+impl AppBase {
+    fn new(cli: crate::cli::Cli, initial_mode: AppMode) -> Self {
+        Self { cli, initial_mode }
+    }
+
+    fn ping_cli(&self, reset_sort: bool) -> crate::cli::Cli {
+        let mut cli = self.cli.clone();
+        cli.geo = false;
+        cli.fetch_geo = false;
+        cli.traceroute = false;
+        cli.output = Some(crate::cli::OutputMode::Tui);
+        if self.initial_mode == AppMode::GeoIp {
+            cli = crate::session::PingLauncher::from_geoip(cli).cli().clone();
+        }
+        if reset_sort {
+            cli.sort = crate::cli::SortMode::Default;
+        }
+        cli
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PendingView {
+    show_all: bool,
+    target: Option<TuiTargetRef>,
+    fallback: Option<Selection>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct PingResume {
+    view: Option<PendingView>,
+    reset_sort: bool,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct TraceResume {
+    source_mode: AppMode,
+    target: TuiTargetRef,
+}
+
+#[derive(Clone)]
+struct TraceOrigin {
+    target: TuiTargetRef,
+}
+
+enum PendingStart {
+    Ping {
+        cli: crate::cli::Cli,
+        view: Option<PendingView>,
+        reset_sort: bool,
+    },
+    Trace {
+        cli: crate::cli::Cli,
+        target_ip: std::net::IpAddr,
+        origin: TraceOrigin,
+    },
+}
+
+struct StartPrompt {
+    reason: String,
+    start: PendingStart,
+}
+
 struct PingGeoIpApp {
+    base: AppBase,
     mode: AppMode,
     ping: PingState,
+    trace: TraceState,
     geoip: GeoIpState,
     session: Option<PingSession>,
     session_error: Option<anyhow::Error>,
-    ping_selection: Option<Selection>,
-    geoip_selection: Option<Selection>,
+    pending_view: Option<PendingView>,
+    trace_origin: Option<TraceOrigin>,
     geoip_loader: tokio::task::JoinSet<GeoLookup>,
-    prompt: Option<String>,
+    prompt: Option<StartPrompt>,
 }
 
 impl PingGeoIpApp {
-    fn selection(&self) -> Selection {
+    fn selected_target(&self) -> Option<TuiTargetRef> {
         match self.mode {
-            AppMode::Ping => self.ping_selection.unwrap_or_else(|| Selection {
-                selected: ping::selected_position(&self.ping).unwrap_or(0),
-                show_all: self.ping.show_all,
-            }),
-            AppMode::GeoIp => self.geoip_selection.unwrap_or(Selection {
-                selected: self.geoip.selected,
-                show_all: self.geoip.show_all,
-            }),
+            AppMode::Ping if !self.ping.show_all && !self.ping.addresses.is_empty() => {
+                self.ping.target_refs.get(self.ping.selected).cloned()
+            }
+            AppMode::GeoIp if !self.geoip.show_all && !self.geoip.targets.is_empty() => self
+                .geoip
+                .targets
+                .get(self.geoip.selected)
+                .map(|target| target.target_ref.clone()),
+            AppMode::Ping | AppMode::Trace | AppMode::GeoIp => None,
         }
     }
 
-    async fn stop_ping(&mut self) {
+    async fn stop_session(&mut self) {
         if let Some(mut session) = self.session.take() {
             session.task.abort();
             let _ = (&mut session.task).await;
         }
         self.session_error = None;
-        self.ping = PingState::default();
+    }
+}
+
+pub async fn run_ping(
+    cli: crate::cli::Cli,
+    session: PingSession,
+    pending: Option<PendingView>,
+) -> Result<bool> {
+    let base = AppBase::new(cli, AppMode::Ping);
+    run_ping_selected(base, session, pending).await
+}
+
+async fn run_ping_selected(
+    base: AppBase,
+    session: PingSession,
+    pending: Option<PendingView>,
+) -> Result<bool> {
+    let (_guard, mut terminal) = TerminalGuard::enter()?;
+    let mut app = PingGeoIpApp {
+        base,
+        mode: AppMode::Ping,
+        ping: PingState::default(),
+        trace: TraceState::default(),
+        geoip: GeoIpState::default(),
+        session: Some(session),
+        session_error: None,
+        pending_view: pending,
+        trace_origin: None,
+        geoip_loader: Default::default(),
+        prompt: None,
+    };
+    run_app_loop(&mut terminal, &mut app).await
+}
+
+pub async fn run_geoip(cli: crate::cli::Cli, targets: Vec<TuiGeoIpTarget>) -> Result<bool> {
+    let (_guard, mut terminal) = TerminalGuard::enter()?;
+    let base = AppBase::new(cli, AppMode::GeoIp);
+    let mut app = PingGeoIpApp {
+        base,
+        mode: AppMode::GeoIp,
+        ping: PingState::default(),
+        trace: TraceState::default(),
+        geoip: geoip_state(targets),
+        session: None,
+        session_error: None,
+        pending_view: None,
+        trace_origin: None,
+        geoip_loader: Default::default(),
+        prompt: None,
+    };
+    run_app_loop(&mut terminal, &mut app).await
+}
+
+pub async fn run_trace(cli: crate::cli::Cli, session: PingSession) -> Result<bool> {
+    let base = AppBase::new(cli, AppMode::Trace);
+    run_trace_selected(base, session, None).await
+}
+
+async fn run_trace_selected(
+    base: AppBase,
+    session: PingSession,
+    origin: Option<TraceOrigin>,
+) -> Result<bool> {
+    let (_guard, mut terminal) = TerminalGuard::enter()?;
+    let mut app = PingGeoIpApp {
+        base,
+        mode: AppMode::Trace,
+        ping: PingState::default(),
+        trace: TraceState {
+            status: "Starting".to_string(),
+            ..Default::default()
+        },
+        geoip: GeoIpState::default(),
+        session: Some(session),
+        session_error: None,
+        pending_view: None,
+        trace_origin: origin,
+        geoip_loader: Default::default(),
+        prompt: None,
+    };
+    run_app_loop(&mut terminal, &mut app).await
+}
+
+#[cfg(target_os = "linux")]
+fn initial_mode(cli: &crate::cli::Cli) -> AppMode {
+    if cli.traceroute {
+        AppMode::Trace
+    } else if cli.geo {
+        AppMode::GeoIp
+    } else {
+        AppMode::Ping
     }
 }
 
 #[cfg(target_os = "linux")]
-pub async fn resume_ping(launcher: crate::session::PingLauncher, value: &str) -> Result<bool> {
-    let selection = Selection {
-        show_all: value == "all",
-        selected: if value == "all" { 0 } else { value.parse()? },
-    };
+pub async fn resume_ping(cli: crate::cli::Cli, value: &str) -> Result<bool> {
+    let resume: PingResume = serde_json::from_str(value).context("parse Ping resume context")?;
+    let mode = initial_mode(&cli);
+    let base = AppBase::new(cli, mode);
+    let launcher = crate::session::PingLauncher::new(base.ping_cli(resume.reset_sort));
     anyhow::ensure!(
         launcher.authorization_needed().await?.is_none(),
-        "Raw socket privileges unavailable after restart"
+        "Raw socket privileges are still unavailable after restart"
     );
-    if launcher.cli().quiet {
-        return launcher.run_text().await;
-    }
     let session = launcher.spawn()?;
-    run_ping_selected(launcher, session, Some(selection)).await
+    run_ping_selected(base, session, resume.view).await
 }
 
-pub async fn run_ping(
-    launcher: crate::session::PingLauncher,
-    session: PingSession,
-) -> Result<bool> {
-    run_ping_selected(launcher, session, None).await
-}
-
-async fn run_ping_selected(
-    launcher: crate::session::PingLauncher,
-    session: PingSession,
-    selection: Option<Selection>,
-) -> Result<bool> {
-    let (_guard, mut terminal) = TerminalGuard::enter()?;
-    let mut app = PingGeoIpApp {
-        mode: AppMode::Ping,
-        ping: PingState::default(),
-        geoip: GeoIpState::default(),
-        session: Some(session),
-        session_error: None,
-        ping_selection: selection,
-        geoip_selection: None,
-        geoip_loader: Default::default(),
-        prompt: None,
-    };
-    run_app_loop(&mut terminal, &mut app, &launcher).await
-}
-
-pub async fn run_geoip(
-    launcher: crate::session::PingLauncher,
-    targets: Vec<TuiGeoIpTarget>,
-) -> Result<bool> {
-    let (_guard, mut terminal) = TerminalGuard::enter()?;
-    let mut app = PingGeoIpApp {
-        mode: AppMode::GeoIp,
-        ping: PingState::default(),
-        geoip: geoip_state(targets),
-        session: None,
-        session_error: None,
-        ping_selection: None,
-        geoip_selection: None,
-        geoip_loader: Default::default(),
-        prompt: None,
-    };
-    run_app_loop(&mut terminal, &mut app, &launcher).await
+#[cfg(target_os = "linux")]
+pub async fn resume_trace(cli: crate::cli::Cli, value: &str) -> Result<bool> {
+    let resume: TraceResume =
+        serde_json::from_str(value).context("parse traceroute resume context")?;
+    anyhow::ensure!(
+        matches!(resume.source_mode, AppMode::Ping | AppMode::GeoIp),
+        "invalid traceroute resume source mode"
+    );
+    let target_ip = resume
+        .target
+        .address
+        .parse()
+        .with_context(|| format!("invalid target address {}", resume.target.address))?;
+    let mode = initial_mode(&cli);
+    let base = AppBase::new(cli, mode);
+    let trace_cli = trace_cli(&base, resume.source_mode, &resume.target)?;
+    let launcher = crate::traceroute::TraceLauncher::new(trace_cli).with_target(target_ip);
+    anyhow::ensure!(
+        launcher.authorization_needed().await?.is_none(),
+        "Raw socket privileges are still unavailable after restart"
+    );
+    let session = launcher.spawn()?;
+    run_trace_selected(
+        base,
+        session,
+        Some(TraceOrigin {
+            target: resume.target,
+        }),
+    )
+    .await
 }
 
 fn mode_frame_interval(mode: AppMode) -> Duration {
     match mode {
         AppMode::Ping => PING_FRAME_INTERVAL,
-        AppMode::GeoIp => map_effect::FRAME_INTERVAL,
+        AppMode::Trace | AppMode::GeoIp => map_effect::FRAME_INTERVAL,
     }
 }
 
 fn draw_app(frame: &mut Frame, app: &PingGeoIpApp) {
     match app.mode {
         AppMode::Ping => draw_ping(frame, &app.ping),
+        AppMode::Trace => draw_trace(frame, &app.trace),
         AppMode::GeoIp => draw_geoip(frame, &app.geoip),
     }
-    if let Some(reason) = &app.prompt {
-        draw_authorization_prompt(frame, reason);
+    if let Some(prompt) = &app.prompt {
+        draw_authorization_prompt(frame, &prompt.reason);
     }
 }
 
@@ -1051,11 +1477,7 @@ fn common_input(terminal: &TuiTerminal, event: &Event) -> Result<Option<TuiEvent
     })
 }
 
-async fn run_app_loop(
-    terminal: &mut TuiTerminal,
-    app: &mut PingGeoIpApp,
-    launcher: &crate::session::PingLauncher,
-) -> Result<bool> {
+async fn run_app_loop(terminal: &mut TuiTerminal, app: &mut PingGeoIpApp) -> Result<bool> {
     let mut frame_interval = mode_frame_interval(app.mode);
     let mut ticker = tokio::time::interval(frame_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1089,10 +1511,7 @@ async fn run_app_loop(
                     if app.prompt.is_some() {
                         match key.code {
                             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                                app.prompt = None;
-                                if let Some(cancelled) =
-                                    authorize_and_start(app, launcher, terminal).await?
-                                {
+                                if let Some(cancelled) = authorize_and_start(app, terminal).await? {
                                     return Ok(cancelled);
                                 }
                             }
@@ -1101,7 +1520,7 @@ async fn run_app_loop(
                             | KeyCode::Esc
                             | KeyCode::Char('q') => {
                                 app.prompt = None;
-                                app.ping_selection = None;
+                                app.pending_view = None;
                             }
                             _ => {}
                         }
@@ -1116,13 +1535,20 @@ async fn run_app_loop(
                         break;
                     }
                     match key.code {
-                        KeyCode::Char('g') if app.mode == AppMode::Ping => {
-                            switch_to_geoip(app, launcher).await;
-                        }
-                        KeyCode::Char('p') if app.mode == AppMode::GeoIp => {
-                            if let Some(cancelled) = request_ping(app, launcher).await? {
+                        KeyCode::Char('p') if app.mode != AppMode::Ping => {
+                            if let Some(cancelled) = request_ping(app).await? {
                                 return Ok(cancelled);
                             }
+                        }
+                        KeyCode::Char('r')
+                            if matches!(app.mode, AppMode::Ping | AppMode::GeoIp) =>
+                        {
+                            if let Some(cancelled) = request_trace(app).await? {
+                                return Ok(cancelled);
+                            }
+                        }
+                        KeyCode::Char('g') if app.mode != AppMode::GeoIp => {
+                            switch_to_geoip(app).await?;
                         }
                         _ => {}
                     }
@@ -1146,21 +1572,95 @@ fn apply_event(app: &mut PingGeoIpApp, event: TuiEvent) {
     let ping_setup = matches!(event, TuiEvent::PingSetup { .. });
     match app.mode {
         AppMode::Ping => update_ping(&mut app.ping, event),
+        AppMode::Trace => update_trace(&mut app.trace, event),
         AppMode::GeoIp => update_geoip(&mut app.geoip, event),
     }
-    if ping_setup && let Some(selection) = app.ping_selection.take() {
-        apply_ping_selection(&mut app.ping, selection);
+    if ping_setup && let Some(pending) = app.pending_view.take() {
+        apply_ping_view(&mut app.ping, pending);
     }
 }
 
-fn apply_ping_selection(state: &mut PingState, selection: Selection) {
-    let (row, show_all) = selection.clamp(state.addresses.len());
-    state.selected = state.display_order.get(row).copied().unwrap_or(row);
-    state.show_all = show_all;
+fn target_position(
+    refs: impl Iterator<Item = TuiTargetRef>,
+    target: &TuiTargetRef,
+) -> Option<(usize, TuiTargetRef)> {
+    let mut same_target = None;
+    let mut same_address_host = None;
+    let mut same_host = None;
+    for (index, candidate) in refs.enumerate() {
+        if candidate.matches(target) {
+            return Some((index, candidate));
+        }
+        if same_target.is_none() && candidate.target == target.target {
+            same_target = Some((index, candidate));
+            continue;
+        }
+        if same_address_host.is_none()
+            && candidate.address == target.address
+            && candidate.host == target.host
+        {
+            same_address_host = Some((index, candidate.clone()));
+        }
+        if same_host.is_none() && candidate.host == target.host {
+            same_host = Some((index, candidate));
+        }
+    }
+    same_target.or(same_address_host).or(same_host)
 }
 
-fn apply_geoip_selection(state: &mut GeoIpState, selection: Selection) {
-    (state.selected, state.show_all) = selection.clamp(state.targets.len());
+fn apply_ping_view(state: &mut PingState, pending: PendingView) {
+    if pending.show_all {
+        state.show_all = state.addresses.len() > 1;
+        return;
+    }
+    if let Some(target) = pending.target.as_ref() {
+        if let Some((index, _)) = target_position(state.target_refs.iter().cloned(), target) {
+            state.selected = index;
+            state.show_all = false;
+            return;
+        }
+        if pending.fallback.is_none() {
+            state.notifications.error(format!(
+                "Target {} is no longer available; showing the default view.",
+                target.target
+            ));
+            return;
+        }
+    }
+    if let Some(fallback) = pending.fallback {
+        let (row, show_all) = fallback.clamp(state.addresses.len());
+        state.selected = state.display_order.get(row).copied().unwrap_or(row);
+        state.show_all = show_all;
+    }
+}
+
+fn apply_geoip_view(state: &mut GeoIpState, pending: PendingView) {
+    if pending.show_all {
+        state.show_all = state.targets.len() > 1;
+        refresh_geoip_ripple(state);
+        return;
+    }
+    if let Some(target) = pending.target.as_ref() {
+        if let Some((index, _)) = target_position(
+            state.targets.iter().map(|target| target.target_ref.clone()),
+            target,
+        ) {
+            state.selected = index;
+            state.show_all = false;
+            refresh_geoip_ripple(state);
+            return;
+        }
+        if pending.fallback.is_none() {
+            state.notifications.error(format!(
+                "Target {} is no longer available; showing the default view.",
+                target.target
+            ));
+            return;
+        }
+    }
+    if let Some(fallback) = pending.fallback {
+        (state.selected, state.show_all) = fallback.clamp(state.targets.len());
+    }
     refresh_geoip_ripple(state);
 }
 
@@ -1210,8 +1710,8 @@ fn drain_geoip_loader(app: &mut PingGeoIpApp) {
     for error in lookup.errors {
         app.geoip.notifications.error(error);
     }
-    if let Some(selection) = app.geoip_selection.take() {
-        apply_geoip_selection(&mut app.geoip, selection);
+    if let Some(pending) = app.pending_view.take() {
+        apply_geoip_view(&mut app.geoip, pending);
     }
 }
 
@@ -1219,21 +1719,66 @@ fn notify_error(app: &mut PingGeoIpApp, error: anyhow::Error) {
     let message = format!("{error:#}");
     match app.mode {
         AppMode::Ping => app.ping.notifications.error(message),
+        AppMode::Trace => app.trace.notifications.error(message),
         AppMode::GeoIp => app.geoip.notifications.error(message),
     }
 }
 
-async fn request_ping(
-    app: &mut PingGeoIpApp,
-    launcher: &crate::session::PingLauncher,
-) -> Result<Option<bool>> {
-    let selection = app.selection();
+fn pending_view(app: &PingGeoIpApp) -> Option<PendingView> {
+    match app.mode {
+        AppMode::Ping if app.ping.show_all => Some(PendingView {
+            show_all: true,
+            target: None,
+            fallback: None,
+        }),
+        AppMode::Ping if !app.ping.addresses.is_empty() => Some(PendingView {
+            show_all: false,
+            target: app.ping.target_refs.get(app.ping.selected).cloned(),
+            fallback: app.ping.target_refs.is_empty().then(|| Selection {
+                selected: ping::selected_position(&app.ping).unwrap_or(0),
+                show_all: false,
+            }),
+        }),
+        AppMode::GeoIp if app.geoip.show_all => Some(PendingView {
+            show_all: true,
+            target: None,
+            fallback: None,
+        }),
+        AppMode::GeoIp if !app.geoip.targets.is_empty() => Some(PendingView {
+            show_all: false,
+            target: app
+                .geoip
+                .targets
+                .get(app.geoip.selected)
+                .map(|target| target.target_ref.clone()),
+            fallback: None,
+        }),
+        AppMode::Trace => app.trace_origin.as_ref().map(|origin| PendingView {
+            show_all: false,
+            target: Some(origin.target.clone()),
+            fallback: None,
+        }),
+        AppMode::Ping | AppMode::GeoIp => None,
+    }
+}
+
+async fn request_ping(app: &mut PingGeoIpApp) -> Result<Option<bool>> {
+    let reset_sort = app.mode == AppMode::Trace;
+    let cli = app.base.ping_cli(reset_sort);
+    let launcher = crate::session::PingLauncher::new(cli.clone());
+    let view = pending_view(app);
     match launcher.authorization_needed().await {
         Ok(Some(reason)) => {
-            app.ping_selection = Some(selection);
-            app.prompt = Some(reason);
+            app.prompt = Some(StartPrompt {
+                reason,
+                start: PendingStart::Ping {
+                    cli,
+                    view,
+                    reset_sort,
+                },
+            });
         }
-        Ok(None) => return start_requested_ping(app, launcher, Some(selection)).await,
+        Ok(None) => return start_requested_ping(app, cli, view, reset_sort).await,
         Err(error) => notify_error(app, error),
     }
     Ok(None)
@@ -1241,16 +1786,25 @@ async fn request_ping(
 
 async fn start_requested_ping(
     app: &mut PingGeoIpApp,
-    launcher: &crate::session::PingLauncher,
-    selection: Option<Selection>,
+    cli: crate::cli::Cli,
+    view: Option<PendingView>,
+    reset_sort: bool,
 ) -> Result<Option<bool>> {
+    let cli = if reset_sort {
+        let mut cli = cli;
+        cli.sort = crate::cli::SortMode::Default;
+        cli
+    } else {
+        cli
+    };
+    let launcher = crate::session::PingLauncher::new(cli);
     if launcher.cli().quiet {
         app.geoip_loader = Default::default();
         restore_terminal();
         return launcher.run_text().await.map(Some);
     }
     match launcher.spawn() {
-        Ok(session) => start_ping(app, session, selection),
+        Ok(session) => start_ping(app, session, view).await,
         Err(error) => notify_error(app, error),
     }
     Ok(None)
@@ -1258,70 +1812,262 @@ async fn start_requested_ping(
 
 async fn authorize_and_start(
     app: &mut PingGeoIpApp,
-    launcher: &crate::session::PingLauncher,
     terminal: &mut TuiTerminal,
 ) -> Result<Option<bool>> {
-    let selection = app.ping_selection.take();
-    let row = selection
-        .filter(|value| !value.show_all)
-        .map(|value| value.selected);
+    let Some(prompt) = app.prompt.take() else {
+        return Ok(None);
+    };
     restore_terminal();
-    let authorized = launcher.authorize(row).await;
+    let authorized = match &prompt.start {
+        PendingStart::Ping {
+            cli,
+            view,
+            reset_sort,
+        } => {
+            let resume = serde_json::to_string(&PingResume {
+                view: view.clone(),
+                reset_sort: *reset_sort,
+            })
+            .context("serialize Ping resume context")?;
+            crate::session::PingLauncher::new(cli.clone())
+                .authorize(&resume)
+                .await
+        }
+        PendingStart::Trace {
+            cli,
+            target_ip,
+            origin,
+        } => {
+            let resume = serde_json::to_string(&TraceResume {
+                source_mode: app.mode,
+                target: origin.target.clone(),
+            })
+            .context("serialize traceroute resume context")?;
+            crate::traceroute::TraceLauncher::new(cli.clone())
+                .with_target(*target_ip)
+                .authorize(&resume)
+                .await
+        }
+    };
     TerminalGuard::resume().context("resume terminal UI")?;
     terminal.clear().context("clear terminal UI")?;
     match authorized {
-        Ok(()) => return start_requested_ping(app, launcher, selection).await,
+        Ok(()) => match prompt.start {
+            PendingStart::Ping {
+                cli,
+                view,
+                reset_sort,
+            } => return start_requested_ping(app, cli, view, reset_sort).await,
+            PendingStart::Trace {
+                cli,
+                target_ip,
+                origin,
+            } => start_trace(app, cli, target_ip, origin).await,
+        },
         Err(error) => notify_error(app, error),
     }
     Ok(None)
 }
 
-fn start_ping(app: &mut PingGeoIpApp, session: PingSession, selection: Option<Selection>) {
+async fn start_ping(app: &mut PingGeoIpApp, session: PingSession, pending: Option<PendingView>) {
+    app.stop_session().await;
     app.session = Some(session);
     app.session_error = None;
     app.mode = AppMode::Ping;
     app.ping = PingState::default();
-    app.ping_selection = selection;
+    app.trace = TraceState::default();
     app.geoip = GeoIpState::default();
     app.geoip_loader = Default::default();
-    app.geoip_selection = None;
+    app.pending_view = pending;
+    app.trace_origin = None;
     app.prompt = None;
 }
 
-async fn switch_to_geoip(app: &mut PingGeoIpApp, launcher: &crate::session::PingLauncher) {
-    let manager = match crate::geoip::GeoIpManager::new() {
-        Ok(manager) => manager,
+async fn request_trace(app: &mut PingGeoIpApp) -> Result<Option<bool>> {
+    let Some(target) = app.selected_target() else {
+        return Ok(None);
+    };
+    let source_mode = app.mode;
+    let cli = match trace_cli(&app.base, source_mode, &target) {
+        Ok(cli) => cli,
+        Err(error) => {
+            notify_error(app, error);
+            return Ok(None);
+        }
+    };
+    let target_ip = match target.address.parse() {
+        Ok(address) => address,
+        Err(error) => {
+            notify_error(
+                app,
+                anyhow::anyhow!("invalid target address {}: {error}", target.address),
+            );
+            return Ok(None);
+        }
+    };
+    let launcher = crate::traceroute::TraceLauncher::new(cli.clone()).with_target(target_ip);
+    match launcher.authorization_needed().await {
+        Ok(Some(reason)) => {
+            app.prompt = Some(StartPrompt {
+                reason,
+                start: PendingStart::Trace {
+                    cli,
+                    target_ip,
+                    origin: TraceOrigin { target },
+                },
+            });
+        }
+        Ok(None) => start_trace(app, cli, target_ip, TraceOrigin { target }).await,
+        Err(error) => notify_error(app, error),
+    }
+    Ok(None)
+}
+
+fn trace_cli(
+    base: &AppBase,
+    source_mode: AppMode,
+    target: &TuiTargetRef,
+) -> Result<crate::cli::Cli> {
+    let mut cli = match source_mode {
+        AppMode::Ping => base.ping_cli(false),
+        AppMode::GeoIp => {
+            let mut cli = base.cli.clone();
+            cli.geo = false;
+            cli.fetch_geo = false;
+            cli.traceroute = false;
+            cli.tcp = false;
+            cli.udp = false;
+            cli.http = false;
+            cli.targets = vec![target.host.clone()];
+            cli
+        }
+        AppMode::Trace => anyhow::bail!("traceroute is already active"),
+    };
+    cli.output = Some(crate::cli::OutputMode::Tui);
+    if source_mode == AppMode::Ping {
+        let spec = cli.target_spec(&target.target)?;
+        match spec.protocol {
+            crate::cli::Protocol::Icmp => {
+                cli.tcp = false;
+                cli.udp = false;
+                cli.http = false;
+                cli.targets = vec![target.target.clone()];
+            }
+            crate::cli::Protocol::Tcp(_) => {
+                cli.tcp = true;
+                cli.udp = false;
+                cli.http = false;
+                cli.targets = vec![target.target.clone()];
+            }
+            crate::cli::Protocol::Udp(_) => {
+                cli.tcp = false;
+                cli.udp = true;
+                cli.http = false;
+                cli.targets = vec![target.target.clone()];
+            }
+            crate::cli::Protocol::Http(_) => {
+                cli.tcp = false;
+                cli.udp = false;
+                cli.http = false;
+                cli.targets = vec![target.host.clone()];
+            }
+        }
+    }
+    cli.traceroute = true;
+    cli.trace_target()?;
+    Ok(cli)
+}
+
+async fn start_trace(
+    app: &mut PingGeoIpApp,
+    cli: crate::cli::Cli,
+    target_ip: std::net::IpAddr,
+    origin: TraceOrigin,
+) {
+    let launcher = crate::traceroute::TraceLauncher::new(cli).with_target(target_ip);
+    let session = match launcher.spawn() {
+        Ok(session) => session,
         Err(error) => return notify_error(app, error),
     };
+    start_trace_session(app, session, origin).await;
+}
+
+async fn start_trace_session(app: &mut PingGeoIpApp, session: PingSession, origin: TraceOrigin) {
+    app.stop_session().await;
+    app.session = Some(session);
+    app.session_error = None;
+    app.mode = AppMode::Trace;
+    app.ping = PingState::default();
+    app.trace = TraceState {
+        status: "Starting".to_string(),
+        ..Default::default()
+    };
+    app.geoip = GeoIpState::default();
+    app.geoip_loader = Default::default();
+    app.pending_view = None;
+    app.trace_origin = Some(origin);
+    app.prompt = None;
+}
+
+async fn switch_to_geoip(app: &mut PingGeoIpApp) -> Result<()> {
+    let manager = match crate::geoip::GeoIpManager::new() {
+        Ok(manager) => manager,
+        Err(error) => {
+            notify_error(app, error);
+            return Ok(());
+        }
+    };
     if !manager.has_databases() {
-        app.ping
-            .notifications
-            .error("GeoIP database is unavailable; run `pingx --fetch-geo` before switching.");
-        return;
+        notify_error(
+            app,
+            anyhow::anyhow!(
+                "GeoIP database is unavailable; run `pingx --fetch-geo` before switching."
+            ),
+        );
+        return Ok(());
     }
-    let selection = app.selection();
-    app.stop_ping().await;
-    app.ping_selection = None;
+    let pending = pending_view(app);
+    app.stop_session().await;
+    app.ping = PingState::default();
+    app.trace = TraceState::default();
+    app.pending_view = pending;
     app.geoip = GeoIpState {
         status: "Resolving".to_string(),
         ..Default::default()
     };
-    app.geoip_selection = Some(selection);
+    app.trace_origin = None;
     app.mode = AppMode::GeoIp;
-    let hosts = geoip_hosts(launcher.cli());
+    let hosts = geo_targets(&app.base.cli);
     app.geoip_loader
         .spawn(resolve_geoip_targets(manager, hosts));
+    Ok(())
 }
 
 pub(crate) fn geoip_hosts(cli: &crate::cli::Cli) -> Vec<String> {
+    geo_targets(cli)
+        .into_iter()
+        .map(|target| target.host)
+        .collect()
+}
+
+pub(crate) struct GeoHost {
+    pub target: String,
+    pub host: String,
+}
+
+pub(crate) fn geo_targets(cli: &crate::cli::Cli) -> Vec<GeoHost> {
     cli.targets
         .iter()
         .filter_map(|target| {
             let spec = cli.target_spec(target).ok()?;
-            match spec.protocol {
-                crate::cli::Protocol::Http(url) => crate::probe::url_host(&url),
-                _ => Some(spec.host),
-            }
+            let host = match spec.protocol {
+                crate::cli::Protocol::Http(url) => crate::probe::url_host(&url)?,
+                _ => spec.host,
+            };
+            Some(GeoHost {
+                target: target.clone(),
+                host,
+            })
         })
         .collect()
 }
@@ -1333,16 +2079,21 @@ pub(crate) struct GeoLookup {
 
 pub(crate) async fn resolve_geoip_targets(
     manager: crate::geoip::GeoIpManager,
-    hosts: Vec<String>,
+    hosts: Vec<GeoHost>,
 ) -> GeoLookup {
     let mut targets = Vec::new();
     let mut errors = Vec::new();
-    for host in hosts {
-        match crate::utils::resolve_host(&host, crate::utils::IpVersion::Any).await {
+    for target in hosts {
+        match crate::utils::resolve_host(&target.host, crate::utils::IpVersion::Any).await {
             Ok(addresses) => targets.extend(addresses.into_iter().filter_map(|address| {
                 let record = manager.lookup(address)?;
                 Some(TuiGeoIpTarget::from_record(
-                    crate::utils::target_label(&host, address),
+                    crate::utils::target_label(&target.host, address),
+                    TuiTargetRef {
+                        target: target.target.clone(),
+                        host: target.host.clone(),
+                        address: address.to_string(),
+                    },
                     record,
                     manager.country_code(address),
                     manager
@@ -1350,7 +2101,7 @@ pub(crate) async fn resolve_geoip_targets(
                         .map(TuiGeoCoordinates::from_lookup),
                 ))
             })),
-            Err(error) => errors.push(format!("pingx: Failed to resolve {host}: {error}")),
+            Err(error) => errors.push(format!("pingx: Failed to resolve {}: {error}", target.host)),
         }
     }
     GeoLookup { targets, errors }
@@ -1365,6 +2116,7 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
             interval_secs,
             sort_mode,
             locations,
+            target_refs,
         } => {
             state.protocol = protocol;
             state.samples = vec![BTreeMap::new(); addresses.len()];
@@ -1372,6 +2124,7 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
             state.settled = vec![0; addresses.len()];
             state.latest = vec![0; addresses.len()];
             state.addresses = addresses;
+            state.target_refs = target_refs;
             state.locations = locations;
             state.selected = 0;
             state.show_all = state.addresses.len() > 1;
@@ -1485,28 +2238,6 @@ fn record_sample(state: &mut PingState, index: usize, sequence: u64, rtt: Option
         }
         *samples = samples.split_off(&first);
     }
-}
-
-pub async fn run_trace<T: Send + 'static>(
-    mut updates: mpsc::Receiver<TuiEvent>,
-    mut task: JoinHandle<Result<T>>,
-    cancel: watch::Sender<bool>,
-) -> Result<T> {
-    let (_guard, mut terminal) = TerminalGuard::enter()?;
-    let mut state = TraceState::default();
-    run_loop(
-        &mut terminal,
-        &mut task,
-        &mut updates,
-        &cancel,
-        TuiLoopState {
-            state: &mut state,
-            frame_interval: map_effect::FRAME_INTERVAL,
-        },
-        draw_trace,
-        update_trace,
-    )
-    .await
 }
 
 fn geoip_state(targets: Vec<TuiGeoIpTarget>) -> GeoIpState {
@@ -1677,80 +2408,4 @@ fn refresh_trace_flow(state: &mut TraceState) {
     if !appended || state.flow_started_at.is_none() {
         state.flow_started_at = (state.flow_route.len() >= 2).then(Instant::now);
     }
-}
-
-async fn run_loop<S, T: Send + 'static>(
-    terminal: &mut TuiTerminal,
-    task: &mut JoinHandle<Result<T>>,
-    updates: &mut mpsc::Receiver<TuiEvent>,
-    cancel: &watch::Sender<bool>,
-    runtime: TuiLoopState<'_, S>,
-    mut draw: impl FnMut(&mut Frame, &S),
-    mut apply: impl FnMut(&mut S, TuiEvent),
-) -> Result<T>
-where
-    S: Sized,
-{
-    let TuiLoopState {
-        state,
-        frame_interval,
-    } = runtime;
-    let mut ticker = tokio::time::interval(frame_interval);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut pulse_at = Instant::now();
-    let mut complete = false;
-    let mut close_when_complete = false;
-    let mut task_result = None;
-    'ui: loop {
-        tokio::select! {
-            joined = &mut *task, if !complete => {
-                let result = joined.context("run probe session")?;
-                while let Ok(update) = updates.try_recv() {
-                    apply(state, update);
-                }
-                apply(state, TuiEvent::Finished(result.as_ref().err().map(ToString::to_string)));
-                task_result = Some(result);
-                complete = true;
-                if close_when_complete {
-                    terminal
-                        .draw(|frame| draw(frame, state))
-                        .context("draw terminal UI")?;
-                    break;
-                }
-            }
-            update = updates.recv(), if !complete => {
-                if let Some(update) = update {
-                    apply(state, update);
-                    while let Ok(update) = updates.try_recv() {
-                        apply(state, update);
-                    }
-                }
-            }
-            _ = ticker.tick() => {
-                while let Ok(update) = updates.try_recv() {
-                    apply(state, update);
-                }
-                if pulse_at.elapsed() >= map_effect::BLINK_INTERVAL {
-                    pulse_at = Instant::now();
-                    apply(state, TuiEvent::Tick);
-                }
-                while event::poll(Duration::ZERO).context("poll terminal input")? {
-                    let input = event::read().context("read terminal input")?;
-                    if matches!(input, Event::Key(key) if key.kind == KeyEventKind::Press && is_exit_key(key)) {
-                        if complete { break 'ui; }
-                        let _ = cancel.send(true);
-                        close_when_complete = true;
-                        break;
-                    }
-                    if let Some(event) = common_input(terminal, &input)? {
-                        apply(state, event);
-                    }
-                }
-                terminal
-                    .draw(|frame| draw(frame, state))
-                    .context("draw terminal UI")?;
-            }
-        }
-    }
-    task_result.expect("the UI exits after the probe task finishes")
 }

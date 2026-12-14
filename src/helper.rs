@@ -94,6 +94,20 @@ pub async fn prepare_tui_ping(_cli: &crate::cli::Cli) -> Result<bool> {
 }
 
 #[cfg(target_os = "macos")]
+pub async fn prepare_tui_trace(_cli: &crate::cli::Cli) -> Result<bool> {
+    if macos::trace_needs_helper(_cli)? {
+        macos::ensure_helper_ready().await?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub async fn prepare_tui_trace(_cli: &crate::cli::Cli) -> Result<bool> {
+    Ok(false)
+}
+
+#[cfg(target_os = "macos")]
 pub fn ping_needs_helper(cli: &crate::cli::Cli) -> Result<bool> {
     macos::ping_needs_helper(cli)
 }
@@ -109,7 +123,25 @@ pub fn spawn_tui_ping(cli: &crate::cli::Cli) -> Result<crate::tui::PingSession> 
 }
 
 #[cfg(target_os = "macos")]
+pub fn trace_needs_helper(cli: &crate::cli::Cli) -> Result<bool> {
+    macos::trace_needs_helper(cli)
+}
+
+#[cfg(target_os = "macos")]
+pub fn spawn_tui_trace(
+    cli: &crate::cli::Cli,
+    target_ip: Option<std::net::IpAddr>,
+) -> Result<crate::tui::PingSession> {
+    macos::spawn_trace_tui(cli, target_ip)
+}
+
+#[cfg(target_os = "macos")]
 pub async fn authorize_tui_ping() -> Result<()> {
+    macos::authorize_helper().await
+}
+
+#[cfg(target_os = "macos")]
+pub async fn authorize_tui_trace() -> Result<()> {
     macos::authorize_helper().await
 }
 
@@ -136,7 +168,7 @@ mod macos {
     const STATE_DIR: &str = "/Library/Application Support/PingX";
     const STATE_PATH: &str = "/Library/Application Support/PingX/helper.json";
     const SOCKET_PATH: &str = "/var/run/pingx-helper.sock";
-    const PROTOCOL_VERSION: u16 = 15;
+    const PROTOCOL_VERSION: u16 = 16;
     const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
     const MAX_REQUEST: usize = 1024 * 1024;
     const MAX_RESPONSE: usize = 4 * 1024 * 1024;
@@ -227,6 +259,8 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
     #[derive(Clone, Debug, Deserialize, Serialize)]
     struct TraceOperation {
         target: String,
+        #[serde(default)]
+        target_ip: Option<String>,
         size: Option<usize>,
         timeout_ns: u64,
         interface: Option<String>,
@@ -273,6 +307,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
             let output = cli.output.unwrap_or_default();
             return Ok(Some(Operation::Trace(TraceOperation {
                 target: target.clone(),
+                target_ip: None,
                 size: cli.size,
                 timeout_ns: duration_ns(cli.timeout)?,
                 interface: cli.interface.clone(),
@@ -401,6 +436,18 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
             }
             Operation::Trace(trace) => {
                 anyhow::ensure!(trace.target.len() <= 1024, "target name is too long");
+                if let Some(target_ip) = trace.target_ip.as_deref() {
+                    let target_ip: std::net::IpAddr =
+                        target_ip.parse().context("invalid target IP")?;
+                    anyhow::ensure!(
+                        !trace.ipv4 || target_ip.is_ipv4(),
+                        "selected traceroute target is not IPv4"
+                    );
+                    anyhow::ensure!(
+                        !trace.ipv6 || target_ip.is_ipv6(),
+                        "selected traceroute target is not IPv6"
+                    );
+                }
                 anyhow::ensure!(!trace.tcp || !trace.udp, "TCP and UDP modes conflict");
                 anyhow::ensure!(!trace.ipv4 || !trace.ipv6, "IPv4 and IPv6 modes conflict");
                 anyhow::ensure!(trace.timeout_ns > 0, "timeout must be positive");
@@ -609,6 +656,39 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
         ))
     }
 
+    pub(super) fn trace_needs_helper(cli: &Cli) -> Result<bool> {
+        if unsafe { libc::geteuid() } == 0 {
+            return Ok(false);
+        }
+        Ok(operation_from_cli(cli)?
+            .is_some_and(|operation| matches!(operation, Operation::Trace(_))))
+    }
+
+    pub(super) fn spawn_trace_tui(
+        cli: &Cli,
+        target_ip: Option<std::net::IpAddr>,
+    ) -> Result<crate::tui::PingSession> {
+        let mut operation = operation_from_cli(cli)?
+            .ok_or_else(|| anyhow::anyhow!("traceroute does not need the privileged helper"))?;
+        let Operation::Trace(trace) = &mut operation else {
+            anyhow::bail!("helper operation is not traceroute");
+        };
+        trace.target_ip = target_ip.map(|address| address.to_string());
+        validate_operation(&operation)?;
+        let json_path = operation_json_path(&operation);
+        Ok(crate::tui::PingSession::spawn(
+            move |updates, cancel| async move {
+                let code =
+                    run_client_protocol(operation, json_path, Some(updates), Some(cancel)).await?;
+                anyhow::ensure!(
+                    code == 0 || code == 130,
+                    "helper probe failed (exit {code})"
+                );
+                Ok(())
+            },
+        ))
+    }
+
     fn offer_helper_install(reason: &anyhow::Error) -> Result<()> {
         let command = "pingx helper install";
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -633,34 +713,10 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
     }
 
     async fn run_client(operation: Operation, json_path: Option<PathBuf>) -> Result<i32> {
-        if operation_uses_tui(&operation) {
-            let Operation::Trace(_) = &operation else {
-                anyhow::bail!("TUI ping sessions are started by the TUI");
-            };
-            let (update_tx, update_rx) = tokio::sync::mpsc::channel(128);
-            let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-            let cancelled = cancel_tx.clone();
-            let task_operation = operation.clone();
-            let task = tokio::spawn(async move {
-                let code = run_client_protocol(
-                    task_operation,
-                    json_path,
-                    Some(update_tx),
-                    Some(cancel_rx),
-                )
-                .await?;
-                anyhow::ensure!(
-                    code == 0 || code == 130,
-                    "helper probe failed (exit {code})"
-                );
-                Ok(code)
-            });
-            let code = match operation {
-                Operation::Trace(_) => crate::tui::run_trace(update_rx, task, cancel_tx).await,
-                Operation::Ping(_) => unreachable!("only traceroute uses the helper TUI client"),
-            }?;
-            return Ok(if *cancelled.borrow() { 130 } else { code });
-        }
+        anyhow::ensure!(
+            !operation_uses_tui(&operation),
+            "TUI sessions are started by the TUI"
+        );
         run_client_protocol(operation, json_path, None, None).await
     }
 
@@ -814,18 +870,17 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
             colored::control::set_override(*color);
         }
         let json_only = worker_returns_ping_json_on_stdout(&operation);
-        let CliWithMode {
-            cli: mut parsed,
-            traceroute,
-        } = match operation {
-            Operation::Ping(ping) => CliWithMode {
-                cli: ping.to_cli(),
-                traceroute: false,
-            },
-            Operation::Trace(trace) => CliWithMode {
-                cli: trace.to_cli(),
-                traceroute: true,
-            },
+        let (mut parsed, traceroute, target_ip) = match operation {
+            Operation::Ping(ping) => (ping.to_cli(), false, None),
+            Operation::Trace(trace) => {
+                let target_ip = trace
+                    .target_ip
+                    .as_deref()
+                    .map(str::parse)
+                    .transpose()
+                    .context("invalid traceroute target IP")?;
+                (trace.to_cli(), true, target_ip)
+            }
         };
         if json_only {
             parsed.quiet = true;
@@ -834,6 +889,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
         if parsed.output.unwrap_or_default() == crate::cli::OutputMode::Tui {
             if traceroute {
                 crate::traceroute::TraceSession::new(parsed)
+                    .with_target_ip(target_ip)
                     .run_tui_worker()
                     .await
             } else {
@@ -841,6 +897,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
             }
         } else if traceroute {
             crate::traceroute::TraceSession::new(parsed)
+                .with_target_ip(target_ip)
                 .run_helper_data()
                 .await
         } else if json_only {
@@ -848,11 +905,6 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
         } else {
             crate::session::Session::new(parsed).run().await
         }
-    }
-
-    struct CliWithMode {
-        cli: Cli,
-        traceroute: bool,
     }
 
     fn install_as_user() -> Result<()> {
@@ -1793,6 +1845,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
         fn trace_operation(json: bool, json_file: bool) -> TraceOperation {
             TraceOperation {
                 target: "example.com".to_string(),
+                target_ip: None,
                 size: None,
                 timeout_ns: 1_000_000_000,
                 interface: None,
@@ -2212,6 +2265,29 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
             let operation = Operation::Trace(trace_operation(false, false));
             assert!(!operation_requests_json_file(&operation));
             assert!(uses_trace_data_response(&operation));
+        }
+
+        #[test]
+        fn trace_target_ip_is_optional_round_trips_and_checks_family() {
+            let mut value =
+                serde_json::to_value(Operation::Trace(trace_operation(false, false))).unwrap();
+            value["Trace"].as_object_mut().unwrap().remove("target_ip");
+            let operation: Operation = serde_json::from_value(value).unwrap();
+            validate_operation(&operation).unwrap();
+
+            let mut trace = trace_operation(false, false);
+            trace.target_ip = Some("192.0.2.1".to_string());
+            let operation = Operation::Trace(trace.clone());
+            let encoded = serde_json::to_value(&operation).unwrap();
+            assert_eq!(encoded["Trace"]["target_ip"], "192.0.2.1");
+            let decoded: Operation = serde_json::from_value(encoded).unwrap();
+            validate_operation(&decoded).unwrap();
+
+            trace.ipv6 = true;
+            assert!(validate_operation(&Operation::Trace(trace.clone())).is_err());
+            trace.ipv6 = false;
+            trace.target_ip = Some("not-an-ip".to_string());
+            assert!(validate_operation(&Operation::Trace(trace)).is_err());
         }
 
         fn sleeping_worker() -> tokio::process::Child {

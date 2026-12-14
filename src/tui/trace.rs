@@ -150,7 +150,12 @@ pub(super) fn draw_trace(frame: &mut Frame, state: &TraceState) {
     draw_footer(
         frame,
         layout.footer,
-        &[("↑/↓", "select hop"), ("q/esc", "quit")],
+        &[
+            ("↑/↓", "select hop"),
+            ("p", "ping"),
+            ("g", "geoip"),
+            ("q/esc", "quit"),
+        ],
     );
     state.notifications.draw(frame);
 }

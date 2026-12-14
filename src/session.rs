@@ -402,7 +402,7 @@ impl PingLauncher {
         Ok(None)
     }
 
-    pub async fn authorize(&self, _row: Option<usize>) -> Result<()> {
+    pub async fn authorize(&self, _resume: &str) -> Result<()> {
         #[cfg(target_os = "macos")]
         if crate::helper::ping_needs_helper(&self.cli)? {
             return crate::helper::authorize_tui_ping().await;
@@ -411,11 +411,12 @@ impl PingLauncher {
         if crate::utils::raw_socket_denied(&self.cli)? {
             use std::os::unix::process::CommandExt;
             crate::utils::grant_raw_socket_capability()?;
-            let selection = _row.map_or_else(|| "all".to_string(), |row| row.to_string());
-            let error = std::process::Command::new(std::env::current_exe()?)
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command
                 .args(std::env::args_os().skip(1))
-                .env("PINGX_RESUME_PING", selection)
-                .exec();
+                .env_remove("PINGX_RESUME_TRACE")
+                .env("PINGX_RESUME_PING", _resume);
+            let error = command.exec();
             anyhow::bail!("Failed to restart PingX: {error}");
         }
         Ok(())
@@ -528,7 +529,7 @@ impl Session {
     pub async fn run_tui(&self) -> Result<bool> {
         let launcher = PingLauncher::new(self.cli.clone());
         let session = launcher.spawn()?;
-        crate::tui::run_ping(launcher, session).await
+        crate::tui::run_ping(self.cli.clone(), session, None).await
     }
 
     #[cfg(target_os = "macos")]
@@ -581,6 +582,7 @@ impl Session {
 
         let mut stats = Vec::new();
         let mut target_protocols: HashMap<String, crate::cli::Protocol> = HashMap::new();
+        let mut target_hosts: HashMap<String, String> = HashMap::new();
         let mut pingers = Vec::new();
 
         #[cfg(unix)]
@@ -608,6 +610,7 @@ impl Session {
                 };
 
             target_protocols.insert(target_string.to_string(), protocol.clone());
+            target_hosts.insert(target_string.to_string(), host_to_resolve.clone());
 
             match resolve_host(&host_to_resolve, ip_version).await {
                 Ok(addrs) => {
@@ -723,6 +726,17 @@ impl Session {
                 .iter()
                 .map(|entry| crate::utils::target_label(&entry._target, entry._address))
                 .collect();
+            let target_refs = stats
+                .iter()
+                .map(|entry| crate::tui::TuiTargetRef {
+                    target: entry._target.clone(),
+                    host: target_hosts
+                        .get(&entry._target)
+                        .cloned()
+                        .unwrap_or_else(|| entry._target.clone()),
+                    address: entry._address.to_string(),
+                })
+                .collect();
             let geo = crate::geoip::GeoIpManager::new().ok();
             let locations = stats
                 .iter()
@@ -740,6 +754,7 @@ impl Session {
                     interval_secs: self.cli.interval.as_secs_f64(),
                     sort_mode: self.cli.sort,
                     locations,
+                    target_refs,
                 })
                 .await
                 .ok();

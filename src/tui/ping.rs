@@ -149,6 +149,9 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
         shortcuts.push(("a", "toggle all"));
         shortcuts.push(("s", "cycle sort"));
     }
+    if !state.show_all && state.target_refs.get(state.selected).is_some() {
+        shortcuts.push(("r", "traceroute"));
+    }
     shortcuts.push(("g", "geoip"));
     shortcuts.push(("q/esc", "quit"));
     draw_footer(frame, layout.footer, &shortcuts);
@@ -611,6 +614,18 @@ mod tests {
                     Some("Guangzhou, Guangdong, China".into()),
                     Some("Shanghai, Shanghai, China".into()),
                 ],
+                target_refs: vec![
+                    TuiTargetRef {
+                        target: "example.com".into(),
+                        host: "example.com".into(),
+                        address: "1.2.3.4".into(),
+                    },
+                    TuiTargetRef {
+                        target: "example.com".into(),
+                        host: "example.com".into(),
+                        address: "1.2.3.5".into(),
+                    },
+                ],
             },
         );
         state
@@ -975,6 +990,7 @@ mod tests {
                 interval_secs: 1.0,
                 sort_mode: crate::cli::SortMode::Default,
                 locations: vec![None],
+                target_refs: Vec::new(),
             },
         );
         assert!(!state.show_all);
@@ -1344,5 +1360,25 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(text.contains("geoip"), "{text}");
+    }
+
+    #[test]
+    fn footer_only_offers_traceroute_for_a_selected_address() {
+        let mut state = state();
+        state.show_all = false;
+        state.selected = 0;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
+        assert!(
+            find_text(terminal.backend().buffer(), "traceroute").is_some(),
+            "selected view should offer traceroute"
+        );
+
+        state.show_all = true;
+        terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
+        assert!(
+            find_text(terminal.backend().buffer(), "traceroute").is_none(),
+            "all view should not offer traceroute"
+        );
     }
 }

@@ -71,6 +71,9 @@ pub(super) fn draw_geoip(frame: &mut Frame, state: &GeoIpState) {
     if target_count > 1 {
         shortcuts.push(("a", "toggle all"));
     }
+    if !state.show_all && target_count > 0 {
+        shortcuts.push(("r", "traceroute"));
+    }
     shortcuts.push(("p", "ping"));
     shortcuts.push(("q/esc", "quit"));
     draw_footer(frame, layout.footer, &shortcuts);
@@ -303,6 +306,11 @@ mod tests {
         });
         TuiGeoIpTarget {
             label: label.to_string(),
+            target_ref: TuiTargetRef {
+                target: label.to_string(),
+                host: label.to_string(),
+                address: String::new(),
+            },
             location: location.map(str::to_string),
             country_code: country.map(str::to_string),
             coordinates,
@@ -633,5 +641,31 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(text.contains("ping"), "{text}");
+    }
+
+    #[test]
+    fn footer_only_offers_traceroute_for_a_selected_target() {
+        let mut state = geoip_state(vec![
+            target("1.1.1.1", Some("AU"), None, None),
+            target("8.8.8.8", Some("US"), None, None),
+        ]);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| draw_geoip(frame, &state)).unwrap();
+        assert!(
+            !buffer_text(terminal.backend().buffer()).contains("traceroute"),
+            "all view should not offer traceroute"
+        );
+
+        state.show_all = false;
+        state.selected = 1;
+        terminal.draw(|frame| draw_geoip(frame, &state)).unwrap();
+        assert!(
+            buffer_text(terminal.backend().buffer()).contains("traceroute"),
+            "selected view should offer traceroute"
+        );
+    }
+
+    fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
+        buffer.content().iter().map(|cell| cell.symbol()).collect()
     }
 }

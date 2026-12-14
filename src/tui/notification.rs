@@ -31,6 +31,13 @@ impl Notification {
 }
 
 impl Notifications {
+    #[cfg(test)]
+    pub(super) fn has_active(&self, now: Instant) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|notification| notification.active_message(now).is_some())
+    }
+
     pub(super) fn error(&mut self, message: impl Into<String>) {
         self.error_with(message, ERROR_BACKGROUND, DEFAULT_DISPLAY_DURATION);
     }

@@ -40,11 +40,20 @@ struct TraceDataNode {
 
 pub struct TraceSession {
     cli: Cli,
+    target_ip: Option<std::net::IpAddr>,
 }
 
 impl TraceSession {
     pub fn new(cli: Cli) -> Self {
-        Self { cli }
+        Self {
+            cli,
+            target_ip: None,
+        }
+    }
+
+    pub fn with_target_ip(mut self, target_ip: Option<std::net::IpAddr>) -> Self {
+        self.target_ip = target_ip;
+        self
     }
 
     pub async fn run(&self) -> Result<()> {
@@ -53,19 +62,7 @@ impl TraceSession {
         } else {
             TraceOutput::Human
         };
-        run_trace(self.cli.clone(), output, None, None).await
-    }
-
-    pub async fn run_tui(&self) -> Result<bool> {
-        let (update_tx, update_rx) = tokio::sync::mpsc::channel(128);
-        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        let cancelled = cancel_tx.clone();
-        let cli = self.cli.clone();
-        let task = tokio::spawn(async move {
-            run_trace(cli, TraceOutput::Tui, Some(update_tx), Some(cancel_rx)).await
-        });
-        crate::tui::run_trace(update_rx, task, cancel_tx).await?;
-        Ok(*cancelled.borrow())
+        run_trace(self.cli.clone(), output, None, None, self.target_ip).await
     }
 
     #[cfg(target_os = "macos")]
@@ -73,10 +70,10 @@ impl TraceSession {
         use std::io::Write;
         let (update_tx, mut update_rx) = tokio::sync::mpsc::channel(128);
         let cli = self.cli.clone();
-        let task =
-            tokio::spawn(
-                async move { run_trace(cli, TraceOutput::Tui, Some(update_tx), None).await },
-            );
+        let target_ip = self.target_ip;
+        let task = tokio::spawn(async move {
+            run_trace(cli, TraceOutput::Tui, Some(update_tx), None, target_ip).await
+        });
         while let Some(event) = update_rx.recv().await {
             println!("{}", serde_json::to_string(&event)?);
             std::io::stdout().flush()?;
@@ -92,7 +89,85 @@ impl TraceSession {
         } else {
             TraceOutput::HelperData
         };
-        run_trace(self.cli.clone(), output, None, None).await
+        run_trace(self.cli.clone(), output, None, None, self.target_ip).await
+    }
+}
+
+#[derive(Clone)]
+pub struct TraceLauncher {
+    cli: Cli,
+    target_ip: Option<std::net::IpAddr>,
+}
+
+impl TraceLauncher {
+    pub fn new(cli: Cli) -> Self {
+        Self {
+            cli,
+            target_ip: None,
+        }
+    }
+
+    pub fn with_target(mut self, target_ip: std::net::IpAddr) -> Self {
+        self.target_ip = Some(target_ip);
+        self
+    }
+
+    pub fn spawn(&self) -> Result<crate::tui::PingSession> {
+        #[cfg(target_os = "macos")]
+        if crate::helper::trace_needs_helper(&self.cli)? {
+            return crate::helper::spawn_tui_trace(&self.cli, self.target_ip);
+        }
+        Ok(Self::spawn_local(self.cli.clone(), self.target_ip))
+    }
+
+    fn spawn_local(cli: Cli, target_ip: Option<std::net::IpAddr>) -> crate::tui::PingSession {
+        crate::tui::PingSession::spawn(move |updates, cancel| async move {
+            run_trace(
+                cli,
+                TraceOutput::Tui,
+                Some(updates),
+                Some(cancel),
+                target_ip,
+            )
+            .await
+        })
+    }
+
+    pub async fn authorization_needed(&self) -> Result<Option<String>> {
+        #[cfg(target_os = "macos")]
+        if crate::helper::trace_needs_helper(&self.cli)? && !crate::helper::helper_ready().await {
+            return Ok(Some(
+                "Install or update the root-owned PingX helper via sudo?".to_string(),
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if crate::utils::raw_socket_denied(&self.cli)? {
+            return Ok(Some(
+                "Grant CAP_NET_RAW to PingX via sudo and restart into traceroute?".to_string(),
+            ));
+        }
+        Ok(None)
+    }
+
+    pub async fn authorize(&self, _resume: &str) -> Result<()> {
+        let _ = _resume;
+        #[cfg(target_os = "macos")]
+        if crate::helper::trace_needs_helper(&self.cli)? {
+            return crate::helper::authorize_tui_trace().await;
+        }
+        #[cfg(target_os = "linux")]
+        if crate::utils::raw_socket_denied(&self.cli)? {
+            use std::os::unix::process::CommandExt;
+            crate::utils::grant_raw_socket_capability()?;
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command
+                .args(std::env::args_os().skip(1))
+                .env_remove("PINGX_RESUME_PING")
+                .env("PINGX_RESUME_TRACE", _resume);
+            let error = command.exec();
+            anyhow::bail!("Failed to restart PingX: {error}");
+        }
+        Ok(())
     }
 }
 
@@ -107,6 +182,7 @@ async fn run_trace(
     _output: TraceOutput,
     _updates: Option<tokio::sync::mpsc::Sender<crate::tui::TuiEvent>>,
     _cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    _target_ip: Option<std::net::IpAddr>,
 ) -> Result<()> {
     Err(anyhow::anyhow!(
         "traceroute mode is not supported on this platform"
@@ -153,6 +229,14 @@ mod platform {
     const TCP_RST: u8 = 0x04;
     const TCP_ACK: u8 = 0x10;
     const IDENTIFIER: u16 = 0x5047;
+
+    struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum TraceProtocol {
@@ -327,6 +411,7 @@ mod platform {
         output: TraceOutput,
         updates: Option<mpsc::Sender<crate::tui::TuiEvent>>,
         mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
+        target_ip: Option<IpAddr>,
     ) -> Result<()> {
         let spec = cli.trace_target()?;
         let (protocol, trace_port) = match spec.protocol {
@@ -344,8 +429,20 @@ mod platform {
         } else {
             IpVersion::Any
         };
-        let addrs = resolve_host(&spec.host, version).await?;
-        let target = select_target(addrs)?;
+        let target = if let Some(target) = target_ip {
+            anyhow::ensure!(
+                !cli.ipv4 || target.is_ipv4(),
+                "selected traceroute target is not IPv4"
+            );
+            anyhow::ensure!(
+                !cli.ipv6 || target.is_ipv6(),
+                "selected traceroute target is not IPv6"
+            );
+            target
+        } else {
+            let addrs = resolve_host(&spec.host, version).await?;
+            select_target(addrs)?
+        };
         let max_hops = cli.max_hops;
         anyhow::ensure!(
             cli.timeout > Duration::ZERO,
@@ -387,14 +484,14 @@ mod platform {
         let tcp_seed = crate::probe::tcp_syn::next_sequence();
         let direct_udp_ports =
             (protocol == TraceProtocol::Udp).then(|| direct_udp_ports(trace_port, max_hops));
-        let receiver = spawn_receiver(
+        let _receiver = AbortOnDrop(spawn_receiver(
             socket.clone(),
             target,
             tcp_seed,
             direct_udp_ports,
             socket.udp_source_port,
             reply_tx,
-        );
+        ));
         let ident = trace_ident();
         let probe_overhead = match protocol {
             TraceProtocol::Icmp => 8,
@@ -430,19 +527,16 @@ mod platform {
                 result = probe_run => result,
                 changed = cancel.changed() => {
                     changed?;
-                    receiver.abort();
                     return Ok(());
                 }
                 signal = tokio::signal::ctrl_c() => {
                     signal?;
-                    receiver.abort();
                     return Ok(());
                 }
             }
         } else {
             run_until_interrupted(probe_run, tokio::signal::ctrl_c()).await
         };
-        receiver.abort();
         let result = result?;
         let rows = collect_rows(&result.probes, result.stop_hop.unwrap_or(result.max_sent));
         match output {

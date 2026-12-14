@@ -86,10 +86,45 @@ async fn main() {
     }
     utils::set_bind_interface(args.interface.clone());
 
+    #[cfg(target_os = "linux")]
+    if tui_enabled {
+        if let Ok(value) = std::env::var("PINGX_RESUME_PING") {
+            finish_tui(tui::resume_ping(args, &value).await);
+            return;
+        }
+        if let Ok(value) = std::env::var("PINGX_RESUME_TRACE") {
+            finish_tui(tui::resume_trace(args, &value).await);
+            return;
+        }
+    }
+
     if args.traceroute {
         if let Err(error) = args.trace_target() {
             eprintln!("pingx: {}", error);
             std::process::exit(2);
+        }
+        if tui_enabled {
+            let via_helper = match helper::prepare_tui_trace(&args).await {
+                Ok(via_helper) => via_helper,
+                Err(error) => {
+                    eprintln!("pingx: {error:#}");
+                    std::process::exit(1);
+                }
+            };
+            if !via_helper && let Err(error) = utils::check_and_acquire_privileges(&args).await {
+                eprintln!("pingx: {error}");
+                std::process::exit(1);
+            }
+            let base_cli = args.clone();
+            let session = match traceroute::TraceLauncher::new(args).spawn() {
+                Ok(session) => session,
+                Err(error) => {
+                    eprintln!("pingx: {error:#}");
+                    std::process::exit(1);
+                }
+            };
+            finish_tui(tui::run_trace(base_cli, session).await);
+            return;
         }
         match helper::run_if_needed(&args).await {
             Ok(Some(code)) => std::process::exit(code),
@@ -104,9 +139,7 @@ async fn main() {
             std::process::exit(1);
         }
         let session = traceroute::TraceSession::new(args);
-        if tui_enabled {
-            finish_tui(session.run_tui().await);
-        } else if let Err(error) = session.run().await {
+        if let Err(error) = session.run().await {
             eprintln!("pingx: {error}");
             std::process::exit(1);
         }
@@ -130,17 +163,6 @@ async fn main() {
         return;
     }
 
-    #[cfg(target_os = "linux")]
-    if tui_enabled && let Ok(selection) = std::env::var("PINGX_RESUME_PING") {
-        let launcher = if args.geo {
-            session::PingLauncher::from_geoip(args)
-        } else {
-            session::PingLauncher::new(args)
-        };
-        finish_tui(tui::resume_ping(launcher, &selection).await);
-        return;
-    }
-
     // GeoIP Mode
     if args.geo {
         let mut geo_manager = match geoip::GeoIpManager::new() {
@@ -157,13 +179,12 @@ async fn main() {
         }
 
         if tui_enabled {
-            let lookup = tui::resolve_geoip_targets(geo_manager, args.targets.clone()).await;
+            let lookup = tui::resolve_geoip_targets(geo_manager, tui::geo_targets(&args)).await;
             for error in lookup.errors {
                 eprintln!("{error}");
             }
             if !lookup.targets.is_empty() {
-                let launcher = session::PingLauncher::from_geoip(args);
-                finish_tui(tui::run_geoip(launcher, lookup.targets).await);
+                finish_tui(tui::run_geoip(args, lookup.targets).await);
             }
             return;
         }
