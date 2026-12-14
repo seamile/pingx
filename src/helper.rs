@@ -586,7 +586,9 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
     }
 
     pub(super) async fn authorize_helper() -> Result<()> {
-        ensure_helper_ready().await
+        run_sudo(&[super::INTERNAL_INSTALL_ARG])?;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        helper_status().await
     }
 
     pub(super) fn spawn_ping_tui(cli: &Cli) -> Result<crate::tui::PingSession> {
@@ -594,22 +596,17 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
             .ok_or_else(|| anyhow::anyhow!("ping does not need the privileged helper"))?;
         validate_operation(&operation)?;
         let json_path = operation_json_path(&operation);
-        let (update_tx, update_rx) = tokio::sync::mpsc::channel(128);
-        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        let task = tokio::spawn(async move {
-            let code =
-                run_client_protocol(operation, json_path, Some(update_tx), Some(cancel_rx)).await?;
-            anyhow::ensure!(
-                code == 0 || code == 130,
-                "helper probe failed (exit {code})"
-            );
-            Ok(())
-        });
-        Ok(crate::tui::PingSession {
-            updates: update_rx,
-            task,
-            cancel: cancel_tx,
-        })
+        Ok(crate::tui::PingSession::spawn(
+            move |updates, cancel| async move {
+                let code =
+                    run_client_protocol(operation, json_path, Some(updates), Some(cancel)).await?;
+                anyhow::ensure!(
+                    code == 0 || code == 130,
+                    "helper probe failed (exit {code})"
+                );
+                Ok(())
+            },
+        ))
     }
 
     fn offer_helper_install(reason: &anyhow::Error) -> Result<()> {

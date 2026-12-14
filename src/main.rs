@@ -105,14 +105,7 @@ async fn main() {
         }
         let session = traceroute::TraceSession::new(args);
         if tui_enabled {
-            match session.run_tui().await {
-                Ok(true) => std::process::exit(130),
-                Ok(false) => {}
-                Err(error) => {
-                    eprintln!("pingx: {error}");
-                    std::process::exit(1);
-                }
-            }
+            finish_tui(session.run_tui().await);
         } else if let Err(error) = session.run().await {
             eprintln!("pingx: {error}");
             std::process::exit(1);
@@ -137,6 +130,17 @@ async fn main() {
         return;
     }
 
+    #[cfg(target_os = "linux")]
+    if tui_enabled && let Ok(selection) = std::env::var("PINGX_RESUME_PING") {
+        let launcher = if args.geo {
+            session::PingLauncher::from_geoip(args)
+        } else {
+            session::PingLauncher::new(args)
+        };
+        finish_tui(tui::resume_ping(launcher, &selection).await);
+        return;
+    }
+
     // GeoIP Mode
     if args.geo {
         let mut geo_manager = match geoip::GeoIpManager::new() {
@@ -152,52 +156,24 @@ async fn main() {
             std::process::exit(1);
         }
 
-        let mut records = Vec::new();
-        let mut tui_targets = Vec::new();
-        for target in &args.targets {
-            match utils::resolve_host(target, utils::IpVersion::Any).await {
-                Ok(ips) => {
-                    for ip in ips {
-                        if let Some(record) = geo_manager.lookup(ip) {
-                            if output_mode == OutputMode::Tui {
-                                let coordinates = geo_manager
-                                    .lookup_coordinates(ip)
-                                    .map(tui::TuiGeoCoordinates::from_lookup);
-                                tui_targets.push(tui::TuiGeoIpTarget::from_record(
-                                    utils::target_label(target, ip),
-                                    record,
-                                    geo_manager.country_code(ip),
-                                    coordinates,
-                                ));
-                            } else {
-                                records.push(record);
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    eprintln!("pingx: Failed to resolve {}: {}", target, e);
-                }
+        if tui_enabled {
+            let lookup = tui::resolve_geoip_targets(geo_manager, args.targets.clone()).await;
+            for error in lookup.errors {
+                eprintln!("{error}");
             }
-        }
-
-        if output_mode == OutputMode::Tui {
-            if !tui_targets.is_empty() {
-                let mut ping_cli = args.clone();
-                ping_cli.geo = false;
-                ping_cli.fetch_geo = false;
-                ping_cli.output = Some(OutputMode::Tui);
-                let launcher = session::PingLauncher::new(ping_cli);
-                match tui::run_geoip(launcher, tui_targets).await {
-                    Ok(true) => std::process::exit(130),
-                    Ok(false) => {}
-                    Err(error) => {
-                        eprintln!("pingx: {error}");
-                        std::process::exit(1);
-                    }
-                }
+            if !lookup.targets.is_empty() {
+                let launcher = session::PingLauncher::from_geoip(args);
+                finish_tui(tui::run_geoip(launcher, lookup.targets).await);
             }
             return;
+        }
+
+        let mut records = Vec::new();
+        for target in &args.targets {
+            match utils::resolve_host(target, utils::IpVersion::Any).await {
+                Ok(ips) => records.extend(ips.into_iter().filter_map(|ip| geo_manager.lookup(ip))),
+                Err(error) => eprintln!("pingx: Failed to resolve {target}: {error}"),
+            }
         }
 
         if !records.is_empty() {
@@ -227,14 +203,7 @@ async fn main() {
             std::process::exit(1);
         }
         let session = Session::new(args);
-        match session.run_tui().await {
-            Ok(true) => std::process::exit(130),
-            Ok(false) => {}
-            Err(error) => {
-                eprintln!("pingx: {error}");
-                std::process::exit(1);
-            }
-        }
+        finish_tui(session.run_tui().await);
         return;
     }
 
@@ -264,6 +233,17 @@ struct OutputContext {
     fetch_geo: bool,
     quiet_ping: bool,
     interactive_terminal: bool,
+}
+
+fn finish_tui(result: anyhow::Result<bool>) {
+    match result {
+        Ok(true) => std::process::exit(130),
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("pingx: {error:#}");
+            std::process::exit(1);
+        }
+    }
 }
 
 fn select_output_mode(cli_output: Option<OutputMode>, config_output: OutputMode) -> OutputMode {

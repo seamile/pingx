@@ -362,7 +362,8 @@ pub async fn check_and_acquire_privileges(cli: &crate::cli::Cli) -> Result<()> {
     if !raw_socket_denied(cli)? {
         return Ok(());
     }
-    grant_raw_socket_capability().await?;
+    confirm_raw_socket_capability()?;
+    grant_raw_socket_capability()?;
 
     use std::os::unix::process::CommandExt;
     use std::process::Command;
@@ -381,9 +382,8 @@ pub async fn check_and_acquire_privileges(cli: &crate::cli::Cli) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-pub async fn grant_raw_socket_capability() -> Result<()> {
+fn confirm_raw_socket_capability() -> Result<()> {
     use std::io::{self, Write};
-    use std::process::Command;
 
     let is_zh = is_chinese_locale();
 
@@ -431,7 +431,13 @@ pub async fn grant_raw_socket_capability() -> Result<()> {
         return Err(anyhow::anyhow!("{}", msg));
     }
 
-    let status = Command::new("sudo")
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub fn grant_raw_socket_capability() -> Result<()> {
+    let current_exe = std::env::current_exe()?;
+    let status = std::process::Command::new("sudo")
         .arg("setcap")
         .arg("cap_net_raw+ep")
         .arg(&current_exe)
@@ -439,7 +445,7 @@ pub async fn grant_raw_socket_capability() -> Result<()> {
         .context("Failed to execute sudo")?;
 
     if !status.success() {
-        let msg = if is_zh {
+        let msg = if is_chinese_locale() {
             "授权失败"
         } else {
             "Authorization failed"

@@ -346,8 +346,28 @@ impl PingLauncher {
         Self { cli }
     }
 
+    pub fn from_geoip(mut cli: Cli) -> Self {
+        cli.geo = false;
+        cli.targets = crate::tui::geoip_hosts(&cli);
+        Self::new(cli)
+    }
+
     pub fn cli(&self) -> &Cli {
         &self.cli
+    }
+
+    pub async fn run_text(&self) -> Result<bool> {
+        let mut cli = self.cli.clone();
+        cli.output = Some(crate::cli::OutputMode::Text);
+        if let Some(code) = crate::helper::run_if_needed(&cli).await? {
+            anyhow::ensure!(
+                code == 0 || code == 130,
+                "helper probe failed (exit {code})"
+            );
+            return Ok(code == 130);
+        }
+        Session::new(cli).run().await?;
+        Ok(false)
     }
 
     pub fn spawn(&self) -> Result<crate::tui::PingSession> {
@@ -359,45 +379,44 @@ impl PingLauncher {
     }
 
     fn spawn_local(cli: Cli) -> crate::tui::PingSession {
-        let (update_tx, update_rx) = tokio::sync::mpsc::channel(128);
-        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        let session = Session::new(cli);
-        let task = tokio::spawn(async move {
-            session
-                .run_impl(false, Some(update_tx), cancel_rx, false)
+        crate::tui::PingSession::spawn(move |updates, cancel| async move {
+            Session::new(cli)
+                .run_impl(false, Some(updates), cancel, false)
                 .await
-        });
-        crate::tui::PingSession {
-            updates: update_rx,
-            task,
-            cancel: cancel_tx,
-        }
+        })
     }
 
     pub async fn authorization_needed(&self) -> Result<Option<String>> {
         #[cfg(target_os = "macos")]
         if crate::helper::ping_needs_helper(&self.cli)? && !crate::helper::helper_ready().await {
             return Ok(Some(
-                "Privileged ping needs the PingX helper. Authorize now?".to_string(),
+                "Install or update the root-owned PingX helper via sudo?".to_string(),
             ));
         }
         #[cfg(target_os = "linux")]
         if crate::utils::raw_socket_denied(&self.cli)? {
             return Ok(Some(
-                "Ping needs raw socket privileges. Authorize now?".to_string(),
+                "Grant CAP_NET_RAW to PingX via sudo and restart into Ping?".to_string(),
             ));
         }
         Ok(None)
     }
 
-    pub async fn authorize(&self) -> Result<()> {
+    pub async fn authorize(&self, _row: Option<usize>) -> Result<()> {
         #[cfg(target_os = "macos")]
         if crate::helper::ping_needs_helper(&self.cli)? {
             return crate::helper::authorize_tui_ping().await;
         }
         #[cfg(target_os = "linux")]
         if crate::utils::raw_socket_denied(&self.cli)? {
-            crate::utils::grant_raw_socket_capability().await?;
+            use std::os::unix::process::CommandExt;
+            crate::utils::grant_raw_socket_capability()?;
+            let selection = _row.map_or_else(|| "all".to_string(), |row| row.to_string());
+            let error = std::process::Command::new(std::env::current_exe()?)
+                .args(std::env::args_os().skip(1))
+                .env("PINGX_RESUME_PING", selection)
+                .exec();
+            anyhow::bail!("Failed to restart PingX: {error}");
         }
         Ok(())
     }
@@ -515,19 +534,14 @@ impl Session {
     #[cfg(target_os = "macos")]
     pub async fn run_tui_worker(&self) -> Result<()> {
         use std::io::Write;
-        let (update_tx, mut update_rx) = tokio::sync::mpsc::channel(128);
-        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        let session = Self::new(self.cli.clone());
-        let task = tokio::spawn(async move {
-            session
-                .run_impl(false, Some(update_tx), cancel_rx, false)
-                .await
-        });
-        while let Some(event) = update_rx.recv().await {
+        let mut session = PingLauncher::spawn_local(self.cli.clone());
+        while let Some(event) = session.updates.recv().await {
             println!("{}", serde_json::to_string(&event)?);
             std::io::stdout().flush()?;
         }
-        task.await.context("join TUI probe worker")??;
+        (&mut session.task)
+            .await
+            .context("join TUI probe worker")??;
         Ok(())
     }
 
@@ -739,11 +753,8 @@ impl Session {
         let probe_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_PROBES));
         let mut tasks = JoinSet::new();
 
-        let (stop_tx, mut stop_rx) = tokio::sync::mpsc::channel(1);
-        tokio::spawn(async move {
-            signal::ctrl_c().await.ok();
-            stop_tx.send(()).await.ok();
-        });
+        let stop = signal::ctrl_c();
+        tokio::pin!(stop);
 
         let mut wait_timeout = Box::pin(tokio::time::sleep(Duration::from_secs(100000000))); // Initial long sleep
         let mut waiting_for_shutdown = false;
@@ -831,7 +842,7 @@ impl Session {
                     }
                 }
 
-                _ = stop_rx.recv() => {
+                _ = &mut stop => {
                     tasks.abort_all();
                     break;
                 }
@@ -1322,6 +1333,46 @@ fn json_timestamp_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn geoip_launcher_uses_icmp_hosts_in_input_order() {
+        use clap::Parser;
+        let cli = Cli::parse_from([
+            "pingx",
+            "-g",
+            "1.1.1.1",
+            "https://example.com/path",
+            "example.org:443",
+        ]);
+        let launcher = PingLauncher::from_geoip(cli);
+        assert_eq!(
+            launcher.cli.targets,
+            ["1.1.1.1", "example.com", "example.org"]
+        );
+        assert!(!launcher.cli.geo);
+        for target in &launcher.cli.targets {
+            assert!(matches!(
+                launcher.cli.target_spec(target).unwrap().protocol,
+                crate::cli::Protocol::Icmp
+            ));
+        }
+    }
+
+    #[test]
+    fn ping_launcher_preserves_original_protocol_and_targets() {
+        use clap::Parser;
+        let cli = Cli::parse_from(["pingx", "-U", "example.com:53"]);
+        let launcher = PingLauncher::new(cli);
+        assert_eq!(launcher.cli.targets, ["example.com:53"]);
+        assert!(matches!(
+            launcher
+                .cli
+                .target_spec(&launcher.cli.targets[0])
+                .unwrap()
+                .protocol,
+            crate::cli::Protocol::Udp(53)
+        ));
+    }
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::time::Duration;
 

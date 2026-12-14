@@ -385,13 +385,13 @@ mod tests {
             ping: PingState::default(),
             geoip: GeoIpState::default(),
             session: None,
-            session_done: false,
+            session_error: None,
             ping_selection: Some(Selection {
                 selected: 1,
                 show_all: false,
             }),
             geoip_selection: None,
-            geoip_loader: None,
+            geoip_loader: Default::default(),
             prompt: None,
         };
         apply_event(&mut app, ping_setup(&["a", "b", "c"]));
@@ -463,6 +463,116 @@ mod tests {
                 "example.org".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn forced_http_geoip_hosts_strip_paths_and_ipv6_brackets() {
+        use clap::Parser;
+        let cli = crate::cli::Cli::parse_from([
+            "pingx",
+            "-H",
+            "example.com/path",
+            "https://[2001:db8::1]/path",
+        ]);
+        assert_eq!(geoip_hosts(&cli), ["example.com", "2001:db8::1"]);
+    }
+
+    fn switching_app() -> PingGeoIpApp {
+        PingGeoIpApp {
+            mode: AppMode::Ping,
+            ping: PingState::default(),
+            geoip: GeoIpState::default(),
+            session: None,
+            session_error: None,
+            ping_selection: None,
+            geoip_selection: None,
+            geoip_loader: Default::default(),
+            prompt: None,
+        }
+    }
+
+    #[test]
+    fn pending_selection_survives_both_loading_modes() {
+        let mut app = switching_app();
+        for show_all in [false, true] {
+            let selection = Selection {
+                selected: 2,
+                show_all,
+            };
+            app.ping_selection = Some(selection);
+            assert_eq!(app.selection().clamp(3), (2, show_all));
+            app.mode = AppMode::GeoIp;
+            app.geoip_selection = Some(selection);
+            assert_eq!(app.selection().clamp(3), (2, show_all));
+            app.mode = AppMode::Ping;
+        }
+    }
+
+    #[test]
+    fn selection_maps_display_rows_in_both_directions() {
+        let mut app = switching_app();
+        apply_event(&mut app, ping_setup(&["a", "b", "c"]));
+        app.ping.display_order = vec![2, 0, 1];
+        app.ping.selected = 2;
+        app.ping.show_all = false;
+        assert_eq!(app.selection().selected, 0);
+        apply_ping_selection(
+            &mut app.ping,
+            Selection {
+                selected: 1,
+                show_all: false,
+            },
+        );
+        assert_eq!(app.ping.selected, 0);
+    }
+
+    #[tokio::test]
+    async fn failed_session_retains_error_and_drains_last_updates() {
+        let mut app = switching_app();
+        app.session = Some(PingSession::spawn(|updates, _cancel| async move {
+            updates.send(ping_setup(&["a"])).await?;
+            anyhow::bail!("probe failed")
+        }));
+        while !app.session.as_ref().unwrap().task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        poll_session(&mut app).await.unwrap();
+        assert_eq!(app.ping.addresses, ["a"]);
+        assert_eq!(app.ping.status, "Error");
+        assert_eq!(
+            app.session_error.as_ref().unwrap().to_string(),
+            "probe failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_ping_aborts_work_and_restarts_with_empty_statistics() {
+        let mut app = switching_app();
+        let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+        app.session = Some(PingSession::spawn(|_, _| async move {
+            let _sender = sender;
+            std::future::pending().await
+        }));
+        apply_event(&mut app, ping_setup(&["a", "b"]));
+        app.stop_ping().await;
+        assert!(receiver.await.is_err());
+        assert!(app.session.is_none());
+        assert!(app.ping.addresses.is_empty());
+        assert!(app.ping.stats.is_empty());
+    }
+
+    #[tokio::test]
+    async fn starting_ping_cancels_pending_geoip_work() {
+        let mut app = switching_app();
+        let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+        app.geoip_loader.spawn(async move {
+            let _sender = sender;
+            std::future::pending().await
+        });
+        let session = PingSession::spawn(|_, _| async { Ok(()) });
+        start_ping(&mut app, session, None);
+        assert!(receiver.await.is_err());
+        assert!(app.geoip_loader.is_empty());
     }
 }
 
@@ -665,7 +775,7 @@ fn restore_terminal() {
 }
 
 impl TerminalGuard {
-    fn enter() -> Result<(Self, TuiTerminal)> {
+    fn resume() -> Result<()> {
         crossterm::terminal::enable_raw_mode().context("enable terminal raw mode")?;
         if let Err(error) = crossterm::execute!(
             io::stdout(),
@@ -680,6 +790,11 @@ impl TerminalGuard {
             let _ = crossterm::terminal::disable_raw_mode();
             return Err(error).context("enter alternate terminal screen with mouse capture");
         }
+        Ok(())
+    }
+
+    fn enter() -> Result<(Self, TuiTerminal)> {
+        Self::resume()?;
         let terminal =
             Terminal::new(CrosstermBackend::new(io::stdout())).context("initialize terminal UI")?;
         let previous_panic_hook = Arc::new(Mutex::new(Some(std::panic::take_hook())));
@@ -718,6 +833,27 @@ pub struct PingSession {
     pub(crate) cancel: watch::Sender<bool>,
 }
 
+impl PingSession {
+    pub(crate) fn spawn<F: Future<Output = Result<()>> + Send + 'static>(
+        run: impl FnOnce(mpsc::Sender<TuiEvent>, watch::Receiver<bool>) -> F,
+    ) -> Self {
+        let (sender, updates) = mpsc::channel(128);
+        let (cancel, receiver) = watch::channel(false);
+        let task = tokio::spawn(run(sender, receiver));
+        Self {
+            updates,
+            task,
+            cancel,
+        }
+    }
+}
+
+impl Drop for PingSession {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AppMode {
     Ping,
@@ -730,21 +866,79 @@ struct Selection {
     show_all: bool,
 }
 
+impl Selection {
+    fn clamp(self, count: usize) -> (usize, bool) {
+        (
+            self.selected.min(count.saturating_sub(1)),
+            self.show_all && count > 1,
+        )
+    }
+}
+
 struct PingGeoIpApp {
     mode: AppMode,
     ping: PingState,
     geoip: GeoIpState,
     session: Option<PingSession>,
-    session_done: bool,
+    session_error: Option<anyhow::Error>,
     ping_selection: Option<Selection>,
     geoip_selection: Option<Selection>,
-    geoip_loader: Option<mpsc::Receiver<Vec<TuiGeoIpTarget>>>,
+    geoip_loader: tokio::task::JoinSet<GeoLookup>,
     prompt: Option<String>,
+}
+
+impl PingGeoIpApp {
+    fn selection(&self) -> Selection {
+        match self.mode {
+            AppMode::Ping => self.ping_selection.unwrap_or_else(|| Selection {
+                selected: ping::selected_position(&self.ping).unwrap_or(0),
+                show_all: self.ping.show_all,
+            }),
+            AppMode::GeoIp => self.geoip_selection.unwrap_or(Selection {
+                selected: self.geoip.selected,
+                show_all: self.geoip.show_all,
+            }),
+        }
+    }
+
+    async fn stop_ping(&mut self) {
+        if let Some(mut session) = self.session.take() {
+            session.task.abort();
+            let _ = (&mut session.task).await;
+        }
+        self.session_error = None;
+        self.ping = PingState::default();
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub async fn resume_ping(launcher: crate::session::PingLauncher, value: &str) -> Result<bool> {
+    let selection = Selection {
+        show_all: value == "all",
+        selected: if value == "all" { 0 } else { value.parse()? },
+    };
+    anyhow::ensure!(
+        launcher.authorization_needed().await?.is_none(),
+        "Raw socket privileges unavailable after restart"
+    );
+    if launcher.cli().quiet {
+        return launcher.run_text().await;
+    }
+    let session = launcher.spawn()?;
+    run_ping_selected(launcher, session, Some(selection)).await
 }
 
 pub async fn run_ping(
     launcher: crate::session::PingLauncher,
     session: PingSession,
+) -> Result<bool> {
+    run_ping_selected(launcher, session, None).await
+}
+
+async fn run_ping_selected(
+    launcher: crate::session::PingLauncher,
+    session: PingSession,
+    selection: Option<Selection>,
 ) -> Result<bool> {
     let (_guard, mut terminal) = TerminalGuard::enter()?;
     let mut app = PingGeoIpApp {
@@ -752,10 +946,10 @@ pub async fn run_ping(
         ping: PingState::default(),
         geoip: GeoIpState::default(),
         session: Some(session),
-        session_done: false,
-        ping_selection: None,
+        session_error: None,
+        ping_selection: selection,
         geoip_selection: None,
-        geoip_loader: None,
+        geoip_loader: Default::default(),
         prompt: None,
     };
     run_app_loop(&mut terminal, &mut app, &launcher).await
@@ -771,10 +965,10 @@ pub async fn run_geoip(
         ping: PingState::default(),
         geoip: geoip_state(targets),
         session: None,
-        session_done: false,
+        session_error: None,
         ping_selection: None,
         geoip_selection: None,
-        geoip_loader: None,
+        geoip_loader: Default::default(),
         prompt: None,
     };
     run_app_loop(&mut terminal, &mut app, &launcher).await
@@ -835,15 +1029,26 @@ fn draw_authorization_prompt(frame: &mut Frame, reason: &str) {
     );
 }
 
-fn resume_terminal() -> Result<()> {
-    crossterm::terminal::enable_raw_mode().context("enable terminal raw mode")?;
-    crossterm::execute!(
-        io::stdout(),
-        crossterm::terminal::EnterAlternateScreen,
-        EnableMouseCapture
-    )
-    .context("enter alternate terminal screen with mouse capture")?;
-    Ok(())
+fn common_input(terminal: &TuiTerminal, event: &Event) -> Result<Option<TuiEvent>> {
+    Ok(match event {
+        Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+            KeyCode::Char('a') => Some(TuiEvent::ToggleAll),
+            KeyCode::Char('s') => Some(TuiEvent::ToggleSort),
+            KeyCode::Left | KeyCode::Up => Some(TuiEvent::Navigate(-1)),
+            KeyCode::Right | KeyCode::Down => Some(TuiEvent::Navigate(1)),
+            _ => None,
+        },
+        Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
+            let size = terminal.size().context("read terminal size")?;
+            Some(TuiEvent::Mouse {
+                column: mouse.column,
+                row: mouse.row,
+                width: size.width,
+                height: size.height,
+            })
+        }
+        _ => None,
+    })
 }
 
 async fn run_app_loop(
@@ -862,7 +1067,7 @@ async fn run_app_loop(
         drain_session_updates(app);
         poll_session(app).await?;
         drain_geoip_loader(app);
-        if quit && app.session.as_ref().is_none_or(|_| app.session_done) {
+        if quit && app.session.is_none() {
             break;
         }
         if !quit {
@@ -871,67 +1076,56 @@ async fn run_app_loop(
                 apply_event(app, TuiEvent::Tick);
             }
             while event::poll(Duration::ZERO).context("poll terminal input")? {
-                match event::read().context("read terminal input")? {
-                    Event::Key(key) if key.kind == KeyEventKind::Press => {
-                        if let Some(reason) = app.prompt.clone() {
-                            match key.code {
-                                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                                    app.prompt = None;
-                                    authorize_and_start(app, launcher, terminal, &reason).await?;
-                                }
-                                KeyCode::Char('n')
-                                | KeyCode::Char('N')
-                                | KeyCode::Esc
-                                | KeyCode::Char('q') => {
-                                    app.prompt = None;
-                                    app.ping_selection = None;
-                                }
-                                _ => {}
-                            }
-                            continue;
-                        }
-                        if is_exit_key(key) {
-                            quit = true;
-                            if app.mode == AppMode::Ping
-                                && let Some(session) = app.session.as_ref()
-                                && !app.session_done
-                            {
-                                let _ = session.cancel.send(true);
-                                cancelled = true;
-                            }
-                            continue;
-                        }
+                let input = event::read().context("read terminal input")?;
+                if app.prompt.is_none()
+                    && let Some(event) = common_input(terminal, &input)?
+                {
+                    apply_event(app, event);
+                    continue;
+                }
+                if let Event::Key(key) = input
+                    && key.kind == KeyEventKind::Press
+                {
+                    if app.prompt.is_some() {
                         match key.code {
-                            KeyCode::Char('g') if app.mode == AppMode::Ping => {
-                                switch_to_geoip(app, launcher);
+                            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                                app.prompt = None;
+                                if let Some(cancelled) =
+                                    authorize_and_start(app, launcher, terminal).await?
+                                {
+                                    return Ok(cancelled);
+                                }
                             }
-                            KeyCode::Char('p') if app.mode == AppMode::GeoIp => {
-                                request_ping(app, launcher).await;
-                            }
-                            KeyCode::Char('a') => apply_event(app, TuiEvent::ToggleAll),
-                            KeyCode::Char('s') => apply_event(app, TuiEvent::ToggleSort),
-                            KeyCode::Left | KeyCode::Up => apply_event(app, TuiEvent::Navigate(-1)),
-                            KeyCode::Right | KeyCode::Down => {
-                                apply_event(app, TuiEvent::Navigate(1));
+                            KeyCode::Char('n')
+                            | KeyCode::Char('N')
+                            | KeyCode::Esc
+                            | KeyCode::Char('q') => {
+                                app.prompt = None;
+                                app.ping_selection = None;
                             }
                             _ => {}
                         }
+                        continue;
                     }
-                    Event::Mouse(mouse)
-                        if mouse.kind == MouseEventKind::Down(MouseButton::Left) =>
-                    {
-                        let size = terminal.size().context("read terminal size")?;
-                        apply_event(
-                            app,
-                            TuiEvent::Mouse {
-                                column: mouse.column,
-                                row: mouse.row,
-                                width: size.width,
-                                height: size.height,
-                            },
-                        );
+                    if is_exit_key(key) {
+                        quit = true;
+                        if let Some(session) = app.session.as_ref() {
+                            let _ = session.cancel.send(true);
+                            cancelled = true;
+                        }
+                        break;
                     }
-                    _ => {}
+                    match key.code {
+                        KeyCode::Char('g') if app.mode == AppMode::Ping => {
+                            switch_to_geoip(app, launcher).await;
+                        }
+                        KeyCode::Char('p') if app.mode == AppMode::GeoIp => {
+                            if let Some(cancelled) = request_ping(app, launcher).await? {
+                                return Ok(cancelled);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             terminal
@@ -945,7 +1139,7 @@ async fn run_app_loop(
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         }
     }
-    Ok(cancelled)
+    app.session_error.take().map_or(Ok(cancelled), Err)
 }
 
 fn apply_event(app: &mut PingGeoIpApp, event: TuiEvent) {
@@ -960,25 +1154,13 @@ fn apply_event(app: &mut PingGeoIpApp, event: TuiEvent) {
 }
 
 fn apply_ping_selection(state: &mut PingState, selection: Selection) {
-    let count = state.addresses.len();
-    if count == 0 {
-        state.selected = 0;
-        state.show_all = false;
-        return;
-    }
-    state.selected = selection.selected.min(count - 1);
-    state.show_all = selection.show_all && count > 1;
+    let (row, show_all) = selection.clamp(state.addresses.len());
+    state.selected = state.display_order.get(row).copied().unwrap_or(row);
+    state.show_all = show_all;
 }
 
 fn apply_geoip_selection(state: &mut GeoIpState, selection: Selection) {
-    let count = state.targets.len();
-    if count == 0 {
-        state.selected = 0;
-        state.show_all = false;
-    } else {
-        state.selected = selection.selected.min(count - 1);
-        state.show_all = selection.show_all && count > 1;
-    }
+    (state.selected, state.show_all) = selection.clamp(state.targets.len());
     refresh_geoip_ripple(state);
 }
 
@@ -995,48 +1177,41 @@ fn drain_session_updates(app: &mut PingGeoIpApp) {
 }
 
 async fn poll_session(app: &mut PingGeoIpApp) -> Result<()> {
-    if app.session_done
-        || !app
-            .session
-            .as_ref()
-            .is_some_and(|session| session.task.is_finished())
+    if !app
+        .session
+        .as_ref()
+        .is_some_and(|session| session.task.is_finished())
     {
         return Ok(());
     }
+    drain_session_updates(app);
     let mut session = app.session.take().expect("session exists while polling");
-    while let Ok(update) = session.updates.try_recv() {
-        apply_event(app, update);
-    }
-    let result = session.task.await.context("run probe session")?;
-    while let Ok(update) = session.updates.try_recv() {
-        apply_event(app, update);
-    }
-    apply_event(
-        app,
-        TuiEvent::Finished(result.err().map(|error| format!("{error:#}"))),
-    );
-    app.session_done = true;
+    app.session_error = (&mut session.task)
+        .await
+        .context("run probe session")?
+        .err();
+    let error = app.session_error.as_ref().map(|error| format!("{error:#}"));
+    apply_event(app, TuiEvent::Finished(error));
     Ok(())
 }
 
 fn drain_geoip_loader(app: &mut PingGeoIpApp) {
-    let Some(receiver) = app.geoip_loader.as_mut() else {
+    let Some(result) = app.geoip_loader.try_join_next() else {
         return;
     };
-    let targets = match receiver.try_recv() {
-        Ok(targets) => Some(targets),
-        Err(mpsc::error::TryRecvError::Empty) => return,
-        Err(mpsc::error::TryRecvError::Disconnected) => None,
-    };
-    app.geoip_loader = None;
-    if let Some(targets) = targets {
-        let mut state = geoip_state(targets);
-        if let Some(selection) = app.geoip_selection.take() {
-            apply_geoip_selection(&mut state, selection);
+    let lookup = match result {
+        Ok(lookup) => lookup,
+        Err(error) => {
+            update_geoip(&mut app.geoip, TuiEvent::Finished(Some(error.to_string())));
+            return;
         }
-        app.geoip = state;
-    } else {
-        app.geoip.status = "Ready".to_string();
+    };
+    app.geoip = geoip_state(lookup.targets);
+    for error in lookup.errors {
+        app.geoip.notifications.error(error);
+    }
+    if let Some(selection) = app.geoip_selection.take() {
+        apply_geoip_selection(&mut app.geoip, selection);
     }
 }
 
@@ -1048,152 +1223,137 @@ fn notify_error(app: &mut PingGeoIpApp, error: anyhow::Error) {
     }
 }
 
-async fn request_ping(app: &mut PingGeoIpApp, launcher: &crate::session::PingLauncher) {
-    let selection = Selection {
-        selected: app.geoip.selected,
-        show_all: app.geoip.show_all,
-    };
+async fn request_ping(
+    app: &mut PingGeoIpApp,
+    launcher: &crate::session::PingLauncher,
+) -> Result<Option<bool>> {
+    let selection = app.selection();
     match launcher.authorization_needed().await {
         Ok(Some(reason)) => {
             app.ping_selection = Some(selection);
             app.prompt = Some(reason);
         }
-        Ok(None) => match launcher.spawn() {
-            Ok(session) => start_ping(app, session, Some(selection)),
-            Err(error) => notify_error(app, error),
-        },
+        Ok(None) => return start_requested_ping(app, launcher, Some(selection)).await,
         Err(error) => notify_error(app, error),
     }
+    Ok(None)
+}
+
+async fn start_requested_ping(
+    app: &mut PingGeoIpApp,
+    launcher: &crate::session::PingLauncher,
+    selection: Option<Selection>,
+) -> Result<Option<bool>> {
+    if launcher.cli().quiet {
+        app.geoip_loader = Default::default();
+        restore_terminal();
+        return launcher.run_text().await.map(Some);
+    }
+    match launcher.spawn() {
+        Ok(session) => start_ping(app, session, selection),
+        Err(error) => notify_error(app, error),
+    }
+    Ok(None)
 }
 
 async fn authorize_and_start(
     app: &mut PingGeoIpApp,
     launcher: &crate::session::PingLauncher,
     terminal: &mut TuiTerminal,
-    _reason: &str,
-) -> Result<()> {
+) -> Result<Option<bool>> {
+    let selection = app.ping_selection.take();
+    let row = selection
+        .filter(|value| !value.show_all)
+        .map(|value| value.selected);
     restore_terminal();
-    let authorized = launcher.authorize().await;
-    resume_terminal().context("resume terminal UI")?;
+    let authorized = launcher.authorize(row).await;
+    TerminalGuard::resume().context("resume terminal UI")?;
     terminal.clear().context("clear terminal UI")?;
     match authorized {
-        Ok(()) => match launcher.authorization_needed().await {
-            Ok(None) => match launcher.spawn() {
-                Ok(session) => {
-                    let selection = app.ping_selection.take();
-                    start_ping(app, session, selection);
-                }
-                Err(error) => {
-                    app.ping_selection = None;
-                    notify_error(app, error);
-                }
-            },
-            Ok(Some(_)) => {
-                app.ping_selection = None;
-                notify_error(
-                    app,
-                    anyhow::anyhow!("Privileges were granted; restart pingx to apply them."),
-                );
-            }
-            Err(error) => {
-                app.ping_selection = None;
-                notify_error(app, error);
-            }
-        },
-        Err(error) => {
-            app.ping_selection = None;
-            notify_error(app, error);
-        }
+        Ok(()) => return start_requested_ping(app, launcher, selection).await,
+        Err(error) => notify_error(app, error),
     }
-    Ok(())
+    Ok(None)
 }
 
 fn start_ping(app: &mut PingGeoIpApp, session: PingSession, selection: Option<Selection>) {
     app.session = Some(session);
-    app.session_done = false;
+    app.session_error = None;
     app.mode = AppMode::Ping;
     app.ping = PingState::default();
     app.ping_selection = selection;
     app.geoip = GeoIpState::default();
-    app.geoip_loader = None;
+    app.geoip_loader = Default::default();
     app.geoip_selection = None;
     app.prompt = None;
 }
 
-fn switch_to_geoip(app: &mut PingGeoIpApp, launcher: &crate::session::PingLauncher) {
-    let database_available = crate::geoip::GeoIpManager::new()
-        .ok()
-        .is_some_and(|manager| manager.has_databases());
-    if !database_available {
+async fn switch_to_geoip(app: &mut PingGeoIpApp, launcher: &crate::session::PingLauncher) {
+    let manager = match crate::geoip::GeoIpManager::new() {
+        Ok(manager) => manager,
+        Err(error) => return notify_error(app, error),
+    };
+    if !manager.has_databases() {
         app.ping
             .notifications
             .error("GeoIP database is unavailable; run `pingx --fetch-geo` before switching.");
         return;
     }
-    let selection = Selection {
-        selected: app.ping.selected,
-        show_all: app.ping.show_all,
-    };
-    if let Some(session) = app.session.take() {
-        session.task.abort();
-    }
-    app.session_done = false;
-    app.ping = PingState::default();
+    let selection = app.selection();
+    app.stop_ping().await;
+    app.ping_selection = None;
     app.geoip = GeoIpState {
         status: "Resolving".to_string(),
         ..Default::default()
     };
     app.geoip_selection = Some(selection);
     app.mode = AppMode::GeoIp;
-    let (sender, receiver) = mpsc::channel(1);
-    app.geoip_loader = Some(receiver);
     let hosts = geoip_hosts(launcher.cli());
-    tokio::spawn(async move {
-        let targets = resolve_geoip_targets(hosts).await;
-        let _ = sender.send(targets).await;
-    });
+    app.geoip_loader
+        .spawn(resolve_geoip_targets(manager, hosts));
 }
 
-fn geoip_hosts(cli: &crate::cli::Cli) -> Vec<String> {
+pub(crate) fn geoip_hosts(cli: &crate::cli::Cli) -> Vec<String> {
     cli.targets
         .iter()
         .filter_map(|target| {
-            crate::probe::TargetSpec::parse(target, crate::probe::ProtocolMode::Auto, false)
-                .ok()
-                .map(|spec| spec.host)
+            let spec = cli.target_spec(target).ok()?;
+            match spec.protocol {
+                crate::cli::Protocol::Http(url) => crate::probe::url_host(&url),
+                _ => Some(spec.host),
+            }
         })
         .collect()
 }
 
-async fn resolve_geoip_targets(hosts: Vec<String>) -> Vec<TuiGeoIpTarget> {
-    let mut resolved = Vec::new();
+pub(crate) struct GeoLookup {
+    pub targets: Vec<TuiGeoIpTarget>,
+    pub errors: Vec<String>,
+}
+
+pub(crate) async fn resolve_geoip_targets(
+    manager: crate::geoip::GeoIpManager,
+    hosts: Vec<String>,
+) -> GeoLookup {
+    let mut targets = Vec::new();
+    let mut errors = Vec::new();
     for host in hosts {
-        let Ok(addresses) = crate::utils::resolve_host(&host, crate::utils::IpVersion::Any).await
-        else {
-            continue;
-        };
-        for address in addresses {
-            resolved.push((host.clone(), address));
+        match crate::utils::resolve_host(&host, crate::utils::IpVersion::Any).await {
+            Ok(addresses) => targets.extend(addresses.into_iter().filter_map(|address| {
+                let record = manager.lookup(address)?;
+                Some(TuiGeoIpTarget::from_record(
+                    crate::utils::target_label(&host, address),
+                    record,
+                    manager.country_code(address),
+                    manager
+                        .lookup_coordinates(address)
+                        .map(TuiGeoCoordinates::from_lookup),
+                ))
+            })),
+            Err(error) => errors.push(format!("pingx: Failed to resolve {host}: {error}")),
         }
     }
-    let Ok(manager) = crate::geoip::GeoIpManager::new() else {
-        return Vec::new();
-    };
-    resolved
-        .into_iter()
-        .filter_map(|(host, address)| {
-            let record = manager.lookup(address)?;
-            let coordinates = manager
-                .lookup_coordinates(address)
-                .map(TuiGeoCoordinates::from_lookup);
-            Some(TuiGeoIpTarget::from_record(
-                crate::utils::target_label(&host, address),
-                record,
-                manager.country_code(address),
-                coordinates,
-            ))
-        })
-        .collect()
+    GeoLookup { targets, errors }
 }
 
 fn update_ping(state: &mut PingState, event: TuiEvent) {
@@ -1575,39 +1735,15 @@ where
                     apply(state, TuiEvent::Tick);
                 }
                 while event::poll(Duration::ZERO).context("poll terminal input")? {
-                    match event::read().context("read terminal input")? {
-                        Event::Key(key) if key.kind == KeyEventKind::Press => {
-                            if is_exit_key(key) {
-                                if complete { break 'ui; }
-                                let _ = cancel.send(true);
-                                close_when_complete = true;
-                            } else {
-                                match key.code {
-                                    KeyCode::Char('a') => apply(state, TuiEvent::ToggleAll),
-                                    KeyCode::Char('s') => apply(state, TuiEvent::ToggleSort),
-                                    KeyCode::Left => apply(state, TuiEvent::Navigate(-1)),
-                                    KeyCode::Right => apply(state, TuiEvent::Navigate(1)),
-                                    KeyCode::Up => apply(state, TuiEvent::Navigate(-1)),
-                                    KeyCode::Down => apply(state, TuiEvent::Navigate(1)),
-                                    _ => {}
-                                }
-                            }
-                        }
-                        Event::Mouse(mouse)
-                            if mouse.kind == MouseEventKind::Down(MouseButton::Left) =>
-                        {
-                            let size = terminal.size().context("read terminal size")?;
-                            apply(
-                                state,
-                                TuiEvent::Mouse {
-                                    column: mouse.column,
-                                    row: mouse.row,
-                                    width: size.width,
-                                    height: size.height,
-                                },
-                            );
-                        }
-                        _ => {}
+                    let input = event::read().context("read terminal input")?;
+                    if matches!(input, Event::Key(key) if key.kind == KeyEventKind::Press && is_exit_key(key)) {
+                        if complete { break 'ui; }
+                        let _ = cancel.send(true);
+                        close_when_complete = true;
+                        break;
+                    }
+                    if let Some(event) = common_input(terminal, &input)? {
+                        apply(state, event);
                     }
                 }
                 terminal
