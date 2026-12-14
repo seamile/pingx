@@ -184,6 +184,11 @@ pub(super) fn hit_test_target(
     state.display_order.get(order_index).copied()
 }
 
+pub(super) fn contains_targets(area: Rect, column: u16, row: u16) -> bool {
+    let targets = ping_layout(area).targets;
+    targets.contains((column, row).into())
+}
+
 fn window(state: &PingState) -> (u64, u64) {
     let latest = if state.show_all {
         state.latest.iter().copied().max().unwrap_or(0)
@@ -967,6 +972,57 @@ mod tests {
         );
         assert_eq!(state.selected, 1);
         assert!(!state.show_all);
+    }
+
+    #[test]
+    fn wheel_navigates_only_while_over_the_targets_panel() {
+        let mut state = state();
+        let area = Rect::new(0, 0, 120, 30);
+        let targets = ping_layout(area).targets;
+        update_ping(
+            &mut state,
+            TuiEvent::Scroll {
+                column: targets.x + 1,
+                row: targets.y,
+                width: area.width,
+                height: area.height,
+                delta: 1,
+            },
+        );
+        assert_eq!((state.selected, state.show_all), (0, false));
+        update_ping(
+            &mut state,
+            TuiEvent::Scroll {
+                column: targets.x + 1,
+                row: targets.y,
+                width: area.width,
+                height: area.height,
+                delta: 1,
+            },
+        );
+        assert_eq!(state.selected, 1);
+        update_ping(
+            &mut state,
+            TuiEvent::Scroll {
+                column: targets.x + 1,
+                row: targets.y,
+                width: area.width,
+                height: area.height,
+                delta: 1,
+            },
+        );
+        assert_eq!(state.selected, 1);
+        update_ping(
+            &mut state,
+            TuiEvent::Scroll {
+                column: targets.x.saturating_sub(1),
+                row: targets.y,
+                width: area.width,
+                height: area.height,
+                delta: -1,
+            },
+        );
+        assert_eq!(state.selected, 1);
     }
 
     #[test]

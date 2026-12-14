@@ -651,9 +651,9 @@ mod platform {
             None
         };
 
-        loop {
+        let mut changed = false;
+        let final_snapshot_at = loop {
             let now = Instant::now();
-            let mut changed = false;
             let stop_hop = stop_hops.keys().next().copied();
             while can_send(
                 next_ttl,
@@ -702,6 +702,7 @@ mod platform {
                 changed = true;
             }
 
+            let now = Instant::now();
             while let Ok(reply) = reply_rx.try_recv() {
                 process_reply(
                     &mut probes,
@@ -762,17 +763,16 @@ mod platform {
                 }
             }
 
-            if stop_hop.is_some() && pending_for_hop(&probes, stop_hop).is_none() {
-                break;
+            if stop_hop.is_some() && pending_for_hop(&probes, stop_hop, now).is_none() {
+                break now;
             }
             if stop_hop.is_none()
                 && next_ttl > u16::from(max_hops)
-                && active_probe_count(&probes, Instant::now()) == 0
+                && active_probe_count(&probes, now) == 0
             {
-                break;
+                break now;
             }
 
-            let now = Instant::now();
             for probe in probes.values_mut() {
                 if !is_probe_active(probe, now) {
                     probe.reservation.take();
@@ -784,7 +784,8 @@ mod platform {
             }
             last_active = active;
             if changed {
-                send_trace_update(updates, &probes, &geo, &mut geo_cache, target).await;
+                send_trace_update(updates, &probes, &geo, &mut geo_cache, target, now).await;
+                changed = false;
             }
             let wait = probes
                 .values()
@@ -803,12 +804,12 @@ mod platform {
                             &mut stop_hops,
                             &mut terminal_error,
                         );
-                        send_trace_update(updates, &probes, &geo, &mut geo_cache, target).await;
+                        changed = true;
                     }
                 }
                 _ = tokio::time::sleep(wait) => {}
             }
-        }
+        };
 
         let max_sent = probes
             .values()
@@ -816,7 +817,15 @@ mod platform {
             .map(|probe| probe.ttl)
             .max()
             .unwrap_or(0);
-        send_trace_update(updates, &probes, &geo, &mut geo_cache, target).await;
+        send_trace_update(
+            updates,
+            &probes,
+            &geo,
+            &mut geo_cache,
+            target,
+            final_snapshot_at,
+        )
+        .await;
         let fallback_target = if stop_hops.is_empty() && terminal_error.is_none() {
             collect_fallback_target(&probes, target)
         } else {
@@ -837,6 +846,7 @@ mod platform {
         geo: &Option<GeoIpManager>,
         geo_cache: &mut HashMap<IpAddr, TuiGeo>,
         target: IpAddr,
+        now: Instant,
     ) {
         let Some(updates) = updates else {
             return;
@@ -860,6 +870,12 @@ mod platform {
             .map(|probe| probe.ttl)
             .min();
         let sent_hops = terminal_hop.map_or(max_sent, |ttl| ttl.min(max_sent));
+        let settled_hops = probes
+            .values()
+            .filter(|probe| !probe.direct && is_probe_active(probe, now))
+            .map(|probe| probe.ttl.saturating_sub(1))
+            .min()
+            .map_or(sent_hops, |ttl| ttl.min(sent_hops));
         let reached = probes.values().any(|probe| {
             !probe.cancelled
                 && !probe.direct
@@ -894,6 +910,7 @@ mod platform {
             .send(crate::tui::TuiEvent::TraceUpdate {
                 hops,
                 sent_hops,
+                settled_hops: Some(settled_hops),
                 endpoint,
             })
             .await;
@@ -987,8 +1004,11 @@ mod platform {
         }
     }
 
-    fn pending_for_hop(probes: &HashMap<u16, Probe>, target_hop: Option<u8>) -> Option<()> {
-        let now = Instant::now();
+    fn pending_for_hop(
+        probes: &HashMap<u16, Probe>,
+        target_hop: Option<u8>,
+        now: Instant,
+    ) -> Option<()> {
         let hop = target_hop?;
         probes
             .values()
@@ -4286,6 +4306,7 @@ mod platform {
                 &None,
                 &mut geo_cache,
                 target,
+                now,
             )
             .await;
             let crate::tui::TuiEvent::TraceUpdate {
@@ -4307,6 +4328,7 @@ mod platform {
                 &None,
                 &mut geo_cache,
                 target,
+                now,
             )
             .await;
             let crate::tui::TuiEvent::TraceUpdate { endpoint, hops, .. } = rx.recv().await.unwrap()
@@ -4332,7 +4354,7 @@ mod platform {
                 direct: false,
                 reservation: None,
             };
-            let probes = HashMap::from([
+            let mut probes = HashMap::from([
                 (
                     1,
                     probe(
@@ -4345,22 +4367,35 @@ mod platform {
                 (2, probe(2, 13, None, true)),
                 (3, probe(3, 14, None, true)),
                 (4, probe(4, 15, None, true)),
+                (5, probe(5, 8, None, false)),
             ]);
             let (tx, mut rx) = mpsc::channel(4);
-            send_trace_update(Some(&tx), &probes, &None, &mut HashMap::new(), target).await;
+            send_trace_update(Some(&tx), &probes, &None, &mut HashMap::new(), target, now).await;
             let crate::tui::TuiEvent::TraceUpdate {
                 hops,
                 sent_hops,
+                settled_hops,
                 endpoint,
             } = rx.recv().await.unwrap()
             else {
                 panic!("missing update");
             };
             assert_eq!(sent_hops, 12);
+            assert_eq!(settled_hops, Some(7));
             assert_eq!(hops.len(), 12);
             assert_eq!(hops[11].nodes[0].ip, target.to_string());
             assert!(hops[11].nodes[0].destination);
             assert!(endpoint.is_none());
+
+            probes.get_mut(&5).unwrap().deadline = now;
+            send_trace_update(Some(&tx), &probes, &None, &mut HashMap::new(), target, now).await;
+            assert!(matches!(
+                rx.recv().await.unwrap(),
+                crate::tui::TuiEvent::TraceUpdate {
+                    settled_hops: Some(12),
+                    ..
+                }
+            ));
         }
 
         #[tokio::test]

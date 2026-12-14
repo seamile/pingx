@@ -254,8 +254,7 @@ fn local_target(state: &GeoIpState) -> Option<&TuiGeoIpTarget> {
 pub(super) fn hit_test(state: &GeoIpState, area: Rect, column: u16, row: u16) -> Option<usize> {
     let layout = geoip_layout(area);
     let targets = panel("Targets").inner(layout.targets);
-    if column >= targets.x && column < targets.right() && row >= targets.y && row < targets.bottom()
-    {
+    if targets.contains((column, row).into()) {
         let visible_height = usize::from(targets.height);
         if visible_height == 0 || state.targets.is_empty() {
             return None;
@@ -285,6 +284,11 @@ pub(super) fn hit_test(state: &GeoIpState, area: Rect, column: u16, row: u16) ->
             (marker_cell(view.longitude(longitude), latitude, view, map) == clicked)
                 .then_some(index)
         })
+}
+
+pub(super) fn contains_targets(area: Rect, column: u16, row: u16) -> bool {
+    let targets = geoip_layout(area).targets;
+    targets.contains((column, row).into())
 }
 
 #[cfg(test)]
@@ -453,6 +457,49 @@ mod tests {
         )]);
         update_geoip(&mut single, TuiEvent::ToggleAll);
         assert!(!single.show_all);
+    }
+
+    #[test]
+    fn wheel_navigates_only_while_over_the_targets_panel() {
+        let mut state = geoip_state(vec![
+            target("1.1.1.1", None, Some("AU"), Some((151.2, -33.9))),
+            target("8.8.8.8", None, Some("US"), Some((-122.1, 37.4))),
+        ]);
+        let area = Rect::new(0, 0, 120, 30);
+        let targets = geoip_layout(area).targets;
+        update_geoip(
+            &mut state,
+            TuiEvent::Scroll {
+                column: targets.x,
+                row: targets.y + 1,
+                width: area.width,
+                height: area.height,
+                delta: 1,
+            },
+        );
+        assert_eq!((state.selected, state.show_all), (0, false));
+        update_geoip(
+            &mut state,
+            TuiEvent::Scroll {
+                column: targets.x,
+                row: targets.y + 1,
+                width: area.width,
+                height: area.height,
+                delta: 1,
+            },
+        );
+        assert_eq!(state.selected, 1);
+        update_geoip(
+            &mut state,
+            TuiEvent::Scroll {
+                column: targets.x.saturating_sub(1),
+                row: targets.y + 1,
+                width: area.width,
+                height: area.height,
+                delta: -1,
+            },
+        );
+        assert_eq!(state.selected, 1);
     }
 
     #[test]

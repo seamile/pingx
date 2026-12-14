@@ -27,6 +27,14 @@ impl View {
     }
 }
 
+pub(super) fn unwrap_route(route: &mut [(f64, f64)]) {
+    for index in 1..route.len() {
+        let previous = route[index - 1].0;
+        let longitude = &mut route[index].0;
+        *longitude -= ((*longitude - previous + 180.0) / 360.0).floor() * 360.0;
+    }
+}
+
 pub(super) struct MapCache {
     view: View,
     buffer: Buffer,
@@ -34,6 +42,7 @@ pub(super) struct MapCache {
 
 pub(super) struct ViewCache {
     locations: Vec<(f64, f64, Option<String>)>,
+    pub(super) route: Vec<(f64, f64)>,
     size: Rect,
     cell_ratio_bits: u64,
     pub(super) view: View,
@@ -45,6 +54,26 @@ pub(super) fn cached_view(
     cell_ratio: f64,
     cache: &std::cell::RefCell<Option<ViewCache>>,
 ) -> View {
+    cached_view_with_route(locations, &[], size, cell_ratio, cache)
+}
+
+pub(super) fn cached_route_view(
+    route: &[(f64, f64)],
+    locations: &[(f64, f64, Option<&str>)],
+    size: Rect,
+    cell_ratio: f64,
+    cache: &std::cell::RefCell<Option<ViewCache>>,
+) -> View {
+    cached_view_with_route(locations, route, size, cell_ratio, cache)
+}
+
+fn cached_view_with_route(
+    locations: &[(f64, f64, Option<&str>)],
+    route: &[(f64, f64)],
+    size: Rect,
+    cell_ratio: f64,
+    cache: &std::cell::RefCell<Option<ViewCache>>,
+) -> View {
     let keys = locations
         .iter()
         .map(|(longitude, latitude, country)| (*longitude, *latitude, country.map(str::to_string)))
@@ -52,19 +81,63 @@ pub(super) fn cached_view(
     let mut cache = cache.borrow_mut();
     if let Some(cached) = cache.as_ref()
         && cached.locations == keys
+        && cached.route == route
         && cached.size == size
         && cached.cell_ratio_bits == cell_ratio.to_bits()
     {
         return cached.view;
     }
-    let view = view(locations, size, cell_ratio);
+    let view = if let Some(cached) = cache.as_ref()
+        && cached.size == size
+        && cached.cell_ratio_bits == cell_ratio.to_bits()
+        && !cached.route.is_empty()
+        && route.starts_with(&cached.route)
+        && shared_country(locations) == shared_country(&cached.locations)
+        && let Some(adjusted) = adjust_view(cached.view, route, locations)
+    {
+        adjusted
+    } else if route.is_empty() {
+        view(locations, size, cell_ratio)
+    } else {
+        route_view(route, locations, size, cell_ratio)
+    };
     *cache = Some(ViewCache {
         locations: keys,
+        route: route.to_vec(),
         size,
         cell_ratio_bits: cell_ratio.to_bits(),
         view,
     });
     view
+}
+
+fn shared_country<Code: AsRef<str>>(locations: &[(f64, f64, Option<Code>)]) -> Option<&str> {
+    let country = locations.first()?.2.as_ref()?.as_ref();
+    locations
+        .iter()
+        .all(|point| point.2.as_ref().map(AsRef::as_ref) == Some(country))
+        .then_some(country)
+}
+
+fn adjust_view(
+    current: View,
+    route: &[(f64, f64)],
+    locations: &[(f64, f64, Option<&str>)],
+) -> Option<View> {
+    let bounds = route_bounds(route, locations);
+    let shift = |axis: [f64; 2], needed: [f64; 2]| {
+        let left = needed[1] - axis[1];
+        let right = needed[0] - axis[0];
+        if left > right {
+            return None;
+        }
+        let offset = 0.0_f64.clamp(left, right);
+        Some([axis[0] + offset, axis[1] + offset])
+    };
+    Some(View {
+        x: shift(current.x, bounds.x)?,
+        y: shift(current.y, bounds.y)?,
+    })
 }
 
 pub(super) fn view(locations: &[(f64, f64, Option<&str>)], size: Rect, cell_ratio: f64) -> View {
@@ -78,11 +151,7 @@ pub(super) fn view(locations: &[(f64, f64, Option<&str>)], size: Rect, cell_rati
             cell_ratio,
         );
     }
-    let country = locations[0].2.filter(|country| {
-        locations
-            .iter()
-            .all(|location| location.2 == Some(*country))
-    });
+    let country = shared_country(locations);
     let points: Vec<(f64, f64)> = country
         .and_then(|code| countries().iter().find(|country| country.0 == code))
         .map(|country| {
@@ -131,14 +200,60 @@ pub(super) fn view(locations: &[(f64, f64, Option<&str>)], size: Rect, cell_rati
     )
 }
 
+fn route_view(
+    route: &[(f64, f64)],
+    locations: &[(f64, f64, Option<&str>)],
+    size: Rect,
+    cell_ratio: f64,
+) -> View {
+    let mut bounds = route_bounds(route, locations);
+    if shared_country(locations).is_some() {
+        let country = view(locations, size, cell_ratio);
+        let center = (country.x[0] + country.x[1]) / 2.0;
+        let offset = bounds.longitude(center) - center;
+        bounds.x[0] = bounds.x[0].min(country.x[0] + offset);
+        bounds.x[1] = bounds.x[1].max(country.x[1] + offset);
+        bounds.y[0] = bounds.y[0].min(country.y[0]);
+        bounds.y[1] = bounds.y[1].max(country.y[1]);
+    }
+    fit(bounds, size, cell_ratio)
+}
+
+fn route_bounds(route: &[(f64, f64)], locations: &[(f64, f64, Option<&str>)]) -> View {
+    let mut bounds = View {
+        x: [f64::INFINITY, f64::NEG_INFINITY],
+        y: [90.0, -90.0],
+    };
+    let include = |bounds: &mut View, longitude: f64, latitude: f64| {
+        bounds.x[0] = bounds.x[0].min(longitude);
+        bounds.x[1] = bounds.x[1].max(longitude);
+        bounds.y[0] = bounds.y[0].min(latitude);
+        bounds.y[1] = bounds.y[1].max(latitude);
+    };
+    for &(longitude, latitude) in route {
+        include(&mut bounds, longitude, latitude);
+    }
+    let main = bounds;
+    for &(longitude, latitude, _) in locations {
+        include(&mut bounds, main.longitude(longitude), latitude);
+    }
+    for axis in [&mut bounds.x, &mut bounds.y] {
+        let center = (axis[0] + axis[1]) / 2.0;
+        let half = (axis[1] - axis[0]).max(2.0) * 0.6;
+        *axis = [center - half, center + half];
+    }
+    bounds
+}
+
 fn fit(mut view: View, size: Rect, cell_ratio: f64) -> View {
     let ratio = f64::from(size.width.max(1)) / f64::from(size.height.max(1)) * cell_ratio;
     let center_x = (view.x[0] + view.x[1]) / 2.0;
     let center_y = (view.y[0] + view.y[1]) / 2.0;
     let mut width = view.x[1] - view.x[0];
+    let max_width = width.max(360.0);
     let mut height = view.y[1] - view.y[0];
     if width / height < ratio {
-        width = height * ratio;
+        width = (height * ratio).min(max_width);
     } else {
         height = width / ratio;
     }
@@ -176,14 +291,13 @@ pub(super) fn draw_base(
                             let x2 = x1 + (longitude - x1 + 180.0).rem_euclid(360.0) - 180.0;
                             let y1 = f64::from(pair[0][1]) / 100.0;
                             let y2 = f64::from(pair[1][1]) / 100.0;
-                            for shift in [-360.0, 0.0, 360.0] {
-                                if (x1 + shift).max(x2 + shift) < view.x[0]
-                                    || (x1 + shift).min(x2 + shift) > view.x[1]
-                                    || y1.max(y2) < view.y[0]
-                                    || y1.min(y2) > view.y[1]
-                                {
-                                    continue;
-                                }
+                            if y1.max(y2) < view.y[0] || y1.min(y2) > view.y[1] {
+                                continue;
+                            }
+                            let first_shift = ((view.x[0] - x1.max(x2)) / 360.0).ceil() as i32;
+                            let last_shift = ((view.x[1] - x1.min(x2)) / 360.0).floor() as i32;
+                            for copy in first_shift..=last_shift {
+                                let shift = f64::from(copy) * 360.0;
                                 context.draw(&Line {
                                     x1: x1 + shift,
                                     y1,
@@ -260,6 +374,77 @@ mod tests {
         let world = super::view(&[], Rect::new(0, 0, 120, 30), 0.5);
         assert_eq!(world.x[1] - world.x[0], 360.0);
         assert_eq!(world.y, [-90.0, 90.0]);
+    }
+
+    #[test]
+    fn route_view_unwraps_longitudes_in_connection_order() {
+        let locations = [
+            (115.0, 35.0, Some("CN")),
+            (10.0, 50.0, Some("DE")),
+            (-120.0, 40.0, Some("US")),
+        ];
+        let route = [(115.0, 35.0), (10.0, 50.0), (-120.0, 40.0)];
+        let view = route_view(&route, &locations, Rect::new(0, 0, 120, 30), 0.5);
+        let projected = route.map(|(longitude, latitude)| (view.longitude(longitude), latitude));
+        assert!(
+            projected
+                .iter()
+                .all(|(longitude, _)| { *longitude >= view.x[0] && *longitude <= view.x[1] })
+        );
+        assert!((projected[1].0 - projected[0].0).abs() < 180.0);
+        assert!((projected[2].0 - projected[1].0).abs() < 180.0);
+        assert!(view.x[1] - view.x[0] < 360.0);
+    }
+
+    #[test]
+    fn pacific_route_centers_on_its_unwrapped_path() {
+        let locations = [
+            (115.0, 35.0, Some("CN")),
+            (140.0, 35.0, Some("JP")),
+            (-120.0, 40.0, Some("US")),
+        ];
+        let mut route = [(115.0, 35.0), (140.0, 35.0), (-120.0, 40.0)];
+        unwrap_route(&mut route);
+        let view = route_view(&route, &locations, Rect::new(0, 0, 120, 30), 0.5);
+        assert!(((view.x[0] + view.x[1]) / 2.0 - 177.5).abs() < 12.0);
+        assert!((view.longitude(-120.0) - view.longitude(140.0)).abs() < 120.0);
+    }
+
+    #[test]
+    fn route_across_the_date_line_stays_contiguous() {
+        let locations = [(-179.0, 30.0, None), (179.0, 32.0, None)];
+        let mut route = [(-179.0, 30.0), (179.0, 32.0)];
+        unwrap_route(&mut route);
+        let view = route_view(&route, &locations, Rect::new(0, 0, 100, 30), 0.5);
+        assert!(((view.x[0] + view.x[1]) / 2.0 + 180.0).abs() < 3.0);
+        assert!((view.longitude(-179.0) - view.longitude(179.0)).abs() < 3.0);
+    }
+
+    #[test]
+    fn multi_wrap_route_is_projected_sequentially() {
+        let locations = [
+            (0.0, 0.0, None),
+            (170.0, 10.0, None),
+            (-20.0, 20.0, None),
+            (150.0, 30.0, None),
+            (-40.0, 40.0, None),
+        ];
+        let mut projected = [
+            (0.0, 0.0),
+            (170.0, 10.0),
+            (-20.0, 20.0),
+            (150.0, 30.0),
+            (-40.0, 40.0),
+        ];
+        unwrap_route(&mut projected);
+        let view = route_view(&projected, &locations, Rect::new(0, 0, 120, 30), 0.5);
+        assert!(projected.windows(2).all(|pair| pair[1].0 - pair[0].0 > 0.0));
+        assert!(projected.last().unwrap().0 - projected[0].0 > 360.0);
+        assert!(
+            projected
+                .iter()
+                .all(|(longitude, _)| *longitude >= view.x[0] && *longitude <= view.x[1])
+        );
     }
     #[test]
     fn cached_map_is_reused_and_invalidated_on_resize() {

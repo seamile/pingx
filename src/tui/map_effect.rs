@@ -100,12 +100,10 @@ pub(super) fn ripple_rings(
         }
         let (radius_x, radius_y) = ripple_radius(view, area, cell, progress);
         let color = fade_color(marker.color, 1.0 - progress);
-        for shift in [-360.0, 0.0, 360.0] {
-            ripples.push((
-                ripple_points(longitude + shift, latitude, radius_x, radius_y),
-                color,
-            ));
-        }
+        ripples.push((
+            ripple_points(longitude, latitude, radius_x, radius_y),
+            color,
+        ));
     }
     ripples
 }
@@ -195,7 +193,7 @@ mod tests {
                     area,
                     (1.0, 2.0),
                 );
-                let points = &rings[1].0;
+                let points = &rings[0].0;
                 let center_x =
                     points.iter().map(|point| point.0).sum::<f64>() / points.len() as f64;
                 let center_y =
@@ -227,7 +225,7 @@ mod tests {
             area,
             (1.0, 2.0),
         );
-        assert_eq!(rings.len(), 3);
+        assert_eq!(rings.len(), 1);
         assert!(
             rings
                 .iter()

@@ -893,6 +893,8 @@ pub enum TuiEvent {
     TraceUpdate {
         hops: Vec<TuiTraceHop>,
         sent_hops: u8,
+        #[serde(default)]
+        settled_hops: Option<u8>,
         endpoint: Option<TuiTraceNode>,
     },
     #[serde(skip)]
@@ -903,6 +905,14 @@ pub enum TuiEvent {
         row: u16,
         width: u16,
         height: u16,
+    },
+    #[serde(skip)]
+    Scroll {
+        column: u16,
+        row: u16,
+        width: u16,
+        height: u16,
+        delta: i8,
     },
     #[serde(skip)]
     ToggleAll,
@@ -1023,6 +1033,22 @@ struct PingState {
     notifications: Notifications,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum TraceFlowPhase {
+    #[default]
+    Probing,
+    Drawing {
+        from: usize,
+        to: usize,
+        started_at: Instant,
+        duration: Duration,
+    },
+    Waiting,
+    Flowing {
+        started_at: Instant,
+    },
+}
+
 #[derive(Default)]
 struct TraceState {
     target: String,
@@ -1035,8 +1061,9 @@ struct TraceState {
     pulse: bool,
     ripple_selected: Option<(Option<u8>, String)>,
     ripple_started_at: Option<Instant>,
-    flow_route: Vec<(f64, f64)>,
-    flow_started_at: Option<Instant>,
+    flow_phase: TraceFlowPhase,
+    probe_finished: bool,
+    settled_hops: Option<u8>,
     hops: Vec<TuiTraceHop>,
     endpoint: Option<TuiTraceNode>,
     map_cache: std::cell::RefCell<Option<map::MapCache>>,
@@ -1484,15 +1511,32 @@ fn common_input(terminal: &TuiTerminal, event: &Event) -> Result<Option<TuiEvent
             KeyCode::Right | KeyCode::Down => Some(TuiEvent::Navigate(1)),
             _ => None,
         },
-        Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
-            let size = terminal.size().context("read terminal size")?;
-            Some(TuiEvent::Mouse {
-                column: mouse.column,
-                row: mouse.row,
-                width: size.width,
-                height: size.height,
-            })
-        }
+        Event::Mouse(mouse) => match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let size = terminal.size().context("read terminal size")?;
+                Some(TuiEvent::Mouse {
+                    column: mouse.column,
+                    row: mouse.row,
+                    width: size.width,
+                    height: size.height,
+                })
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let size = terminal.size().context("read terminal size")?;
+                Some(TuiEvent::Scroll {
+                    column: mouse.column,
+                    row: mouse.row,
+                    width: size.width,
+                    height: size.height,
+                    delta: if mouse.kind == MouseEventKind::ScrollUp {
+                        -1
+                    } else {
+                        1
+                    },
+                })
+            }
+            _ => None,
+        },
         _ => None,
     })
 }
@@ -1574,6 +1618,7 @@ async fn run_app_loop(terminal: &mut TuiTerminal, app: &mut PingGeoIpApp) -> Res
                     }
                 }
             }
+            advance_trace_animation(&mut app.trace, Instant::now());
             terminal
                 .draw(|frame| draw_app(frame, app))
                 .context("draw terminal UI")?;
@@ -2198,6 +2243,18 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
                 state.show_all = false;
             }
         }
+        TuiEvent::Scroll {
+            column,
+            row,
+            width,
+            height,
+            delta,
+        } if width >= MIN_TERMINAL_WIDTH
+            && height >= MIN_TERMINAL_HEIGHT
+            && ping::contains_targets(Rect::new(0, 0, width, height), column, row) =>
+        {
+            update_ping(state, TuiEvent::Navigate(delta));
+        }
         TuiEvent::Navigate(delta) => {
             if state.addresses.is_empty() {
                 return;
@@ -2293,18 +2350,26 @@ fn update_trace(state: &mut TraceState, event: TuiEvent) {
             state.selected = 0;
             state.ripple_selected = None;
             state.ripple_started_at = None;
-            state.flow_route.clear();
-            state.flow_started_at = None;
+            state.flow_phase = TraceFlowPhase::Probing;
+            state.probe_finished = false;
+            state.settled_hops = None;
+            state.hops.clear();
+            state.endpoint = None;
+            state.map_view_cache.get_mut().take();
         }
         TuiEvent::TraceUpdate {
-            hops,
+            mut hops,
             sent_hops,
+            settled_hops,
             endpoint,
         } => {
             let selected_identity =
                 trace::selected_identity(state).map(|(ttl, ip)| (ttl, ip.to_string()));
+            let previous = trace::animated_route(state);
+            hops.sort_by_key(|hop| hop.ttl);
             state.hops = hops;
             state.sent_hops = sent_hops;
+            state.settled_hops = settled_hops;
             state.endpoint = endpoint;
             let node_count = trace::row_count(state);
             let fallback = state.selected.min(node_count.saturating_sub(1));
@@ -2315,7 +2380,7 @@ fn update_trace(state: &mut TraceState, event: TuiEvent) {
                 })
                 .unwrap_or(fallback);
             refresh_trace_ripple(state);
-            refresh_trace_flow(state);
+            update_trace_animation(state, &previous);
         }
         TuiEvent::Mouse {
             column,
@@ -2328,6 +2393,18 @@ fn update_trace(state: &mut TraceState, event: TuiEvent) {
                 state.selected = selected;
                 refresh_trace_ripple(state);
             }
+        }
+        TuiEvent::Scroll {
+            column,
+            row,
+            width,
+            height,
+            delta,
+        } if width >= MIN_TERMINAL_WIDTH
+            && height >= MIN_TERMINAL_HEIGHT
+            && trace::contains_hops(Rect::new(0, 0, width, height), column, row) =>
+        {
+            update_trace(state, TuiEvent::Navigate(delta));
         }
         TuiEvent::Navigate(delta) => {
             let node_count = trace::row_count(state);
@@ -2345,6 +2422,10 @@ fn update_trace(state: &mut TraceState, event: TuiEvent) {
             } else {
                 state.status = "Finished".to_string();
             }
+            let previous = trace::animated_route(state);
+            state.probe_finished = true;
+            state.map_view_cache.get_mut().take();
+            update_trace_animation(state, &previous);
         }
         TuiEvent::Error(error) => state.notifications.error(error),
         _ => {}
@@ -2365,6 +2446,18 @@ fn update_geoip(state: &mut GeoIpState, event: TuiEvent) {
                 state.show_all = false;
                 refresh_geoip_ripple(state);
             }
+        }
+        TuiEvent::Scroll {
+            column,
+            row,
+            width,
+            height,
+            delta,
+        } if width >= MIN_TERMINAL_WIDTH
+            && height >= MIN_TERMINAL_HEIGHT
+            && geoip::contains_targets(Rect::new(0, 0, width, height), column, row) =>
+        {
+            update_geoip(state, TuiEvent::Navigate(delta));
         }
         TuiEvent::Navigate(delta) => {
             if state.targets.is_empty() {
@@ -2422,16 +2515,67 @@ fn refresh_trace_ripple(state: &mut TraceState) {
     }
 }
 
-fn refresh_trace_flow(state: &mut TraceState) {
-    let route = trace::trace_route(state);
-    if state.flow_route == route {
+fn update_trace_animation(state: &mut TraceState, previous: &[(f64, f64)]) {
+    let route = trace::animated_route(state);
+    if route == previous
+        && !(state.probe_finished && matches!(state.flow_phase, TraceFlowPhase::Waiting))
+    {
         return;
     }
-    let appended = state.flow_route.len() >= 2
-        && route.len() > state.flow_route.len()
-        && route.starts_with(&state.flow_route);
-    state.flow_route = route;
-    if !appended || state.flow_started_at.is_none() {
-        state.flow_started_at = (state.flow_route.len() >= 2).then(Instant::now);
+    let shared = previous
+        .iter()
+        .zip(&route)
+        .take_while(|(before, after)| before == after)
+        .count();
+    let last_shared = shared.saturating_sub(1);
+    let from = match state.flow_phase {
+        TraceFlowPhase::Probing => 0,
+        TraceFlowPhase::Drawing { to, .. } if to < shared => return,
+        TraceFlowPhase::Drawing { from, .. } => from.min(last_shared),
+        TraceFlowPhase::Waiting | TraceFlowPhase::Flowing { .. } => last_shared,
+    };
+    state.flow_phase = next_trace_phase(&route, from, Instant::now(), state.probe_finished);
+}
+
+fn next_trace_phase(
+    route: &[(f64, f64)],
+    from: usize,
+    started_at: Instant,
+    finished: bool,
+) -> TraceFlowPhase {
+    if !route.windows(2).any(|pair| pair[0] != pair[1]) {
+        return TraceFlowPhase::Probing;
+    }
+    if route[from..].windows(2).any(|pair| pair[0] != pair[1]) {
+        let duration = trace::drawing_duration(&route[from..]);
+        return TraceFlowPhase::Drawing {
+            from,
+            to: route.len() - 1,
+            started_at,
+            duration,
+        };
+    }
+    if finished {
+        TraceFlowPhase::Flowing { started_at }
+    } else {
+        TraceFlowPhase::Waiting
+    }
+}
+
+fn advance_trace_animation(state: &mut TraceState, now: Instant) {
+    if let TraceFlowPhase::Drawing {
+        to,
+        started_at,
+        duration,
+        ..
+    } = state.flow_phase
+        && now >= started_at + duration
+    {
+        state.flow_phase = next_trace_phase(
+            &trace::animated_route(state),
+            to,
+            started_at + duration,
+            state.probe_finished,
+        );
     }
 }
