@@ -15,10 +15,24 @@ pub(crate) fn validate_trace_target(cli: &Cli, target: std::net::IpAddr) -> Resu
 enum TraceOutput {
     Human,
     JsonFile,
+    #[cfg(target_os = "macos")]
     JsonStdout,
     Tui,
     #[cfg(target_os = "macos")]
     HelperData,
+}
+
+impl TraceOutput {
+    fn writes_json(self) -> bool {
+        match self {
+            Self::JsonFile => true,
+            #[cfg(target_os = "macos")]
+            Self::JsonStdout => true,
+            Self::Human | Self::Tui => false,
+            #[cfg(target_os = "macos")]
+            Self::HelperData => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -58,6 +72,7 @@ impl TraceSession {
         }
     }
 
+    #[cfg(target_os = "macos")]
     pub fn with_target_ip(mut self, target_ip: Option<std::net::IpAddr>) -> Self {
         self.target_ip = target_ip;
         self
@@ -505,10 +520,7 @@ mod platform {
                 payload_size,
                 max_hops,
                 timeout,
-                enable_direct_probe: !matches!(
-                    output,
-                    TraceOutput::JsonFile | TraceOutput::JsonStdout
-                ),
+                enable_direct_probe: !output.writes_json(),
             },
             &mut reply_rx,
             updates.as_ref(),
@@ -539,6 +551,7 @@ mod platform {
                 result.stop_hop,
                 result.terminal_error,
             )?,
+            #[cfg(target_os = "macos")]
             TraceOutput::JsonStdout => output_trace_json(
                 TraceOutput::JsonStdout,
                 &cli,
@@ -586,6 +599,7 @@ mod platform {
                 );
                 crate::session::write_json_file(&path, output.as_bytes())?;
             }
+            #[cfg(target_os = "macos")]
             TraceOutput::JsonStdout => println!("{output}"),
             TraceOutput::Human | TraceOutput::Tui => unreachable!(),
             #[cfg(target_os = "macos")]
