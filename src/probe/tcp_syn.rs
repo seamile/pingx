@@ -282,11 +282,11 @@ pub async fn probe_windows(
 fn reply_filter(local: IpAddr, target: IpAddr, source_port: u16, target_port: u16) -> String {
     if target.is_ipv4() {
         format!(
-            "(inbound or loopback) and (((ip and ip.SrcAddr == {target} and ip.DstAddr == {local} and tcp.SrcPort == {target_port} and tcp.DstPort == {source_port} and ((tcp.SYN and tcp.ACK) or (tcp.RST and tcp.ACK))) or (icmp and ip.DstAddr == {local} and (icmp.Type == {ICMP_DEST_UNREACH_V4} or icmp.Type == {ICMP_TIME_EXCEEDED_V4}))))"
+            "(inbound or loopback) and (((ip and ip.SrcAddr == {target} and ip.DstAddr == {local} and tcp.SrcPort == {target_port} and tcp.DstPort == {source_port} and ((tcp.Syn and tcp.Ack) or (tcp.Rst and tcp.Ack))) or (icmp and ip.DstAddr == {local} and (icmp.Type == {ICMP_DEST_UNREACH_V4} or icmp.Type == {ICMP_TIME_EXCEEDED_V4}))))"
         )
     } else {
         format!(
-            "(inbound or loopback) and (((ipv6 and ipv6.SrcAddr == {target} and ipv6.DstAddr == {local} and tcp.SrcPort == {target_port} and tcp.DstPort == {source_port} and ((tcp.SYN and tcp.ACK) or (tcp.RST and tcp.ACK))) or (icmpv6 and ipv6.DstAddr == {local} and (icmpv6.Type == {ICMP_DEST_UNREACH_V6} or icmpv6.Type == {ICMP_TIME_EXCEEDED_V6}))))"
+            "(inbound or loopback) and (((ipv6 and ipv6.SrcAddr == {target} and ipv6.DstAddr == {local} and tcp.SrcPort == {target_port} and tcp.DstPort == {source_port} and ((tcp.Syn and tcp.Ack) or (tcp.Rst and tcp.Ack))) or (icmpv6 and ipv6.DstAddr == {local} and (icmpv6.Type == {ICMP_DEST_UNREACH_V6} or icmpv6.Type == {ICMP_TIME_EXCEEDED_V6}))))"
         )
     }
 }
@@ -929,8 +929,24 @@ mod tests {
         );
         assert!(filter.contains("tcp.SrcPort == 443"));
         assert!(filter.contains("tcp.DstPort == 40000"));
-        assert!(filter.contains("tcp.SYN and tcp.ACK"));
+        assert!(filter.contains("tcp.Syn and tcp.Ack"));
+        assert!(filter.contains("tcp.Rst and tcp.Ack"));
         assert!(filter.contains("icmp.Type == 3"));
+        assert!(!filter.contains("tcp.SYN"));
+        assert!(!filter.contains("tcp.ACK"));
+        assert!(!filter.contains("tcp.RST"));
+
+        let filter = reply_filter(
+            "2001:db8::10".parse().unwrap(),
+            "2001:db8::20".parse().unwrap(),
+            40000,
+            443,
+        );
+        assert!(filter.contains("tcp.Syn and tcp.Ack"));
+        assert!(filter.contains("tcp.Rst and tcp.Ack"));
+        assert!(!filter.contains("tcp.SYN"));
+        assert!(!filter.contains("tcp.ACK"));
+        assert!(!filter.contains("tcp.RST"));
     }
 
     #[cfg(target_os = "macos")]

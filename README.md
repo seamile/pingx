@@ -255,7 +255,7 @@ Traceroute JSON contains `target_name`, the resolved IP in `target`, `max_hops`,
 
 ### Exit Status
 
-- `0`: PingX ran to completion. Timeouts, full packet loss, closed ports, and HTTP 4xx/5xx responses all end with `0`, so use the statistics or JSON fields to judge the target. GeoIP lookup prints resolve errors and still exits `0`.
+- `0`: PingX ran to completion, including leaving the TUI with Q or Esc. Timeouts, full packet loss, closed ports, and HTTP 4xx/5xx responses all end with `0`, so use the statistics or JSON fields to judge the target. GeoIP lookup prints resolve errors and still exits `0`.
 - `1`: the run could not start or finish, such as missing privileges, a helper or WinDivert failure, an unusable `-I` interface, a lone target whose name cannot be resolved, a probe session error, a JSON file that cannot be written, GeoIP database setup failure, or a traceroute that did not reach the target. When several targets are given, an unusable one prints an error and is skipped.
 - `2`: the command line is invalid. Unknown, conflicting, or unparsable options are rejected by the parser, and `-R` requires exactly one target.
 
@@ -517,6 +517,6 @@ pingx -R example.com -o json
 
 ### 退出码
 
-- `0`：正常跑完。超时、全部丢包、端口关闭和 HTTP 4xx/5xx 都返回 `0`，目标好坏请看统计或 JSON 字段。GeoIP 查询遇到解析失败时打印错误后仍返回 `0`。
+- `0`：正常跑完，包括在 TUI 中按 Q 或 ESC 退出。超时、全部丢包、端口关闭和 HTTP 4xx/5xx 都返回 `0`，目标好坏请看统计或 JSON 字段。GeoIP 查询遇到解析失败时打印错误后仍返回 `0`。
 - `1`：无法开始或无法正常结束，例如缺少权限、helper 或 WinDivert 失败、`-I` 网卡不可用、唯一目标解析失败、探测会话出错、JSON 文件写入失败、GeoIP 数据库准备失败，或路由追踪未到达目标。多目标时，不可用的目标打印错误后跳过。
 - `2`：命令行不合法。未知、冲突或无法解析的选项会被解析器拒绝，`-R` 要求恰好一个目标。

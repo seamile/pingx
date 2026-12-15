@@ -1864,7 +1864,7 @@ mod platform {
         let filter = if target.is_ipv6() {
             let tcp = (protocol == TraceProtocol::Tcp).then(|| {
                 format!(
-                    " or (tcp and ipv6.SrcAddr == {target} and ipv6.DstAddr == {local} and tcp.SrcPort == {trace_port} and tcp.DstPort != 0 and ((tcp.SYN and tcp.ACK) or (tcp.RST and tcp.ACK)))"
+                    " or (tcp and ipv6.SrcAddr == {target} and ipv6.DstAddr == {local} and tcp.SrcPort == {trace_port} and tcp.DstPort != 0 and ((tcp.Syn and tcp.Ack) or (tcp.Rst and tcp.Ack)))"
                 )
             });
             format!(
@@ -1874,7 +1874,7 @@ mod platform {
         } else {
             let tcp = (protocol == TraceProtocol::Tcp).then(|| {
                 format!(
-                    " or (tcp and ip.SrcAddr == {target} and ip.DstAddr == {local} and tcp.SrcPort == {trace_port} and tcp.DstPort != 0 and ((tcp.SYN and tcp.ACK) or (tcp.RST and tcp.ACK)))"
+                    " or (tcp and ip.SrcAddr == {target} and ip.DstAddr == {local} and tcp.SrcPort == {trace_port} and tcp.DstPort != 0 and ((tcp.Syn and tcp.Ack) or (tcp.Rst and tcp.Ack)))"
                 )
             });
             format!(
@@ -3225,13 +3225,22 @@ mod platform {
             let socket =
                 Arc::new(TraceSocket::new(target, target, TraceProtocol::Udp, base_port).unwrap());
             let (tx, mut rx) = mpsc::channel(8);
-            let receiver = spawn_receiver(socket.clone(), target, TCP_SEED, None, None, tx);
+            let ident = trace_ident();
+            let receiver = spawn_receiver(
+                socket.clone(),
+                target,
+                Some(TCP_SEED),
+                None,
+                None,
+                ident,
+                tx,
+            );
             let result = run_probes(
                 socket.as_ref(),
                 ProbeRequest {
                     target,
                     local: target,
-                    ident: trace_ident(),
+                    ident,
                     tcp_seed: TCP_SEED,
                     protocol: TraceProtocol::Udp,
                     base_port,
@@ -3959,7 +3968,24 @@ mod platform {
             assert!(filter.contains("tcp.SrcPort == 443"));
             assert!(filter.contains("ip.DstAddr == 192.0.2.10"));
             assert!(filter.contains("tcp.DstPort != 0"));
-            assert!(filter.contains("tcp.SYN and tcp.ACK"));
+            assert!(filter.contains("tcp.Syn and tcp.Ack"));
+            assert!(filter.contains("tcp.Rst and tcp.Ack"));
+            assert!(!filter.contains("tcp.SYN"));
+            assert!(!filter.contains("tcp.ACK"));
+            assert!(!filter.contains("tcp.RST"));
+
+            let filter = trace_filter(
+                "2001:db8::10".parse().unwrap(),
+                "2001:db8::20".parse().unwrap(),
+                TraceProtocol::Tcp,
+                443,
+            )
+            .unwrap();
+            assert!(filter.contains("tcp.Syn and tcp.Ack"));
+            assert!(filter.contains("tcp.Rst and tcp.Ack"));
+            assert!(!filter.contains("tcp.SYN"));
+            assert!(!filter.contains("tcp.ACK"));
+            assert!(!filter.contains("tcp.RST"));
         }
 
         #[test]

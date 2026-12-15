@@ -125,7 +125,7 @@ fn probe_v4(target: Ipv4Addr, ttl: u32, size: usize, timeout: Duration) -> Resul
     let replies = unsafe {
         IcmpSendEcho(
             handle.0,
-            u32::from_be_bytes(target.octets()),
+            destination_address(target),
             request.as_ptr().cast(),
             request_size,
             &options,
@@ -146,7 +146,7 @@ fn probe_v4(target: Ipv4Addr, ttl: u32, size: usize, timeout: Duration) -> Resul
         }),
         status => Err(ip_status_failure(
             status,
-            (reply.Address != 0).then(|| Ipv4Addr::from(reply.Address).into()),
+            (reply.Address != 0).then(|| reply_address(reply.Address).into()),
         )),
     }
 }
@@ -310,6 +310,14 @@ fn socket_address(address: Ipv6Addr) -> SOCKADDR_IN6 {
     }
 }
 
+fn destination_address(address: Ipv4Addr) -> u32 {
+    u32::from_ne_bytes(address.octets())
+}
+
+fn reply_address(address: u32) -> Ipv4Addr {
+    Ipv4Addr::from(address.to_ne_bytes())
+}
+
 fn ipv6_reply_octets(address: [u16; 8]) -> [u8; 16] {
     let mut octets = [0u8; 16];
     for (index, word) in address.into_iter().enumerate() {
@@ -329,6 +337,21 @@ mod tests {
             u16::from_ne_bytes([expected[index * 2], expected[index * 2 + 1]])
         });
         assert_eq!(ipv6_reply_octets(words), expected);
+    }
+
+    #[test]
+    fn ipv4_ip_helper_addresses_preserve_network_byte_order() {
+        let address = Ipv4Addr::new(223, 5, 5, 5);
+        assert_eq!(
+            destination_address(address),
+            u32::from_ne_bytes(address.octets())
+        );
+        assert_eq!(reply_address(destination_address(address)), address);
+        #[cfg(target_endian = "little")]
+        {
+            assert_eq!(destination_address(Ipv4Addr::LOCALHOST), 0x0100_007f);
+            assert_eq!(reply_address(0x0100_007f), Ipv4Addr::LOCALHOST);
+        }
     }
 
     #[test]

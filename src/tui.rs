@@ -343,6 +343,12 @@ mod tests {
     }
 
     #[test]
+    fn normal_tui_exit_does_not_report_an_interrupt() {
+        assert!(!finish_tui_loop(None).unwrap());
+        assert!(finish_tui_loop(Some(anyhow::anyhow!("probe failed"))).is_err());
+    }
+
+    #[test]
     fn geo_coordinates_keep_longitude_and_latitude_in_their_own_fields() {
         let coordinates = TuiGeoCoordinates::from_lookup((-33.9, 151.2));
         assert_eq!(coordinates.latitude, -33.9);
@@ -1599,7 +1605,6 @@ async fn run_app_loop(terminal: &mut TuiTerminal, app: &mut PingGeoIpApp) -> Res
     let mut ticker = tokio::time::interval(frame_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pulse_at = Instant::now();
-    let mut cancelled = false;
     let mut quit = false;
     loop {
         ticker.tick().await;
@@ -1628,8 +1633,10 @@ async fn run_app_loop(terminal: &mut TuiTerminal, app: &mut PingGeoIpApp) -> Res
                     if app.prompt.is_some() {
                         match key.code {
                             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                                if let Some(cancelled) = authorize_and_start(app, terminal).await? {
-                                    return Ok(cancelled);
+                                if let Some(interrupted) =
+                                    authorize_and_start(app, terminal).await?
+                                {
+                                    return Ok(interrupted);
                                 }
                             }
                             KeyCode::Char('n')
@@ -1647,21 +1654,20 @@ async fn run_app_loop(terminal: &mut TuiTerminal, app: &mut PingGeoIpApp) -> Res
                         quit = true;
                         if let Some(session) = app.session.as_ref() {
                             let _ = session.cancel.send(true);
-                            cancelled = true;
                         }
                         break;
                     }
                     match key.code {
                         KeyCode::Char('p') if app.mode != AppMode::Ping => {
-                            if let Some(cancelled) = request_ping(app).await? {
-                                return Ok(cancelled);
+                            if let Some(interrupted) = request_ping(app).await? {
+                                return Ok(interrupted);
                             }
                         }
                         KeyCode::Char('r')
                             if matches!(app.mode, AppMode::Ping | AppMode::GeoIp) =>
                         {
-                            if let Some(cancelled) = request_trace(app).await? {
-                                return Ok(cancelled);
+                            if let Some(interrupted) = request_trace(app).await? {
+                                return Ok(interrupted);
                             }
                         }
                         KeyCode::Char('g') if app.mode != AppMode::GeoIp => {
@@ -1683,7 +1689,11 @@ async fn run_app_loop(terminal: &mut TuiTerminal, app: &mut PingGeoIpApp) -> Res
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         }
     }
-    app.session_error.take().map_or(Ok(cancelled), Err)
+    finish_tui_loop(app.session_error.take())
+}
+
+fn finish_tui_loop(session_error: Option<anyhow::Error>) -> Result<bool> {
+    session_error.map_or(Ok(false), Err)
 }
 
 fn apply_event(app: &mut PingGeoIpApp, event: TuiEvent) {
