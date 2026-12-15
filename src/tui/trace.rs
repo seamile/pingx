@@ -764,18 +764,19 @@ fn draw_hops(frame: &mut Frame, state: &TraceState, area: ratatui::layout::Rect)
     let block = panel(format!("Hops ({} / {})", state.sent_hops, state.max_hops));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let rows: Vec<(String, String, String)> = state
+    let rows: Vec<(Option<String>, String, String)> = state
         .hops
         .iter()
         .flat_map(|hop| {
             if hop.nodes.is_empty() {
-                vec![(hop.ttl.to_string(), "*".into(), "*".into())]
+                vec![(Some(hop.ttl.to_string()), "*".into(), "*".into())]
             } else {
                 hop.nodes
                     .iter()
-                    .map(|node| {
+                    .enumerate()
+                    .map(|(index, node)| {
                         (
-                            hop.ttl.to_string(),
+                            (index == 0).then(|| hop.ttl.to_string()),
                             node.ip.clone(),
                             format!("{:.3} ms", node.rtt_ms),
                         )
@@ -785,7 +786,7 @@ fn draw_hops(frame: &mut Frame, state: &TraceState, area: ratatui::layout::Rect)
         })
         .chain(state.endpoint.iter().map(|node| {
             (
-                "?".into(),
+                Some("?".into()),
                 node.ip.clone(),
                 format!("{:.3} ms", node.rtt_ms),
             )
@@ -806,8 +807,8 @@ fn draw_hops(frame: &mut Frame, state: &TraceState, area: ratatui::layout::Rect)
         .saturating_sub(hop_width + rtt_width + if state.live { 2 } else { 4 });
     let items = rows.iter().map(|(hop, ip, rtt)| {
         let mut cells = vec![
-            Cell::from(Line::from(hop.as_str()).alignment(Alignment::Right)),
-            Cell::from(truncate(ip, ip_width)),
+            Cell::from(Line::from(hop.as_deref().unwrap_or_default()).alignment(Alignment::Right)),
+            Cell::from(Line::from(truncate(ip, ip_width)).alignment(Alignment::Left)),
         ];
         if !state.live {
             cells.push(Cell::from(
@@ -818,7 +819,7 @@ fn draw_hops(frame: &mut Frame, state: &TraceState, area: ratatui::layout::Rect)
     });
     let mut header = vec![
         Cell::from(Line::from("Hop").alignment(Alignment::Right)),
-        Cell::from("IP"),
+        Cell::from(Line::from("IP").alignment(Alignment::Left)),
     ];
     let mut widths = vec![Constraint::Length(hop_width), Constraint::Min(0)];
     if !state.live {
@@ -1659,6 +1660,53 @@ mod tests {
         assert!(!text.contains("TTL"));
         assert!(text.contains("2.700 ms"));
         assert!(text.contains("*"));
+    }
+
+    #[test]
+    fn multiple_nodes_show_hop_once_and_keep_ips_left_aligned() {
+        let state = TraceState {
+            hops: vec![
+                TuiTraceHop {
+                    ttl: 12,
+                    nodes: vec![
+                        node("1.1.1.1", 1.0, None, None, false),
+                        node("2.2.2.2", 2.0, None, None, false),
+                    ],
+                },
+                TuiTraceHop {
+                    ttl: 13,
+                    nodes: vec![
+                        node("2001:db8::1", 3.0, None, None, false),
+                        node("3.3.3.3", 4.0, None, None, false),
+                    ],
+                },
+            ],
+            ..Default::default()
+        };
+        let area = Rect::new(0, 0, 60, 12);
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| draw_hops(frame, &state, frame.area()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let inner = panel("").inner(area);
+        let line = |offset: u16| -> String {
+            (inner.x..inner.right())
+                .map(|x| buffer[(x, inner.y + offset)].symbol())
+                .collect()
+        };
+
+        assert!(line(0).starts_with("Hop  IP"));
+        let rows = [line(1), line(2), line(3), line(4)];
+        assert!(rows[0].starts_with(" 12  1.1.1.1"));
+        assert!(rows[1].starts_with("     2.2.2.2"));
+        assert!(rows[2].starts_with(" 13  2001:db8::1"));
+        assert!(rows[3].starts_with("     3.3.3.3"));
+        assert_eq!(rows[0].find("1.1.1.1"), Some(5));
+        assert_eq!(rows[1].find("2.2.2.2"), Some(5));
+        assert_eq!(rows[2].find("2001:db8::1"), Some(5));
+        assert_eq!(rows[3].find("3.3.3.3"), Some(5));
     }
 
     #[test]
