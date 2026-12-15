@@ -9,10 +9,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::canvas::{Canvas, Line as CanvasLine, Points};
 use ratatui::widgets::{Cell, Row, Table, TableState};
 
-const FLOW_ROWS_PER_SEC: f64 = 6.0;
+const FLOW_ROWS_PER_SEC: f64 = 12.0;
 const FLOW_SPAWN_INTERVAL_SECS: f64 = 1.0;
-const DRAW_MIN_SECS: f64 = 0.5;
-const DRAW_MAX_SECS: f64 = 1.0;
+const DRAW_MIN_SECS: f64 = 0.1;
+const DRAW_MAX_SECS: f64 = 0.3;
 const DRAW_DISTANCE_CAP_KM: f64 = 18_000.0;
 const EARTH_RADIUS_KM: f64 = 6_371.008_8;
 
@@ -49,14 +49,24 @@ fn trace_layout(area: Rect) -> TraceLayout {
         Constraint::Length(3),
     ])
     .split(area);
-    let body =
-        Layout::horizontal([Constraint::Min(0), Constraint::Percentage(30)]).split(sections[1]);
+    let body = Layout::horizontal([Constraint::Min(0), Constraint::Percentage(LIST_PANEL_WIDTH)])
+        .split(sections[1]);
     TraceLayout {
         header: sections[0],
         map: body[0],
         hops: body[1],
         footer: sections[2],
     }
+}
+
+fn trace_content(area: Rect, live: bool) -> (Rect, Option<Rect>) {
+    if !live {
+        return (area, None);
+    }
+    let stats_height = ping::STAT_PANEL_HEIGHT * ping::statistics_rows(area.width, false);
+    let content =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(stats_height)]).split(area);
+    (content[0], Some(content[1]))
 }
 
 pub(super) fn row_count(state: &TraceState) -> usize {
@@ -131,6 +141,29 @@ pub(super) fn selected_identity(state: &TraceState) -> Option<(Option<u8>, &str)
         .map(|node| (None, node.ip.as_str()))
 }
 
+pub(super) fn selected_row_ttl(state: &TraceState) -> Option<u8> {
+    let mut row = 0;
+    for hop in &state.hops {
+        let next_row = row + hop.nodes.len().max(1);
+        if (row..next_row).contains(&state.selected) {
+            return Some(hop.ttl);
+        }
+        row = next_row;
+    }
+    None
+}
+
+pub(super) fn row_for_ttl(state: &TraceState, ttl: u8) -> Option<usize> {
+    let mut row = 0;
+    for hop in &state.hops {
+        if hop.ttl == ttl {
+            return Some(row);
+        }
+        row += hop.nodes.len().max(1);
+    }
+    None
+}
+
 pub(super) fn row_for_identity(
     hops: &[TuiTraceHop],
     endpoint: Option<&TuiTraceNode>,
@@ -170,7 +203,24 @@ pub(super) fn draw_trace(frame: &mut Frame, state: &TraceState) {
         &state.status,
         None,
     );
-    draw_map(frame, state, layout.map);
+    let (map, statistics) = trace_content(layout.map, state.live);
+    draw_map(frame, state, map);
+    if let Some(area) = statistics {
+        let (stats, settled) = selected_row_ttl(state)
+            .and_then(|ttl| {
+                state
+                    .live_hops
+                    .get(&ttl)
+                    .map(|hop| (hop.stats, hop.settled))
+            })
+            .or_else(|| {
+                (state.endpoint.is_some() && state.selected == row_count(state).saturating_sub(1))
+                    .then_some(state.endpoint_stats)
+                    .flatten()
+            })
+            .unwrap_or_default();
+        ping::draw_statistics(frame, stats, settled, area, false);
+    }
     draw_hops(frame, state, layout.hops);
     draw_footer(
         frame,
@@ -252,8 +302,26 @@ fn draw_map_at(frame: &mut Frame, state: &TraceState, area: Rect, now: Instant) 
         .iter()
         .map(|&(longitude, latitude)| marker_display_position(longitude, latitude, view, inner))
         .collect();
+    let live_segments: Vec<_> = if state.live {
+        animated_edges(state)
+            .into_iter()
+            .zip(projected_route.windows(2))
+            .filter_map(|(edge, points)| {
+                let animation = state.edge_animations.get(&edge.key)?;
+                let elapsed = now.saturating_duration_since(animation.started_at);
+                let progress = eased_drawing_progress(
+                    elapsed.as_secs_f64() / animation.duration.as_secs_f64(),
+                );
+                let points = drawn_route(&points[..2], progress, view, inner, cell);
+                points.first().copied().zip(points.get(1).copied())
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let (displayed_route, flow_started_at) = match state.flow_phase {
         TraceFlowPhase::Probing => (Vec::new(), None),
+        TraceFlowPhase::LiveDrawing => (Vec::new(), None),
         TraceFlowPhase::Drawing {
             from,
             to,
@@ -272,8 +340,22 @@ fn draw_map_at(frame: &mut Frame, state: &TraceState, area: Rect, now: Instant) 
             ));
             (shown, None)
         }
-        TraceFlowPhase::Waiting => (projected_route.clone(), None),
-        TraceFlowPhase::Flowing { started_at } => (projected_route.clone(), Some(started_at)),
+        TraceFlowPhase::Waiting => (
+            if state.live {
+                Vec::new()
+            } else {
+                projected_route.clone()
+            },
+            None,
+        ),
+        TraceFlowPhase::Flowing { started_at } => (
+            if state.live {
+                Vec::new()
+            } else {
+                projected_route.clone()
+            },
+            Some(started_at),
+        ),
     };
     let moving_dashes = flow_dashes(&projected_route, flow_started_at, now, view, inner, cell);
     frame.render_widget(
@@ -281,6 +363,15 @@ fn draw_map_at(frame: &mut Frame, state: &TraceState, area: Rect, now: Instant) 
             .x_bounds(view.x)
             .y_bounds(view.y)
             .paint(move |context| {
+                for (from, to) in &live_segments {
+                    context.draw(&CanvasLine {
+                        x1: from.0,
+                        y1: from.1,
+                        x2: to.0,
+                        y2: to.1,
+                        color: ROUTE,
+                    });
+                }
                 for pair in displayed_route.windows(2) {
                     context.draw(&CanvasLine {
                         x1: pair[0].0,
@@ -501,7 +592,11 @@ pub(super) fn animated_route(state: &TraceState) -> Vec<(f64, f64)> {
 }
 
 fn animated_len(state: &TraceState, nodes: &[(u16, &TuiTraceNode)]) -> usize {
-    if state.probe_finished {
+    if state.probe_finished
+        || (state.live
+            && state.endpoint.is_some()
+            && state.settled_hops.is_some_and(|ttl| ttl >= state.sent_hops))
+    {
         return nodes.len();
     }
     state.settled_hops.map_or(0, |ttl| {
@@ -513,13 +608,23 @@ fn trace_route_nodes(state: &TraceState) -> Vec<(u16, &TuiTraceNode)> {
     let mut route = Vec::new();
     for hop in &state.hops {
         let destination = hop.nodes.iter().find(|node| node.destination);
-        let node = match destination {
-            Some(node) => Some(node),
-            None => hop
-                .nodes
-                .iter()
-                .filter(|node| node.latitude.is_some() && node.longitude.is_some())
-                .min_by(|a, b| a.rtt_ms.total_cmp(&b.rtt_ms)),
+        let node = if state.live {
+            state
+                .route_nodes
+                .get(&hop.ttl)
+                .and_then(|selected| hop.nodes.iter().find(|node| node.ip == selected.ip))
+                .or_else(|| {
+                    hop.nodes
+                        .iter()
+                        .find(|node| node.latitude.is_some() && node.longitude.is_some())
+                })
+        } else {
+            destination.or_else(|| {
+                hop.nodes
+                    .iter()
+                    .filter(|node| node.latitude.is_some() && node.longitude.is_some())
+                    .min_by(|a, b| a.rtt_ms.total_cmp(&b.rtt_ms))
+            })
         };
         let Some(node) = node else {
             continue;
@@ -564,7 +669,8 @@ pub(super) fn hit_test(state: &TraceState, area: Rect, column: u16, row: u16) ->
         }
     }
 
-    let map = panel("Map").inner(layout.map);
+    let (map_area, _) = trace_content(layout.map, state.live);
+    let map = panel("Map").inner(map_area);
     if column < map.x || column >= map.right() || row < map.y || row >= map.bottom() {
         return None;
     }
@@ -584,6 +690,26 @@ struct Projection<'a> {
     route: Vec<(f64, f64)>,
     animated_len: usize,
     nodes: Vec<(usize, &'a TuiTraceNode, f64, f64)>,
+}
+
+pub(super) fn animated_edges(state: &TraceState) -> Vec<TraceRouteEdge> {
+    let nodes = trace_route_nodes(state);
+    let nodes = &nodes[..animated_len(state, &nodes)];
+    let positions = route_positions(nodes);
+    nodes
+        .windows(2)
+        .zip(positions.windows(2))
+        .map(|(nodes, points)| TraceRouteEdge {
+            key: TraceEdgeKey {
+                from_step: nodes[0].0,
+                from_ip: nodes[0].1.ip.clone(),
+                to_step: nodes[1].0,
+                to_ip: nodes[1].1.ip.clone(),
+            },
+            from: points[0],
+            to: points[1],
+        })
+        .collect()
 }
 
 fn project_nodes(state: &TraceState, area: Rect, ratio: f64) -> Projection<'_> {
@@ -666,43 +792,50 @@ fn draw_hops(frame: &mut Frame, state: &TraceState, area: ratatui::layout::Rect)
         }))
         .collect();
     let hop_width = 3;
-    let rtt_width = rows
-        .iter()
-        .map(|row| row.2.width() as u16)
-        .max()
-        .unwrap_or(3)
-        .max(3);
-    let ip_width = inner.width.saturating_sub(hop_width + rtt_width + 4);
+    let rtt_width = if state.live {
+        0
+    } else {
+        rows.iter()
+            .map(|row| row.2.width() as u16)
+            .max()
+            .unwrap_or(3)
+            .max(3)
+    };
+    let ip_width = inner
+        .width
+        .saturating_sub(hop_width + rtt_width + if state.live { 2 } else { 4 });
     let items = rows.iter().map(|(hop, ip, rtt)| {
-        Row::new([
+        let mut cells = vec![
             Cell::from(Line::from(hop.as_str()).alignment(Alignment::Right)),
             Cell::from(truncate(ip, ip_width)),
-            Cell::from(Line::from(rtt.as_str()).alignment(Alignment::Right)),
-        ])
+        ];
+        if !state.live {
+            cells.push(Cell::from(
+                Line::from(rtt.as_str()).alignment(Alignment::Right),
+            ));
+        }
+        Row::new(cells)
     });
-    let header = Row::new([
+    let mut header = vec![
         Cell::from(Line::from("Hop").alignment(Alignment::Right)),
         Cell::from("IP"),
-        Cell::from(Line::from("RTT").alignment(Alignment::Right)),
-    ])
-    .style(Style::default().fg(SECONDARY));
+    ];
+    let mut widths = vec![Constraint::Length(hop_width), Constraint::Min(0)];
+    if !state.live {
+        header.push(Cell::from(Line::from("RTT").alignment(Alignment::Right)));
+        widths.push(Constraint::Length(rtt_width));
+    }
+    let header = Row::new(header).style(Style::default().fg(SECONDARY));
     let mut selection = TableState::default().with_selected(Some(state.selected));
     frame.render_stateful_widget(
-        Table::new(
-            items,
-            [
-                Constraint::Length(hop_width),
-                Constraint::Min(0),
-                Constraint::Length(rtt_width),
-            ],
-        )
-        .column_spacing(2)
-        .header(header)
-        .row_highlight_style(
-            Style::default()
-                .add_modifier(Modifier::REVERSED)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Table::new(items, widths)
+            .column_spacing(2)
+            .header(header)
+            .row_highlight_style(
+                Style::default()
+                    .add_modifier(Modifier::REVERSED)
+                    .add_modifier(Modifier::BOLD),
+            ),
         inner,
         &mut selection,
     );
@@ -737,6 +870,656 @@ mod tests {
         let layout = trace_layout(area);
         (layout.map, layout.hops)
     }
+
+    fn live_hop(hop: TuiTraceHop, sent: u64, recency: &[&str]) -> TuiTraceLiveHop {
+        TuiTraceLiveHop {
+            hop,
+            stats: TuiPingStats {
+                sent,
+                received: sent.saturating_sub(1),
+                ..Default::default()
+            },
+            settled: sent,
+            node_recency: recency.iter().map(|ip| (*ip).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn live_route_keeps_the_first_geolocated_node_when_recency_or_destination_changes() {
+        let hop = TuiTraceHop {
+            ttl: 1,
+            nodes: vec![
+                node("fast", 1.0, Some(1.0), Some(2.0), false),
+                node("recent", 8.0, Some(3.0), Some(4.0), false),
+                node("unknown", 0.0, None, None, false),
+            ],
+        };
+        let mut state = TraceState {
+            live: true,
+            hops: vec![hop.clone()],
+            live_hops: [(1, live_hop(hop, 1, &["unknown", "recent", "fast"]))]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(trace_route(&state), vec![(2.0, 1.0)]);
+        state.hops[0].nodes[0].destination = true;
+        assert_eq!(trace_route(&state), vec![(2.0, 1.0)]);
+        state.hops[0].nodes[0].latitude = None;
+        assert_eq!(trace_route(&state), vec![(4.0, 3.0)]);
+    }
+
+    #[test]
+    fn live_additional_nodes_do_not_change_the_route_or_restart_edges() {
+        let mut state = TraceState::default();
+        let update = |hops| TuiEvent::TraceLiveUpdate {
+            hops,
+            sent_hops: 3,
+            settled_hops: 3,
+            terminal_hop: Some(3),
+            endpoint: None,
+            status: "Reached".into(),
+        };
+        let first = node("first", 1.0, Some(20.0), Some(100.0), false);
+        let later = node("later", 2.0, Some(30.0), Some(110.0), false);
+        let destination = node("target", 3.0, Some(40.0), Some(120.0), true);
+        update_trace(
+            &mut state,
+            update(vec![
+                live_hop(
+                    TuiTraceHop {
+                        ttl: 1,
+                        nodes: vec![first.clone()],
+                    },
+                    1,
+                    &["first"],
+                ),
+                live_hop(
+                    TuiTraceHop {
+                        ttl: 3,
+                        nodes: vec![destination],
+                    },
+                    1,
+                    &["target"],
+                ),
+            ]),
+        );
+        let original_route = trace_route(&state);
+        let original_edges = state.edge_animations.clone();
+        for nodes in [vec![later.clone(), first], vec![later]] {
+            update_trace(
+                &mut state,
+                update(vec![live_hop(TuiTraceHop { ttl: 1, nodes }, 2, &["later"])]),
+            );
+            assert_eq!(trace_route(&state), original_route);
+            assert_eq!(state.edge_animations.len(), original_edges.len());
+            for (key, animation) in &original_edges {
+                assert_eq!(state.edge_animations[key].started_at, animation.started_at);
+                assert_eq!(state.edge_animations[key].duration, animation.duration);
+            }
+            assert!(state.hops[0].nodes.iter().any(|node| node.ip == "later"));
+        }
+        update_trace(
+            &mut state,
+            update(vec![live_hop(
+                TuiTraceHop {
+                    ttl: 2,
+                    nodes: vec![node("backfill", 2.0, Some(25.0), Some(105.0), false)],
+                },
+                2,
+                &["backfill"],
+            )]),
+        );
+        assert_eq!(
+            trace_route(&state),
+            vec![(100.0, 20.0), (105.0, 25.0), (120.0, 40.0)]
+        );
+        assert_eq!(state.edge_animations.len(), 2);
+        assert!(
+            original_edges
+                .keys()
+                .all(|key| !state.edge_animations.contains_key(key))
+        );
+    }
+
+    #[test]
+    fn live_update_backfills_selected_hop_and_changes_map_origin() {
+        let mut state = TraceState {
+            live: true,
+            ..Default::default()
+        };
+        let update = |hops| TuiEvent::TraceLiveUpdate {
+            hops,
+            sent_hops: 9,
+            settled_hops: 9,
+            terminal_hop: None,
+            endpoint: None,
+            status: "Probing".into(),
+        };
+        let later = "129.250.66.137";
+        let beijing = "219.158.7.134";
+        update_trace(
+            &mut state,
+            update(vec![
+                live_hop(
+                    TuiTraceHop {
+                        ttl: 7,
+                        nodes: vec![],
+                    },
+                    1,
+                    &[],
+                ),
+                live_hop(
+                    TuiTraceHop {
+                        ttl: 9,
+                        nodes: vec![node(later, 121.0, Some(37.77), Some(-122.42), false)],
+                    },
+                    1,
+                    &[later],
+                ),
+            ]),
+        );
+        assert_eq!(selected_row_ttl(&state), Some(7));
+        assert_eq!(trace_route_nodes(&state)[0].1.ip, later);
+        update_trace(
+            &mut state,
+            update(vec![live_hop(
+                TuiTraceHop {
+                    ttl: 7,
+                    nodes: vec![node(beijing, 24.0, Some(39.90), Some(116.41), false)],
+                },
+                2,
+                &[beijing],
+            )]),
+        );
+        assert_eq!(selected_identity(&state), Some((Some(7), beijing)));
+        assert_eq!(trace_route_nodes(&state)[0].1.ip, beijing);
+        assert_eq!(trace_route_nodes(&state)[1].1.ip, later);
+        assert_eq!(state.flow_phase, TraceFlowPhase::LiveDrawing);
+    }
+
+    #[test]
+    fn live_map_renders_edges_at_zero_progress_and_with_coincident_nodes() {
+        for (latitude, longitude) in [(40.71, -74.01), (39.90, 116.41), (39.90001, 116.41001)] {
+            let hops = vec![
+                TuiTraceHop {
+                    ttl: 1,
+                    nodes: vec![node("a", 1.0, Some(39.90), Some(116.41), false)],
+                },
+                TuiTraceHop {
+                    ttl: 2,
+                    nodes: vec![node("b", 2.0, Some(latitude), Some(longitude), true)],
+                },
+            ];
+            let mut state = TraceState {
+                live: true,
+                sent_hops: 2,
+                settled_hops: Some(2),
+                live_hops: hops
+                    .iter()
+                    .cloned()
+                    .map(|hop| {
+                        let ip = hop.nodes[0].ip.clone();
+                        (hop.ttl, live_hop(hop, 1, &[&ip]))
+                    })
+                    .collect(),
+                hops,
+                ..Default::default()
+            };
+            let started_at = Instant::now();
+            sync_live_edge_animations(&mut state, started_at);
+            assert_eq!(state.edge_animations.len(), 1);
+            let duration = state.edge_animations.values().next().unwrap().duration;
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+            for elapsed in [Duration::ZERO, duration / 2, duration] {
+                terminal
+                    .draw(|frame| {
+                        draw_map_at(frame, &state, frame.area(), started_at + elapsed);
+                    })
+                    .unwrap();
+                let cells = terminal.backend().buffer().content();
+                assert!(cells.iter().any(|cell| cell.symbol() == "▲"));
+                if elapsed.is_zero() {
+                    assert!(!cells.iter().any(|cell| cell.fg == ROUTE));
+                } else if elapsed == duration && longitude < 0.0 {
+                    assert!(cells.iter().any(|cell| cell.fg == ROUTE));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_first_route_draws_in_order_and_waits_for_the_end_of_discovery() {
+        let hops = vec![
+            TuiTraceHop {
+                ttl: 1,
+                nodes: vec![node("a", 1.0, Some(10.0), Some(100.0), false)],
+            },
+            TuiTraceHop {
+                ttl: 2,
+                nodes: vec![node("b", 1.0, Some(10.0), Some(110.0), false)],
+            },
+            TuiTraceHop {
+                ttl: 3,
+                nodes: vec![node("c", 1.0, Some(30.0), Some(110.0), false)],
+            },
+        ];
+        let mut state = TraceState {
+            live: true,
+            max_hops: 4,
+            sent_hops: 3,
+            settled_hops: Some(3),
+            live_hops: hops
+                .iter()
+                .cloned()
+                .map(|hop| {
+                    let ip = hop.nodes[0].ip.clone();
+                    (hop.ttl, live_hop(hop, 1, &[&ip]))
+                })
+                .collect(),
+            hops,
+            ..Default::default()
+        };
+        let started_at = Instant::now();
+        sync_live_edge_animations(&mut state, started_at);
+        let initial_edges = animated_edges(&state);
+        let first = state.edge_animations[&initial_edges[0].key].clone();
+        let second = state.edge_animations[&initial_edges[1].key].clone();
+        assert_eq!(first.started_at, started_at);
+        assert_eq!(second.started_at, first.started_at + first.duration);
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        let area = terminal.get_frame().area();
+        let inner = panel("Map").inner(area);
+        let cell = cell_dimensions();
+        let projection = project_nodes(&state, inner, cell.0 / cell.1);
+        let (_, b_row) = marker_cell(110.0, 10.0, projection.view, inner);
+        let (_, c_row) = marker_cell(110.0, 30.0, projection.view, inner);
+        let second_leg_rows = inner.y + b_row.min(c_row) + 1..inner.y + b_row.max(c_row);
+        assert!(!second_leg_rows.is_empty());
+        for (now, second_leg_visible) in [
+            (started_at + first.duration / 2, false),
+            (second.started_at + second.duration / 2, true),
+        ] {
+            terminal
+                .draw(|frame| draw_map_at(frame, &state, area, now))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            assert!(buffer.content().iter().any(|cell| cell.fg == ROUTE));
+            assert_eq!(
+                second_leg_rows
+                    .clone()
+                    .any(|row| (inner.x..inner.right())
+                        .any(|column| buffer[(column, row)].fg == ROUTE)),
+                second_leg_visible,
+            );
+        }
+
+        let prefix_end = second.started_at + second.duration;
+        advance_trace_animation(&mut state, prefix_end);
+        assert_eq!(state.flow_phase, TraceFlowPhase::LiveDrawing);
+        sync_live_edge_animations(&mut state, prefix_end);
+        assert_eq!(
+            state.edge_animations[&initial_edges[0].key].started_at,
+            first.started_at
+        );
+        assert_eq!(
+            state.edge_animations[&initial_edges[1].key].started_at,
+            second.started_at
+        );
+
+        update_trace(
+            &mut state,
+            TuiEvent::TraceLiveUpdate {
+                hops: vec![live_hop(
+                    TuiTraceHop {
+                        ttl: 4,
+                        nodes: vec![node("d", 1.0, Some(30.0), Some(120.0), true)],
+                    },
+                    1,
+                    &["d"],
+                )],
+                sent_hops: 4,
+                settled_hops: 3,
+                terminal_hop: Some(4),
+                endpoint: None,
+                status: "Reached".into(),
+            },
+        );
+        advance_trace_animation(&mut state, prefix_end);
+        assert_eq!(state.flow_phase, TraceFlowPhase::LiveDrawing);
+        state.settled_hops = Some(4);
+        sync_live_edge_animations(&mut state, prefix_end);
+        let edges = animated_edges(&state);
+        let last = &state.edge_animations[&edges[2].key];
+        assert!(last.started_at >= prefix_end);
+        let ends_at = last.started_at + last.duration;
+        advance_trace_animation(&mut state, ends_at - Duration::from_millis(1));
+        assert_eq!(state.flow_phase, TraceFlowPhase::LiveDrawing);
+        advance_trace_animation(&mut state, ends_at);
+        assert_eq!(
+            state.flow_phase,
+            TraceFlowPhase::Flowing {
+                started_at: ends_at
+            }
+        );
+    }
+
+    #[test]
+    fn live_backfill_during_first_drawing_preserves_completed_active_and_queued_edges() {
+        let mut state = TraceState {
+            live: true,
+            sent_hops: 6,
+            settled_hops: Some(6),
+            ..Default::default()
+        };
+        for ttl in [1, 3, 4, 5, 6] {
+            let ip = ttl.to_string();
+            let hop = TuiTraceHop {
+                ttl,
+                nodes: vec![node(
+                    &ip,
+                    1.0,
+                    Some(20.0),
+                    Some(100.0 + f64::from(ttl)),
+                    false,
+                )],
+            };
+            state
+                .live_hops
+                .insert(ttl, live_hop(hop.clone(), 1, &[&ip]));
+            state.hops.push(hop);
+        }
+        let started_at = Instant::now();
+        sync_live_edge_animations(&mut state, started_at);
+        let edges = animated_edges(&state);
+        let before = state.edge_animations.clone();
+        let active = &before[&edges[2].key];
+        let now = active.started_at + active.duration / 2;
+        let hop = TuiTraceHop {
+            ttl: 2,
+            nodes: vec![node("2", 1.0, Some(21.0), Some(102.0), false)],
+        };
+        state.live_hops.insert(2, live_hop(hop.clone(), 1, &["2"]));
+        state.hops.insert(1, hop);
+        sync_live_edge_animations(&mut state, now);
+        assert!(!state.edge_animations.contains_key(&edges[0].key));
+        for edge in &edges[1..] {
+            let previous = &before[&edge.key];
+            let current = &state.edge_animations[&edge.key];
+            assert_eq!(current.started_at, previous.started_at);
+            assert_eq!(current.duration, previous.duration);
+        }
+        for edge in animated_edges(&state).iter().take(2) {
+            assert_eq!(state.edge_animations[&edge.key].started_at, now);
+        }
+        assert_eq!(state.flow_phase, TraceFlowPhase::LiveDrawing);
+        sync_live_edge_animations(&mut state, now + Duration::from_millis(20));
+        for edge in &edges[1..] {
+            assert_eq!(
+                state.edge_animations[&edge.key].started_at,
+                before[&edge.key].started_at
+            );
+        }
+    }
+
+    #[test]
+    fn live_backfill_restarts_only_the_edges_touching_the_new_hop() {
+        let mut state = TraceState {
+            live: true,
+            sent_hops: 4,
+            settled_hops: Some(4),
+            ..Default::default()
+        };
+        let a = node("a", 1.0, Some(20.0), Some(100.0), false);
+        let b = node("b", 1.0, Some(30.0), Some(110.0), false);
+        let c = node("c", 1.0, Some(40.0), Some(120.0), false);
+        let d = node("d", 1.0, Some(50.0), Some(130.0), false);
+        let update = |hops| TuiEvent::TraceLiveUpdate {
+            hops,
+            sent_hops: 4,
+            settled_hops: 4,
+            terminal_hop: None,
+            endpoint: None,
+            status: "Probing".into(),
+        };
+        update_trace(
+            &mut state,
+            update(vec![
+                live_hop(
+                    TuiTraceHop {
+                        ttl: 1,
+                        nodes: vec![a.clone()],
+                    },
+                    1,
+                    &["a"],
+                ),
+                live_hop(
+                    TuiTraceHop {
+                        ttl: 3,
+                        nodes: vec![c.clone()],
+                    },
+                    1,
+                    &["c"],
+                ),
+                live_hop(
+                    TuiTraceHop {
+                        ttl: 4,
+                        nodes: vec![d.clone()],
+                    },
+                    1,
+                    &["d"],
+                ),
+            ]),
+        );
+        assert_eq!(state.edge_animations.len(), 2);
+        let ac = TraceEdgeKey {
+            from_step: 1,
+            from_ip: "a".into(),
+            to_step: 3,
+            to_ip: "c".into(),
+        };
+        let bc = TraceEdgeKey {
+            from_step: 2,
+            from_ip: "b".into(),
+            to_step: 3,
+            to_ip: "c".into(),
+        };
+        let ab = TraceEdgeKey {
+            from_step: 1,
+            from_ip: "a".into(),
+            to_step: 2,
+            to_ip: "b".into(),
+        };
+        let cd = TraceEdgeKey {
+            from_step: 3,
+            from_ip: "c".into(),
+            to_step: 4,
+            to_ip: "d".into(),
+        };
+        let preserved = state.edge_animations[&cd].clone();
+        let first_route_end = state
+            .edge_animations
+            .values()
+            .map(|animation| animation.started_at + animation.duration)
+            .max()
+            .unwrap();
+        advance_trace_animation(&mut state, first_route_end);
+        assert_eq!(
+            state.flow_phase,
+            TraceFlowPhase::Flowing {
+                started_at: first_route_end
+            }
+        );
+
+        update_trace(
+            &mut state,
+            update(vec![live_hop(
+                TuiTraceHop {
+                    ttl: 2,
+                    nodes: vec![b],
+                },
+                2,
+                &["b"],
+            )]),
+        );
+
+        assert!(!state.edge_animations.contains_key(&ac));
+        assert!(state.edge_animations.contains_key(&ab));
+        assert!(state.edge_animations.contains_key(&bc));
+        assert_eq!(
+            state.edge_animations[&ab].started_at,
+            state.edge_animations[&bc].started_at
+        );
+        let after = &state.edge_animations[&cd];
+        assert_eq!(after.started_at, preserved.started_at);
+        assert_eq!(after.duration, preserved.duration);
+        assert!(same_point(after.from, preserved.from));
+        assert!(same_point(after.to, preserved.to));
+        assert_eq!(
+            state.flow_phase,
+            TraceFlowPhase::Flowing {
+                started_at: first_route_end
+            }
+        );
+
+        let ab_started = state.edge_animations[&ab].started_at;
+        let bc_started = state.edge_animations[&bc].started_at;
+        state.hops[1].nodes[0].longitude = Some(111.0);
+        sync_live_edge_animations(&mut state, Instant::now());
+        assert!(state.edge_animations[&ab].started_at > ab_started);
+        assert!(state.edge_animations[&bc].started_at > bc_started);
+        assert_eq!(state.edge_animations[&cd].started_at, preserved.started_at);
+    }
+
+    #[test]
+    fn live_endpoint_animation_waits_for_all_visible_hops_to_settle() {
+        let hop = TuiTraceHop {
+            ttl: 2,
+            nodes: vec![node("hop", 1.0, Some(1.0), Some(2.0), false)],
+        };
+        let mut state = TraceState {
+            live: true,
+            sent_hops: 2,
+            settled_hops: Some(1),
+            hops: vec![hop.clone()],
+            live_hops: [(2, live_hop(hop, 1, &["hop"]))].into_iter().collect(),
+            endpoint: Some(node("target", 2.0, Some(3.0), Some(4.0), true)),
+            ..Default::default()
+        };
+        assert!(animated_route(&state).is_empty());
+        state.settled_hops = Some(2);
+        assert_eq!(animated_route(&state), vec![(2.0, 1.0), (4.0, 3.0)]);
+    }
+
+    #[test]
+    fn ttl_selection_covers_empty_hops_multiple_nodes_and_endpoint() {
+        let mut state = TraceState {
+            hops: vec![
+                TuiTraceHop {
+                    ttl: 2,
+                    nodes: vec![],
+                },
+                TuiTraceHop {
+                    ttl: 4,
+                    nodes: vec![
+                        node("a", 1.0, None, None, false),
+                        node("b", 1.0, None, None, false),
+                    ],
+                },
+            ],
+            endpoint: Some(node("target", 1.0, None, None, true)),
+            ..Default::default()
+        };
+        for (selected, ttl) in [(0, Some(2)), (1, Some(4)), (2, Some(4)), (3, None)] {
+            state.selected = selected;
+            assert_eq!(selected_row_ttl(&state), ttl);
+        }
+        assert_eq!(row_for_ttl(&state, 2), Some(0));
+        assert_eq!(row_for_ttl(&state, 4), Some(1));
+        assert_eq!(row_for_ttl(&state, 3), None);
+    }
+
+    #[test]
+    fn live_layout_draws_selected_statistics_and_hides_list_rtt() {
+        let hop = TuiTraceHop {
+            ttl: 1,
+            nodes: vec![node("192.0.2.1", 123.456, None, None, false)],
+        };
+        let mut state = TraceState {
+            live: true,
+            hops: vec![hop.clone()],
+            live_hops: [(1, live_hop(hop, 37, &["192.0.2.1"]))]
+                .into_iter()
+                .collect(),
+            endpoint: Some(node("198.51.100.1", 654.321, None, None, true)),
+            endpoint_stats: Some((
+                TuiPingStats {
+                    sent: 93,
+                    ..Default::default()
+                },
+                93,
+            )),
+            ..Default::default()
+        };
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        for (selected, expected) in [(0, "37"), (1, "93")] {
+            state.selected = selected;
+            terminal.draw(|frame| draw_trace(frame, &state)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let layout = trace_layout(buffer.area);
+            let (map, statistics) = trace_content(layout.map, true);
+            let statistics = statistics.unwrap();
+            assert_eq!(map.bottom(), statistics.y);
+            let stats_text: String = (statistics.y..statistics.bottom())
+                .flat_map(|y| (statistics.x..statistics.right()).map(move |x| (x, y)))
+                .map(|position| buffer[position].symbol())
+                .collect();
+            assert!(stats_text.contains("Packets"));
+            assert!(stats_text.contains(expected));
+            let hops_text: String = (layout.hops.y..layout.hops.bottom())
+                .flat_map(|y| (layout.hops.x..layout.hops.right()).map(move |x| (x, y)))
+                .map(|position| buffer[position].symbol())
+                .collect();
+            assert!(!hops_text.contains("RTT"));
+            assert!(!hops_text.contains("123.456"));
+        }
+        let layout = trace_layout(Rect::new(0, 0, 76, 24));
+        let (map, stats) = trace_content(layout.map, true);
+        assert_eq!(stats.unwrap().height, 2 * ping::STAT_PANEL_HEIGHT);
+        assert!(map.height > 0);
+    }
+
+    #[test]
+    fn live_map_hit_test_uses_the_map_above_statistics() {
+        let hop = TuiTraceHop {
+            ttl: 1,
+            nodes: vec![node("192.0.2.1", 1.0, Some(30.0), Some(110.0), false)],
+        };
+        let state = TraceState {
+            live: true,
+            hops: vec![hop.clone()],
+            live_hops: [(1, live_hop(hop, 1, &["192.0.2.1"]))]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let area = Rect::new(0, 0, 120, 30);
+        let layout = trace_layout(area);
+        let (map_area, stats) = trace_content(layout.map, true);
+        let map = panel("Map").inner(map_area);
+        let cell = cell_dimensions();
+        let projection = project_nodes(&state, map, cell.0 / cell.1);
+        let (_, _, longitude, latitude) = projection.nodes[0];
+        let marker = marker_cell(longitude, latitude, projection.view, map);
+        assert_eq!(
+            hit_test(&state, area, map.x + marker.0, map.y + marker.1),
+            Some(0)
+        );
+        let stats = stats.unwrap();
+        assert_eq!(hit_test(&state, area, stats.x + 1, stats.y + 1), None);
+    }
+
     #[test]
     fn route_skips_missing_hops_and_uses_fastest_node() {
         let state = TraceState {
@@ -1328,8 +2111,8 @@ mod tests {
 
     #[test]
     fn flow_speed_is_independent_of_route_length() {
-        assert!((flow_pixels_per_second((1.0, 2.0)) - 12.0).abs() < 1e-9);
-        assert!((flow_pixels_per_second((1.0, 4.0)) - 24.0).abs() < 1e-9);
+        assert!((flow_pixels_per_second((1.0, 2.0)) - 24.0).abs() < 1e-9);
+        assert!((flow_pixels_per_second((1.0, 4.0)) - 48.0).abs() < 1e-9);
     }
 
     #[test]
@@ -1340,10 +2123,10 @@ mod tests {
         let stopped_duration = drawing_duration(&stopped);
         let nearby_duration = drawing_duration(&nearby);
         let long_duration = drawing_duration(&long);
-        assert_eq!(stopped_duration, Duration::from_millis(500));
+        assert_eq!(stopped_duration, Duration::from_secs_f64(DRAW_MIN_SECS));
         assert!(nearby_duration > stopped_duration);
         assert!(nearby_duration < long_duration);
-        assert_eq!(long_duration, Duration::from_secs(2));
+        assert_eq!(long_duration, Duration::from_secs_f64(DRAW_MAX_SECS));
     }
 
     #[test]

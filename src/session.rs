@@ -18,6 +18,7 @@ use tokio::task::JoinSet;
 // One permit per probe; protocol-specific FD weighting needs profiling before it is safe to add.
 const MAX_INFLIGHT_PROBES: usize = 64;
 
+pub(crate) use self::models::PingStats;
 pub use self::models::{PingResult, ProbeStatus, ResponseType};
 
 mod models {
@@ -124,14 +125,7 @@ mod models {
             }
             match &result.status {
                 ProbeStatus::Success(kind) => {
-                    self.received += 1;
-                    self.add_rtt(result.rtt);
-                    if self
-                        .latest_success
-                        .is_none_or(|(sequence, _)| result.seq > sequence)
-                    {
-                        self.latest_success = Some((result.seq, result.rtt));
-                    }
+                    self.record_success(result.seq, result.rtt);
                     *self.response_counts.entry(*kind).or_default() += 1;
                 }
                 ProbeStatus::LocalError(_) => self.local_failures += 1,
@@ -144,6 +138,31 @@ mod models {
         pub fn record_sent(&mut self, seq: u64) {
             self.transmitted += 1;
             self.pending_sequences.insert(seq);
+        }
+
+        pub(crate) fn record_trace_result(&mut self, seq: u64, rtt: Option<Duration>) -> bool {
+            if !self.pending_sequences.remove(&seq) {
+                return false;
+            }
+            if let Some(rtt) = rtt {
+                self.record_success(seq, rtt);
+            }
+            true
+        }
+
+        pub(crate) fn settled(&self) -> u64 {
+            self.transmitted - self.pending_sequences.len() as u64
+        }
+
+        fn record_success(&mut self, seq: u64, rtt: Duration) {
+            self.received += 1;
+            self.add_rtt(rtt);
+            if self
+                .latest_success
+                .is_none_or(|(sequence, _)| seq > sequence)
+            {
+                self.latest_success = Some((seq, rtt));
+            }
         }
 
         fn add_rtt(&mut self, rtt: Duration) {

@@ -19,7 +19,7 @@ const COLORS: [Color; 8] = [
 
 type Segment = Vec<(f64, f64)>;
 type Series = Vec<(usize, Vec<Segment>)>;
-const STAT_PANEL_HEIGHT: u16 = 4;
+pub(super) const STAT_PANEL_HEIGHT: u16 = 4;
 const STAT_MIN_PANEL_WIDTH: u16 = 16;
 
 struct StatPanel {
@@ -44,8 +44,11 @@ fn ping_layout(area: Rect) -> PingLayout {
         Constraint::Length(3),
     ])
     .split(area);
-    let body =
-        Layout::horizontal([Constraint::Min(0), Constraint::Percentage(27)]).split(sections[1]);
+    let body = Layout::horizontal([
+        Constraint::Min(0),
+        Constraint::Percentage(super::LIST_PANEL_WIDTH),
+    ])
+    .split(sections[1]);
     PingLayout {
         header: sections[0],
         content: body[0],
@@ -482,7 +485,7 @@ fn loss_percent(received: u64, settled: u64) -> f64 {
     }
 }
 
-fn statistics_rows(width: u16, show_all: bool) -> u16 {
+pub(super) fn statistics_rows(width: u16, show_all: bool) -> u16 {
     let panel_count = if show_all { 2 } else { 4 };
     if panel_count <= 2 || width >= STAT_MIN_PANEL_WIDTH * panel_count {
         1
@@ -491,7 +494,7 @@ fn statistics_rows(width: u16, show_all: bool) -> u16 {
     }
 }
 
-fn draw_statistics(
+pub(super) fn draw_statistics(
     frame: &mut Frame,
     stats: TuiPingStats,
     settled: u64,

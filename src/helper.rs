@@ -168,7 +168,7 @@ mod macos {
     const STATE_DIR: &str = "/Library/Application Support/PingX";
     const STATE_PATH: &str = "/Library/Application Support/PingX/helper.json";
     const SOCKET_PATH: &str = "/var/run/pingx-helper.sock";
-    const PROTOCOL_VERSION: u16 = 16;
+    const PROTOCOL_VERSION: u16 = 17;
     const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
     const MAX_REQUEST: usize = 1024 * 1024;
     const MAX_RESPONSE: usize = 4 * 1024 * 1024;
@@ -2422,7 +2422,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 let child = tokio::process::Command::new("/bin/sh")
                     .args([
                         "-c",
-                        "cat >/dev/null; printf '%s\\n' '{\"TraceUpdate\":{\"hops\":[],\"sent_hops\":0,\"endpoint\":null}}'",
+                        "cat >/dev/null; printf '%s\\n' '{\"TraceLiveUpdate\":{\"hops\":[],\"sent_hops\":0,\"settled_hops\":0,\"terminal_hop\":null,\"endpoint\":null,\"status\":\"Probing\"}}'",
                     ])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
@@ -2452,7 +2452,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 };
                 assert!(matches!(
                     serde_json::from_str::<crate::tui::TuiEvent>(&data).unwrap(),
-                    crate::tui::TuiEvent::TraceUpdate { sent_hops: 0, .. }
+                    crate::tui::TuiEvent::TraceLiveUpdate { sent_hops: 0, .. }
                 ));
                 assert_eq!(task.await.unwrap().unwrap(), Some(0));
             }

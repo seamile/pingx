@@ -34,8 +34,11 @@ fn geoip_layout(area: Rect) -> GeoIpLayout {
         Constraint::Length(3),
     ])
     .split(area);
-    let body =
-        Layout::horizontal([Constraint::Min(0), Constraint::Percentage(30)]).split(sections[1]);
+    let body = Layout::horizontal([
+        Constraint::Min(0),
+        Constraint::Percentage(super::LIST_PANEL_WIDTH),
+    ])
+    .split(sections[1]);
     GeoIpLayout {
         header: sections[0],
         map: body[0],

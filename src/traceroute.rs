@@ -184,6 +184,9 @@ async fn run_trace(
 
 #[cfg(any(unix, windows))]
 mod platform {
+    mod live;
+
+    use self::live::run_live_trace;
     use super::*;
     use crate::cli::Protocol as ProbeProtocol;
     use crate::geoip::{GeoIpManager, is_internal_ip, location_part};
@@ -276,6 +279,8 @@ mod platform {
     struct Reply {
         sequence: u16,
         token: u16,
+        tcp_sequence: Option<u32>,
+        tcp_reset_ack: Option<u32>,
         destination: Option<SocketAddr>,
         ip: IpAddr,
         kind: ReplyKind,
@@ -460,8 +465,6 @@ mod platform {
         let timeout = cli.timeout;
         let size = validate_trace_target(&cli, target)?;
         let local = crate::probe::tcp_syn::local_address_for(target)?;
-        let socket = Arc::new(TraceSocket::new(local, target, protocol, trace_port)?);
-
         if let Some(updates) = &updates {
             updates
                 .send(crate::tui::TuiEvent::TraceSetup {
@@ -479,26 +482,6 @@ mod platform {
                 .ok();
         }
 
-        if output == TraceOutput::Human {
-            println!(
-                "{}",
-                styled_trace_header(&spec.host, target, max_hops, size)
-            );
-        }
-
-        let (reply_tx, mut reply_rx) = mpsc::channel(128);
-        let tcp_seed = crate::probe::tcp_syn::next_sequence();
-        let direct_udp_ports =
-            (protocol == TraceProtocol::Udp).then(|| direct_udp_ports(trace_port, max_hops));
-        let _receiver = AbortOnDrop(spawn_receiver(
-            socket.clone(),
-            target,
-            tcp_seed,
-            direct_udp_ports,
-            socket.udp_source_port,
-            reply_tx,
-        ));
-        let ident = trace_ident();
         let probe_overhead = match protocol {
             TraceProtocol::Icmp => 8,
             TraceProtocol::Udp => 8,
@@ -508,23 +491,56 @@ mod platform {
             .checked_sub(if target.is_ipv4() { 20 } else { 40 })
             .and_then(|value| value.checked_sub(probe_overhead))
             .ok_or_else(|| anyhow::anyhow!("traceroute packet size is too small"))?;
-        let probe_run = run_probes(
-            socket.as_ref(),
-            ProbeRequest {
-                target,
-                local,
-                ident,
-                tcp_seed,
-                protocol,
-                base_port: trace_port,
-                payload_size,
-                max_hops,
-                timeout,
-                enable_direct_probe: !output.writes_json(),
-            },
-            &mut reply_rx,
-            updates.as_ref(),
-        );
+        let request = ProbeRequest {
+            target,
+            local,
+            ident: trace_ident(),
+            tcp_seed: crate::probe::tcp_syn::next_sequence(),
+            protocol,
+            base_port: trace_port,
+            payload_size,
+            max_hops,
+            timeout,
+            enable_direct_probe: !output.writes_json(),
+        };
+        if output == TraceOutput::Tui {
+            let updates = updates
+                .as_ref()
+                .expect("traceroute TUI has an update channel");
+            return tokio::select! {
+                result = run_live_trace(request, updates) => result,
+                _ = updates.closed() => Ok(()),
+                result = tokio::signal::ctrl_c() => result.map_err(Into::into),
+                _ = async {
+                    if let Some(cancel) = &mut cancel {
+                        let _ = cancel.wait_for(|cancelled| *cancelled).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => Ok(()),
+            };
+        }
+
+        let socket = Arc::new(TraceSocket::new(local, target, protocol, trace_port)?);
+        if output == TraceOutput::Human {
+            println!(
+                "{}",
+                styled_trace_header(&spec.host, target, max_hops, size)
+            );
+        }
+        let (reply_tx, mut reply_rx) = mpsc::channel(128);
+        let direct_ports =
+            (protocol == TraceProtocol::Udp).then(|| direct_udp_ports(trace_port, max_hops));
+        let _receiver = AbortOnDrop(spawn_receiver(
+            socket.clone(),
+            target,
+            Some(request.tcp_seed),
+            direct_ports,
+            socket.udp_source_port,
+            request.ident,
+            reply_tx,
+        ));
+        let probe_run = run_probes(socket.as_ref(), request, &mut reply_rx, updates.as_ref());
         let result = if let Some(cancel) = cancel.as_mut() {
             tokio::select! {
                 result = probe_run => result,
@@ -1243,6 +1259,16 @@ mod platform {
             protocol: TraceProtocol,
             trace_port: u16,
         ) -> io::Result<Self> {
+            Self::new_with_udp_binding(local, target, protocol, trace_port, false)
+        }
+
+        fn new_with_udp_binding(
+            local: IpAddr,
+            target: IpAddr,
+            protocol: TraceProtocol,
+            trace_port: u16,
+            bind_udp: bool,
+        ) -> io::Result<Self> {
             let v6 = target.is_ipv6();
             let _ = local;
             let (send, udp_source_port) = match protocol {
@@ -1251,8 +1277,7 @@ mod platform {
                     let socket =
                         Socket::new(domain(v6), Type::DGRAM, Some(socket2::Protocol::UDP))?;
                     bind_device(&socket, v6)?;
-                    #[cfg(target_os = "macos")]
-                    let udp_source_port = {
+                    let udp_source_port = if bind_udp || cfg!(target_os = "macos") {
                         let wildcard = if v6 {
                             IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
                         } else {
@@ -1266,9 +1291,9 @@ mod platform {
                                 .ok_or_else(|| io::Error::other("UDP source port unavailable"))?
                                 .port(),
                         )
+                    } else {
+                        None
                     };
-                    #[cfg(not(target_os = "macos"))]
-                    let udp_source_port = None;
                     (socket, udp_source_port)
                 }
                 TraceProtocol::Tcp => {
@@ -1637,6 +1662,16 @@ mod platform {
 
     #[cfg(windows)]
     impl TraceSocket {
+        fn new_with_udp_binding(
+            local: IpAddr,
+            target: IpAddr,
+            protocol: TraceProtocol,
+            trace_port: u16,
+            _bind_udp: bool,
+        ) -> io::Result<Self> {
+            Self::new(local, target, protocol, trace_port)
+        }
+
         fn new(
             local: IpAddr,
             target: IpAddr,
@@ -1997,9 +2032,10 @@ mod platform {
     fn spawn_receiver(
         socket: Arc<TraceSocket>,
         target: IpAddr,
-        tcp_seed: u32,
+        tcp_seed: Option<u32>,
         direct_udp_ports: Option<[u16; PROBES_PER_HOP]>,
         udp_source_port: Option<u16>,
+        ident: u16,
         tx: mpsc::Sender<Reply>,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
@@ -2070,7 +2106,7 @@ mod platform {
                         let reply = if let Some((kind, code)) = _error {
                             parse_udp_error(
                                 &data,
-                                trace_ident(),
+                                ident,
                                 ErrorQueueReply {
                                     from,
                                     kind,
@@ -2090,6 +2126,7 @@ mod platform {
                                 received_at,
                                 direct_udp_ports.as_ref(),
                                 udp_source_port,
+                                ident,
                             )
                         };
                         #[cfg(not(target_os = "linux"))]
@@ -2103,9 +2140,11 @@ mod platform {
                             received_at,
                             direct_udp_ports.as_ref(),
                             udp_source_port,
+                            ident,
                         );
                         if socket.protocol == TraceProtocol::Tcp
                             && from == target
+                            && let Some(tcp_seed) = tcp_seed
                             && let Some((source_port, sequence)) =
                                 tcp_reset_fields(&data, target, socket.trace_port, tcp_seed)
                         {
@@ -2217,10 +2256,11 @@ mod platform {
             target,
             protocol,
             trace_port,
-            tcp_seed,
+            Some(tcp_seed),
             received_at,
             None,
             None,
+            trace_ident(),
         )
     }
 
@@ -2231,16 +2271,17 @@ mod platform {
         target: IpAddr,
         protocol: TraceProtocol,
         trace_port: u16,
-        tcp_seed: u32,
+        tcp_seed: Option<u32>,
         received_at: Instant,
         direct_udp_ports: Option<&[u16; PROBES_PER_HOP]>,
         expected_udp_source_port: Option<u16>,
+        ident: u16,
     ) -> Option<Reply> {
         match protocol {
             TraceProtocol::Icmp if target.is_ipv6() => {
-                parse_reply_v6(data, from, target, received_at)
+                parse_reply_v6(data, from, target, ident, received_at)
             }
-            TraceProtocol::Icmp => parse_reply_v4(data, from, target, received_at),
+            TraceProtocol::Icmp => parse_reply_v4(data, from, target, ident, received_at),
             TraceProtocol::Udp => {
                 if target.is_ipv4() {
                     parse_icmp_probe_reply_v4(
@@ -2281,6 +2322,7 @@ mod platform {
         data: &[u8],
         from: IpAddr,
         target: IpAddr,
+        ident: u16,
         received_at: Instant,
     ) -> Option<Reply> {
         let (icmp, icmp_offset) = strip_ipv4(data)?;
@@ -2296,12 +2338,12 @@ mod platform {
             _ => return None,
         };
         let sequence = if kind == ReplyKind::Reached {
-            if packet.identifier != trace_ident() {
+            if packet.identifier != ident {
                 return None;
             }
             packet.sequence
         } else {
-            embedded_sequence_v4(icmp, target)?
+            embedded_sequence_v4(icmp, target, ident)?
         };
         Some(Reply {
             sequence,
@@ -2310,6 +2352,8 @@ mod platform {
             } else {
                 packet.identifier
             },
+            tcp_sequence: None,
+            tcp_reset_ack: None,
             destination: None,
             ip: from,
             kind,
@@ -2321,6 +2365,7 @@ mod platform {
         data: &[u8],
         from: IpAddr,
         target: IpAddr,
+        ident: u16,
         received_at: Instant,
     ) -> Option<Reply> {
         let packet = IcmpPacket::decode(strip_ipv6_icmp(data)?).ok()?;
@@ -2331,16 +2376,18 @@ mod platform {
             _ => return None,
         };
         let sequence = if kind == ReplyKind::Reached {
-            if packet.identifier != trace_ident() {
+            if packet.identifier != ident {
                 return None;
             }
             packet.sequence
         } else {
-            embedded_sequence_v6(&packet.payload, target)?
+            embedded_sequence_v6(&packet.payload, target, ident)?
         };
         Some(Reply {
             sequence,
             token: packet.identifier,
+            tcp_sequence: None,
+            tcp_reset_ack: None,
             destination: None,
             ip: from,
             kind,
@@ -2388,7 +2435,7 @@ mod platform {
         from: IpAddr,
         target: IpAddr,
         trace_port: u16,
-        tcp_seed: u32,
+        tcp_seed: Option<u32>,
         received_at: Instant,
     ) -> Option<Reply> {
         let tcp = match data {
@@ -2412,11 +2459,16 @@ mod platform {
             if u16::from_be_bytes([tcp[0], tcp[1]]) == trace_port
                 && tcp[13] & TCP_ACK != 0
                 && (tcp[13] & TCP_RST != 0 || tcp[13] & TCP_SYN != 0)
-                && acknowledgement == tcp_probe_sequence(tcp_seed, local_port).wrapping_add(1)
+                && tcp_seed.is_none_or(|seed| {
+                    acknowledgement == tcp_probe_sequence(seed, local_port).wrapping_add(1)
+                })
             {
                 return Some(Reply {
                     sequence: 0,
                     token: local_port,
+                    tcp_sequence: Some(acknowledgement.wrapping_sub(1)),
+                    tcp_reset_ack: (tcp[13] & (TCP_SYN | TCP_ACK) == (TCP_SYN | TCP_ACK))
+                        .then_some(acknowledgement),
                     destination: None,
                     ip: from,
                     kind: ReplyKind::Reached,
@@ -2475,7 +2527,7 @@ mod platform {
         from: IpAddr,
         target: IpAddr,
         trace_port: u16,
-        tcp_seed: u32,
+        tcp_seed: Option<u32>,
         received_at: Instant,
     ) -> Option<Reply> {
         let tcp = match (target, data.first().map(|byte| byte >> 4)) {
@@ -2492,11 +2544,16 @@ mod platform {
             if u16::from_be_bytes([tcp[0], tcp[1]]) == trace_port
                 && tcp[13] & TCP_ACK != 0
                 && (tcp[13] & TCP_RST != 0 || tcp[13] & TCP_SYN != 0)
-                && acknowledgement == tcp_probe_sequence(tcp_seed, local_port).wrapping_add(1)
+                && tcp_seed.is_none_or(|seed| {
+                    acknowledgement == tcp_probe_sequence(seed, local_port).wrapping_add(1)
+                })
             {
                 return Some(Reply {
                     sequence: 0,
                     token: local_port,
+                    tcp_sequence: Some(acknowledgement.wrapping_sub(1)),
+                    tcp_reset_ack: (tcp[13] & (TCP_SYN | TCP_ACK) == (TCP_SYN | TCP_ACK))
+                        .then_some(acknowledgement),
                     destination: None,
                     ip: from,
                     kind: ReplyKind::Reached,
@@ -2534,7 +2591,7 @@ mod platform {
         trace_port: u16,
         direct_udp_ports: Option<&[u16; PROBES_PER_HOP]>,
         expected_udp_source_port: Option<u16>,
-        tcp_seed: u32,
+        tcp_seed: Option<u32>,
         received_at: Instant,
     ) -> Option<Reply> {
         let (icmp, offset) = strip_ipv4(data)?;
@@ -2577,9 +2634,10 @@ mod platform {
             }
             _ => return None,
         };
-        if protocol == 6
-            && u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]])
-                != tcp_probe_sequence(tcp_seed, token)
+        let tcp_sequence =
+            (protocol == 6).then(|| u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]));
+        if let (Some(sequence), Some(seed)) = (tcp_sequence, tcp_seed)
+            && sequence != tcp_probe_sequence(seed, token)
         {
             return None;
         }
@@ -2594,6 +2652,8 @@ mod platform {
         Some(Reply {
             sequence: 0,
             token,
+            tcp_sequence,
+            tcp_reset_ack: None,
             destination: None,
             ip: from,
             kind,
@@ -2610,7 +2670,7 @@ mod platform {
         trace_port: u16,
         direct_udp_ports: Option<&[u16; PROBES_PER_HOP]>,
         expected_udp_source_port: Option<u16>,
-        tcp_seed: u32,
+        tcp_seed: Option<u32>,
         received_at: Instant,
     ) -> Option<Reply> {
         let packet = IcmpPacket::decode(strip_ipv6_icmp(data)?).ok()?;
@@ -2643,15 +2703,18 @@ mod platform {
             }
             _ => return None,
         };
-        if protocol == 6
-            && u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]])
-                != tcp_probe_sequence(tcp_seed, token)
+        let tcp_sequence =
+            (protocol == 6).then(|| u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]));
+        if let (Some(sequence), Some(seed)) = (tcp_sequence, tcp_seed)
+            && sequence != tcp_probe_sequence(seed, token)
         {
             return None;
         }
         Some(Reply {
             sequence: 0,
             token,
+            tcp_sequence,
+            tcp_reset_ack: None,
             destination: None,
             ip: from,
             kind: if packet.message_type == ICMP_TIME_EXCEEDED_V6 && packet.code == 0 {
@@ -2692,6 +2755,8 @@ mod platform {
         Some(Reply {
             sequence: 0,
             token: destination.port(),
+            tcp_sequence: None,
+            tcp_reset_ack: None,
             destination: Some(destination),
             ip: error.from,
             kind: match (target.is_ipv4(), error.kind, error.code) {
@@ -2712,7 +2777,7 @@ mod platform {
         })
     }
 
-    fn embedded_sequence_v4(icmp: &[u8], target: IpAddr) -> Option<u16> {
+    fn embedded_sequence_v4(icmp: &[u8], target: IpAddr, ident: u16) -> Option<u16> {
         let IpAddr::V4(target) = target else {
             return None;
         };
@@ -2723,7 +2788,7 @@ mod platform {
         let (inner, _) = strip_ipv4(embedded)?;
         if inner.len() < 8
             || inner[0] != 8
-            || inner[4..6] != trace_ident().to_be_bytes()
+            || inner[4..6] != ident.to_be_bytes()
             || embedded[16..20] != target.octets()
         {
             return None;
@@ -2731,7 +2796,7 @@ mod platform {
         Some(u16::from_be_bytes([inner[6], inner[7]]))
     }
 
-    fn embedded_sequence_v6(payload: &[u8], target: IpAddr) -> Option<u16> {
+    fn embedded_sequence_v6(payload: &[u8], target: IpAddr, ident: u16) -> Option<u16> {
         let IpAddr::V6(target) = target else {
             return None;
         };
@@ -2739,7 +2804,7 @@ mod platform {
         (offset + 8 <= payload.len()
             && payload[24..40] == target.octets()
             && payload[offset] == 128
-            && payload[offset + 4..offset + 6] == trace_ident().to_be_bytes())
+            && payload[offset + 4..offset + 6] == ident.to_be_bytes())
         .then(|| u16::from_be_bytes([payload[offset + 6], payload[offset + 7]]))
     }
 
@@ -3323,10 +3388,11 @@ mod platform {
                 IpAddr::V4(target),
                 TraceProtocol::Udp,
                 65533,
-                TCP_SEED,
+                Some(TCP_SEED),
                 Instant::now(),
                 Some(&direct_ports),
                 Some(49000),
+                trace_ident(),
             )
             .unwrap();
             assert_eq!(reply.token, 65532);
@@ -3345,10 +3411,11 @@ mod platform {
                     IpAddr::V4(target),
                     TraceProtocol::Udp,
                     65533,
-                    TCP_SEED,
+                    Some(TCP_SEED),
                     Instant::now(),
                     Some(&direct_ports),
                     Some(49000),
+                    trace_ident(),
                 )
                 .is_none()
             );
@@ -3393,10 +3460,11 @@ mod platform {
                 IpAddr::V6(target),
                 TraceProtocol::Udp,
                 65533,
-                TCP_SEED,
+                Some(TCP_SEED),
                 Instant::now(),
                 Some(&direct_ports),
                 Some(49000),
+                trace_ident(),
             )
             .unwrap();
             assert_eq!(reply.token, 65532);
@@ -3408,10 +3476,11 @@ mod platform {
                     IpAddr::V6(target),
                     TraceProtocol::Udp,
                     65533,
-                    TCP_SEED,
+                    Some(TCP_SEED),
                     Instant::now(),
                     Some(&direct_ports),
                     Some(49001),
+                    trace_ident(),
                 )
                 .is_none()
             );
@@ -3553,6 +3622,127 @@ mod platform {
         }
 
         #[test]
+        fn continuous_tcp_replies_expose_the_probe_sequence_and_reset_ack() {
+            let source_port = 33442;
+            let target_port = 443;
+            let sequence = 0xfedc_ba98;
+            let target_v4 = Ipv4Addr::new(198, 51, 100, 1);
+            let target_v6 = Ipv6Addr::LOCALHOST;
+
+            for flags in [TCP_RST | TCP_ACK, TCP_SYN | TCP_ACK] {
+                let packet_v4 = tcp_control_packet(
+                    target_v4,
+                    Ipv4Addr::LOCALHOST,
+                    target_port,
+                    source_port,
+                    flags,
+                    sequence,
+                );
+                let packet_v6 = ipv6_tcp_control_packet(
+                    target_v6,
+                    target_v6,
+                    target_port,
+                    source_port,
+                    flags,
+                    sequence,
+                );
+                for (packet, target) in [
+                    (packet_v4, IpAddr::V4(target_v4)),
+                    (packet_v6, IpAddr::V6(target_v6)),
+                ] {
+                    let reply = parse_reply_with_ports(
+                        &packet,
+                        target,
+                        target,
+                        TraceProtocol::Tcp,
+                        target_port,
+                        None,
+                        Instant::now(),
+                        None,
+                        None,
+                        trace_ident(),
+                    )
+                    .unwrap();
+                    assert_eq!(reply.token, source_port);
+                    assert_eq!(reply.tcp_sequence, Some(sequence));
+                    assert_eq!(
+                        reply.tcp_reset_ack,
+                        (flags & TCP_SYN != 0).then_some(sequence.wrapping_add(1))
+                    );
+                    assert!(
+                        parse_reply_with_ports(
+                            &packet,
+                            target,
+                            target,
+                            TraceProtocol::Tcp,
+                            target_port,
+                            Some(TCP_SEED),
+                            Instant::now(),
+                            None,
+                            None,
+                            trace_ident(),
+                        )
+                        .is_none()
+                    );
+                }
+            }
+
+            let hop = Ipv4Addr::new(192, 0, 2, 1);
+            let embedded_v4 = ipv4_transport_packet(
+                hop,
+                target_v4,
+                6,
+                &tcp_header(source_port, target_port, TCP_SYN, sequence),
+            );
+            let packet_v4 = icmp_error(ICMP_TIME_EXCEEDED_V4, 0, &embedded_v4[..28]);
+            let mut embedded_v6 = vec![0u8; 40];
+            embedded_v6[0] = 0x60;
+            embedded_v6[4..6].copy_from_slice(&20u16.to_be_bytes());
+            embedded_v6[6] = 6;
+            embedded_v6[24..40].copy_from_slice(&target_v6.octets());
+            embedded_v6
+                .extend_from_slice(&tcp_header(source_port, target_port, TCP_SYN, sequence)[..8]);
+            let mut packet_v6 = vec![ICMP_TIME_EXCEEDED_V6, 0, 0, 0, 0, 0, 0, 0];
+            packet_v6.extend_from_slice(&embedded_v6);
+            for (packet, from, target) in [
+                (packet_v4, IpAddr::V4(hop), IpAddr::V4(target_v4)),
+                (packet_v6, IpAddr::V6(target_v6), IpAddr::V6(target_v6)),
+            ] {
+                let reply = parse_reply_with_ports(
+                    &packet,
+                    from,
+                    target,
+                    TraceProtocol::Tcp,
+                    target_port,
+                    None,
+                    Instant::now(),
+                    None,
+                    None,
+                    trace_ident(),
+                )
+                .unwrap();
+                assert_eq!(reply.token, source_port);
+                assert_eq!(reply.tcp_sequence, Some(sequence));
+                assert_eq!(reply.tcp_reset_ack, None);
+                assert!(
+                    parse_reply_with_ports(
+                        &packet,
+                        from,
+                        target,
+                        TraceProtocol::Tcp,
+                        target_port,
+                        Some(TCP_SEED),
+                        Instant::now(),
+                        None,
+                        None,
+                        trace_ident(),
+                    )
+                    .is_none()
+                );
+            }
+        }
+
+        #[test]
         fn rejects_icmp_errors_for_other_destinations_and_protocols() {
             let hop = Ipv4Addr::new(192, 0, 2, 1);
             let target = Ipv4Addr::new(198, 51, 100, 1);
@@ -3612,6 +3802,7 @@ mod platform {
                 &packet,
                 IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
                 IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+                trace_ident(),
                 received_at,
             )
             .unwrap();
@@ -3623,13 +3814,15 @@ mod platform {
         #[test]
         fn parses_ipv4_icmp_with_out_and_with_ip_header() {
             let target = Ipv4Addr::new(198, 51, 100, 1);
-            let inner = IcmpPacket::new_request(false, trace_ident(), 44, vec![0; 12]).encode();
+            let ident = trace_ident().wrapping_add(1);
+            let inner = IcmpPacket::new_request(false, ident, 44, vec![0; 12]).encode();
             let mut time_exceeded = vec![ICMP_TIME_EXCEEDED_V4, 0, 0, 0, 0, 0, 0, 0];
             time_exceeded.extend(ipv4_packet(Ipv4Addr::new(192, 0, 2, 1), target, &inner));
             let reply = parse_reply_v4(
                 &time_exceeded,
                 IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
                 IpAddr::V4(target),
+                ident,
                 Instant::now(),
             )
             .unwrap();
@@ -3637,12 +3830,13 @@ mod platform {
             assert_eq!(reply.kind, ReplyKind::Hop);
 
             let mut echo = vec![0, 0, 0, 0, 0, 0, 0, 0];
-            echo[4..6].copy_from_slice(&trace_ident().to_be_bytes());
+            echo[4..6].copy_from_slice(&ident.to_be_bytes());
             echo[6..8].copy_from_slice(&45u16.to_be_bytes());
             let reply = parse_reply_v4(
                 &echo,
                 IpAddr::V4(target),
                 IpAddr::V4(target),
+                ident,
                 Instant::now(),
             )
             .unwrap();
@@ -3653,7 +3847,8 @@ mod platform {
         #[test]
         fn parses_ipv6_with_fragment_header() {
             let received_at = Instant::now();
-            let inner = IcmpPacket::new_request(true, trace_ident(), 43, vec![0; 12]).encode();
+            let ident = trace_ident().wrapping_add(1);
+            let inner = IcmpPacket::new_request(true, ident, 43, vec![0; 12]).encode();
             let mut embedded = vec![0u8; 48];
             embedded[0] = 0x60;
             embedded[4..6].copy_from_slice(&(8u16 + inner.len() as u16).to_be_bytes());
@@ -3668,6 +3863,7 @@ mod platform {
                 &packet,
                 IpAddr::V6(Ipv6Addr::LOCALHOST),
                 IpAddr::V6(Ipv6Addr::LOCALHOST),
+                ident,
                 received_at,
             )
             .unwrap();
@@ -3703,6 +3899,7 @@ mod platform {
                 &packet,
                 IpAddr::V6(router),
                 IpAddr::V6(target),
+                trace_ident(),
                 Instant::now(),
             )
             .unwrap();
@@ -3717,6 +3914,8 @@ mod platform {
             let reply = Reply {
                 sequence: 1,
                 token: trace_ident(),
+                tcp_sequence: None,
+                tcp_reset_ack: None,
                 destination: None,
                 ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 kind: ReplyKind::Reached,
@@ -3739,7 +3938,10 @@ mod platform {
                 )
                 .is_none()
             );
-            assert!(embedded_sequence_v4(&[0; 8], IpAddr::V6(Ipv6Addr::LOCALHOST)).is_none());
+            assert!(
+                embedded_sequence_v4(&[0; 8], IpAddr::V6(Ipv6Addr::LOCALHOST), trace_ident())
+                    .is_none()
+            );
         }
 
         #[cfg(windows)]
@@ -3781,6 +3983,7 @@ mod platform {
                     &packet,
                     IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
                     IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+                    trace_ident(),
                     Instant::now(),
                 )
                 .is_none()
@@ -4208,6 +4411,8 @@ mod platform {
                 vec![Reply {
                     sequence: 7,
                     token: trace_ident(),
+                    tcp_sequence: None,
+                    tcp_reset_ack: None,
                     destination: None,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     kind: ReplyKind::Reached,
@@ -4267,6 +4472,8 @@ mod platform {
                 .send(Reply {
                     sequence: 1,
                     token: trace_ident(),
+                    tcp_sequence: None,
+                    tcp_reset_ack: None,
                     destination: None,
                     ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
                     kind: ReplyKind::Hop,
@@ -4408,6 +4615,8 @@ mod platform {
                 vec![Reply {
                     sequence: 4,
                     token: trace_ident(),
+                    tcp_sequence: None,
+                    tcp_reset_ack: None,
                     destination: None,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     kind: ReplyKind::Unreachable(3),
@@ -4451,6 +4660,8 @@ mod platform {
                 .map(|sequence| Reply {
                     sequence,
                     token: trace_ident(),
+                    tcp_sequence: None,
+                    tcp_reset_ack: None,
                     destination: None,
                     ip: target,
                     kind: ReplyKind::Reached,
@@ -4490,6 +4701,8 @@ mod platform {
                     Reply {
                         sequence: 7,
                         token: trace_ident(),
+                        tcp_sequence: None,
+                        tcp_reset_ack: None,
                         destination: None,
                         ip: target,
                         kind: ReplyKind::Reached,
@@ -4498,6 +4711,8 @@ mod platform {
                     Reply {
                         sequence: 3,
                         token: trace_ident(),
+                        tcp_sequence: None,
+                        tcp_reset_ack: None,
                         destination: None,
                         ip: target,
                         kind: ReplyKind::Reached,
@@ -4527,6 +4742,8 @@ mod platform {
                     vec![Reply {
                         sequence: 3,
                         token: trace_ident(),
+                        tcp_sequence: None,
+                        tcp_reset_ack: None,
                         destination: None,
                         ip: target,
                         kind,
@@ -4563,6 +4780,8 @@ mod platform {
                     Reply {
                         sequence: 4,
                         token: trace_ident(),
+                        tcp_sequence: None,
+                        tcp_reset_ack: None,
                         destination: None,
                         ip: target,
                         kind: ReplyKind::Hop,
@@ -4571,6 +4790,8 @@ mod platform {
                     Reply {
                         sequence: 5,
                         token: trace_ident(),
+                        tcp_sequence: None,
+                        tcp_reset_ack: None,
                         destination: None,
                         ip: target,
                         kind: ReplyKind::Unreachable(3),
@@ -4625,6 +4846,8 @@ mod platform {
                 tx.send(Reply {
                     sequence: 0,
                     token: 33434,
+                    tcp_sequence: None,
+                    tcp_reset_ack: None,
                     destination: None,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     kind: ReplyKind::Reached,

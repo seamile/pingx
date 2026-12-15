@@ -45,6 +45,7 @@ const FLOW: Color = Color::Rgb(255, 214, 102);
 const PING_FRAME_INTERVAL: Duration = Duration::from_millis(100);
 const MIN_TERMINAL_WIDTH: u16 = 76;
 const MIN_TERMINAL_HEIGHT: u16 = 24;
+const LIST_PANEL_WIDTH: u16 = 27;
 
 type TuiTerminal = Terminal<CrosstermBackend<Stdout>>;
 
@@ -897,6 +898,14 @@ pub enum TuiEvent {
         settled_hops: Option<u8>,
         endpoint: Option<TuiTraceNode>,
     },
+    TraceLiveUpdate {
+        hops: Vec<TuiTraceLiveHop>,
+        sent_hops: u8,
+        settled_hops: u8,
+        terminal_hop: Option<u8>,
+        endpoint: Option<TuiTraceLiveEndpoint>,
+        status: String,
+    },
     #[serde(skip)]
     Navigate(i8),
     #[serde(skip)]
@@ -929,6 +938,21 @@ pub enum TuiEvent {
 pub struct TuiTraceHop {
     pub ttl: u8,
     pub nodes: Vec<TuiTraceNode>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TuiTraceLiveHop {
+    pub hop: TuiTraceHop,
+    pub stats: TuiPingStats,
+    pub settled: u64,
+    pub node_recency: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TuiTraceLiveEndpoint {
+    pub node: TuiTraceNode,
+    pub stats: TuiPingStats,
+    pub settled: u64,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1043,10 +1067,33 @@ enum TraceFlowPhase {
         started_at: Instant,
         duration: Duration,
     },
+    LiveDrawing,
     Waiting,
     Flowing {
         started_at: Instant,
     },
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct TraceEdgeKey {
+    from_step: u16,
+    from_ip: String,
+    to_step: u16,
+    to_ip: String,
+}
+
+#[derive(Clone, Debug)]
+struct TraceEdgeAnimation {
+    from: (f64, f64),
+    to: (f64, f64),
+    started_at: Instant,
+    duration: Duration,
+}
+
+struct TraceRouteEdge {
+    key: TraceEdgeKey,
+    from: (f64, f64),
+    to: (f64, f64),
 }
 
 #[derive(Default)]
@@ -1062,10 +1109,16 @@ struct TraceState {
     ripple_selected: Option<(Option<u8>, String)>,
     ripple_started_at: Option<Instant>,
     flow_phase: TraceFlowPhase,
+    edge_animations: BTreeMap<TraceEdgeKey, TraceEdgeAnimation>,
+    route_nodes: BTreeMap<u8, TuiTraceNode>,
     probe_finished: bool,
     settled_hops: Option<u8>,
     hops: Vec<TuiTraceHop>,
     endpoint: Option<TuiTraceNode>,
+    live: bool,
+    live_hops: BTreeMap<u8, TuiTraceLiveHop>,
+    endpoint_stats: Option<(TuiPingStats, u64)>,
+    geo: Option<crate::geoip::GeoIpManager>,
     map_cache: std::cell::RefCell<Option<map::MapCache>>,
     map_view_cache: std::cell::RefCell<Option<map::ViewCache>>,
     notifications: Notifications,
@@ -2351,11 +2404,102 @@ fn update_trace(state: &mut TraceState, event: TuiEvent) {
             state.ripple_selected = None;
             state.ripple_started_at = None;
             state.flow_phase = TraceFlowPhase::Probing;
+            state.edge_animations.clear();
+            state.route_nodes.clear();
             state.probe_finished = false;
+            state.sent_hops = 0;
             state.settled_hops = None;
             state.hops.clear();
             state.endpoint = None;
+            state.live = false;
+            state.live_hops.clear();
+            state.endpoint_stats = None;
+            state.geo = None;
             state.map_view_cache.get_mut().take();
+        }
+        TuiEvent::TraceLiveUpdate {
+            hops,
+            sent_hops,
+            settled_hops,
+            terminal_hop,
+            endpoint,
+            status,
+        } => {
+            let selected = trace::selected_identity(state).map(|(ttl, ip)| (ttl, ip.to_owned()));
+            let selected_ttl = trace::selected_row_ttl(state);
+            let previous = trace::animated_route(state);
+            if !state.live {
+                state.live = true;
+                state.geo = match crate::geoip::GeoIpManager::new() {
+                    Ok(geo) => Some(geo),
+                    Err(_) => {
+                        state
+                            .notifications
+                            .error(crate::geoip::missing_database_message());
+                        None
+                    }
+                };
+            }
+            for mut update in hops {
+                let ttl = update.hop.ttl;
+                let previous = state.live_hops.get(&ttl);
+                for node in &mut update.hop.nodes {
+                    let known =
+                        previous.and_then(|hop| hop.hop.nodes.iter().find(|old| old.ip == node.ip));
+                    annotate_trace_node(node, known, state.geo.as_ref());
+                }
+                if let Some(node) = state.route_nodes.get(&ttl) {
+                    if !update.hop.nodes.iter().any(|current| current.ip == node.ip) {
+                        update.hop.nodes.push(node.clone());
+                    }
+                } else if let Some(node) = update
+                    .hop
+                    .nodes
+                    .iter()
+                    .find(|node| node.latitude.is_some() && node.longitude.is_some())
+                {
+                    state.route_nodes.insert(ttl, node.clone());
+                }
+                state.live_hops.insert(ttl, update);
+            }
+            state.sent_hops = terminal_hop.map_or(sent_hops, |ttl| ttl.min(sent_hops));
+            state.settled_hops = Some(settled_hops.min(state.sent_hops));
+            state.hops = state
+                .live_hops
+                .range(..=state.sent_hops)
+                .map(|(_, hop)| hop.hop.clone())
+                .collect();
+            state.endpoint_stats = endpoint
+                .as_ref()
+                .map(|endpoint| (endpoint.stats, endpoint.settled));
+            state.endpoint = endpoint.map(|mut endpoint| {
+                let known = state
+                    .endpoint
+                    .as_ref()
+                    .filter(|old| old.ip == endpoint.node.ip);
+                annotate_trace_node(&mut endpoint.node, known, state.geo.as_ref());
+                endpoint.node
+            });
+            state.status = status;
+            state.selected = selected
+                .as_ref()
+                .and_then(|(ttl, ip)| {
+                    trace::row_for_identity(&state.hops, state.endpoint.as_ref(), *ttl, ip)
+                })
+                .or_else(|| selected_ttl.and_then(|ttl| trace::row_for_ttl(state, ttl)))
+                .or_else(|| {
+                    selected
+                        .as_ref()
+                        .filter(|(ttl, ip)| ttl.is_none() && *ip == state.target_ip)?;
+                    trace::row_for_identity(&state.hops, None, terminal_hop, &state.target_ip)
+                })
+                .unwrap_or_else(|| {
+                    state
+                        .selected
+                        .min(trace::row_count(state).saturating_sub(1))
+                });
+            refresh_trace_ripple(state);
+            update_trace_animation(state, &previous);
         }
         TuiEvent::TraceUpdate {
             mut hops,
@@ -2429,6 +2573,30 @@ fn update_trace(state: &mut TraceState, event: TuiEvent) {
         }
         TuiEvent::Error(error) => state.notifications.error(error),
         _ => {}
+    }
+}
+
+fn annotate_trace_node(
+    node: &mut TuiTraceNode,
+    known: Option<&TuiTraceNode>,
+    geo: Option<&crate::geoip::GeoIpManager>,
+) {
+    if let Some(known) = known {
+        node.location.clone_from(&known.location);
+        node.latitude = known.latitude;
+        node.longitude = known.longitude;
+        node.country.clone_from(&known.country);
+    } else if let Ok(ip) = node.ip.parse()
+        && !crate::geoip::is_internal_ip(ip)
+    {
+        node.location = crate::geoip::ip_location_label(geo, ip);
+        if let Some(geo) = geo {
+            if let Some((latitude, longitude)) = geo.lookup_coordinates(ip) {
+                node.latitude = Some(latitude);
+                node.longitude = Some(longitude);
+            }
+            node.country = geo.country_code(ip);
+        }
     }
 }
 
@@ -2516,6 +2684,10 @@ fn refresh_trace_ripple(state: &mut TraceState) {
 }
 
 fn update_trace_animation(state: &mut TraceState, previous: &[(f64, f64)]) {
+    if state.live {
+        sync_live_edge_animations(state, Instant::now());
+        return;
+    }
     let route = trace::animated_route(state);
     if route == previous
         && !(state.probe_finished && matches!(state.flow_phase, TraceFlowPhase::Waiting))
@@ -2532,9 +2704,64 @@ fn update_trace_animation(state: &mut TraceState, previous: &[(f64, f64)]) {
         TraceFlowPhase::Probing => 0,
         TraceFlowPhase::Drawing { to, .. } if to < shared => return,
         TraceFlowPhase::Drawing { from, .. } => from.min(last_shared),
+        TraceFlowPhase::LiveDrawing => return,
         TraceFlowPhase::Waiting | TraceFlowPhase::Flowing { .. } => last_shared,
     };
-    state.flow_phase = next_trace_phase(&route, from, Instant::now(), state.probe_finished);
+    state.flow_phase = next_trace_phase(
+        &route,
+        from,
+        Instant::now(),
+        state.live || state.probe_finished,
+    );
+}
+
+fn sync_live_edge_animations(state: &mut TraceState, now: Instant) {
+    let edges = trace::animated_edges(state);
+    let initial_drawing = !matches!(state.flow_phase, TraceFlowPhase::Flowing { .. });
+    let previous_last_step = state.edge_animations.keys().map(|key| key.to_step).max();
+    let mut tail_end = state
+        .edge_animations
+        .values()
+        .map(|animation| animation.started_at + animation.duration)
+        .max()
+        .unwrap_or(now);
+    let mut animations = BTreeMap::new();
+    let mut added_edge = false;
+    for TraceRouteEdge { key, from, to } in edges {
+        let animation = state
+            .edge_animations
+            .remove(&key)
+            .filter(|animation| same_point(animation.from, from) && same_point(animation.to, to))
+            .unwrap_or_else(|| {
+                added_edge = true;
+                let started_at = if initial_drawing
+                    && previous_last_step.is_none_or(|step| key.from_step >= step)
+                {
+                    now.max(tail_end)
+                } else {
+                    now
+                };
+                let duration = trace::drawing_duration(&[from, to]);
+                tail_end = tail_end.max(started_at + duration);
+                TraceEdgeAnimation {
+                    from,
+                    to,
+                    started_at,
+                    duration,
+                }
+            });
+        animations.insert(key, animation);
+    }
+    state.edge_animations = animations;
+    if initial_drawing && state.edge_animations.is_empty() {
+        state.flow_phase = TraceFlowPhase::Probing;
+    } else if added_edge && !matches!(state.flow_phase, TraceFlowPhase::Flowing { .. }) {
+        state.flow_phase = TraceFlowPhase::LiveDrawing;
+    }
+}
+
+fn same_point(left: (f64, f64), right: (f64, f64)) -> bool {
+    left.0.to_bits() == right.0.to_bits() && left.1.to_bits() == right.1.to_bits()
 }
 
 fn next_trace_phase(
@@ -2563,6 +2790,24 @@ fn next_trace_phase(
 }
 
 fn advance_trace_animation(state: &mut TraceState, now: Instant) {
+    if state.live {
+        if state.flow_phase == TraceFlowPhase::LiveDrawing
+            && state.settled_hops.is_some_and(|ttl| ttl >= state.sent_hops)
+            && (state.probe_finished
+                || state.sent_hops >= state.max_hops
+                || state
+                    .hops
+                    .iter()
+                    .any(|hop| hop.nodes.iter().any(|node| node.destination)))
+            && state
+                .edge_animations
+                .values()
+                .all(|edge| now >= edge.started_at + edge.duration)
+        {
+            state.flow_phase = TraceFlowPhase::Flowing { started_at: now };
+        }
+        return;
+    }
     if let TraceFlowPhase::Drawing {
         to,
         started_at,
@@ -2575,7 +2820,7 @@ fn advance_trace_animation(state: &mut TraceState, now: Instant) {
             &trace::animated_route(state),
             to,
             started_at + duration,
-            state.probe_finished,
+            state.live || state.probe_finished,
         );
     }
 }
