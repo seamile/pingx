@@ -168,7 +168,7 @@ mod macos {
     const STATE_DIR: &str = "/Library/Application Support/PingX";
     const STATE_PATH: &str = "/Library/Application Support/PingX/helper.json";
     const SOCKET_PATH: &str = "/var/run/pingx-helper.sock";
-    const PROTOCOL_VERSION: u16 = 17;
+    const PROTOCOL_VERSION: u16 = 18;
     const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
     const MAX_REQUEST: usize = 1024 * 1024;
     const MAX_RESPONSE: usize = 4 * 1024 * 1024;
@@ -262,6 +262,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
         #[serde(default)]
         target_ip: Option<String>,
         size: Option<usize>,
+        interval_ns: u64,
         timeout_ns: u64,
         interface: Option<String>,
         ipv4: bool,
@@ -309,6 +310,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 target: target.clone(),
                 target_ip: None,
                 size: cli.size,
+                interval_ns: duration_ns(cli.interval)?,
                 timeout_ns: duration_ns(cli.timeout)?,
                 interface: cli.interface.clone(),
                 ipv4: cli.ipv4,
@@ -451,6 +453,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 anyhow::ensure!(!trace.tcp || !trace.udp, "TCP and UDP modes conflict");
                 anyhow::ensure!(!trace.ipv4 || !trace.ipv6, "IPv4 and IPv6 modes conflict");
                 anyhow::ensure!(trace.timeout_ns > 0, "timeout must be positive");
+                anyhow::ensure!(trace.interval_ns > 0, "interval must be positive");
                 anyhow::ensure!(
                     (1..=255).contains(&trace.max_hops),
                     "max hops must be 1..=255"
@@ -531,7 +534,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
             Cli {
                 targets: vec![self.target.clone()],
                 count: None,
-                interval: Duration::from_secs(1),
+                interval: Duration::from_nanos(self.interval_ns),
                 timeout: Duration::from_nanos(self.timeout_ns),
                 deadline: None,
                 ttl: 64,
@@ -1920,6 +1923,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 target: "example.com".to_string(),
                 target_ip: None,
                 size: None,
+                interval_ns: 1_000_000_000,
                 timeout_ns: 1_000_000_000,
                 interface: None,
                 ipv4: false,
@@ -2318,6 +2322,24 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
             };
             assert_eq!(ping.sort, crate::cli::SortMode::Mdev);
             assert_eq!(ping.to_cli().sort, crate::cli::SortMode::Mdev);
+        }
+
+        #[test]
+        fn trace_interval_survives_helper_serialization() {
+            let mut cli = cli_with_targets(&["192.0.2.1"]);
+            cli.traceroute = true;
+            cli.output = Some(crate::cli::OutputMode::Tui);
+            cli.interval = Duration::from_millis(200);
+            let operation = operation_from_cli(&cli).unwrap().unwrap();
+            let encoded = serde_json::to_vec(&operation).unwrap();
+            let decoded: Operation = serde_json::from_slice(&encoded).unwrap();
+            validate_operation(&decoded).unwrap();
+            let Operation::Trace(mut trace) = decoded else {
+                panic!()
+            };
+            assert_eq!(trace.to_cli().interval, cli.interval);
+            trace.interval_ns = 0;
+            assert!(validate_operation(&Operation::Trace(trace)).is_err());
         }
 
         #[test]

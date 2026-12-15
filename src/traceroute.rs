@@ -508,7 +508,7 @@ mod platform {
                 .as_ref()
                 .expect("traceroute TUI has an update channel");
             return tokio::select! {
-                result = run_live_trace(request, updates) => result,
+                result = run_live_trace(request, updates, cli.interval) => result,
                 _ = updates.closed() => Ok(()),
                 result = tokio::signal::ctrl_c() => result.map_err(Into::into),
                 _ = async {

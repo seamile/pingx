@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-const ROUND_INTERVAL: Duration = Duration::from_secs(1);
 const UPDATE_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_NODES_PER_HOP: usize = 8;
 const MAX_TERMINAL_MISSES: u8 = 3;
@@ -30,7 +29,7 @@ struct Observation {
 struct Hop {
     stats: PingStats,
     nodes: Vec<Observation>,
-    pending: bool,
+    latest_result: u64,
     dirty: bool,
     unreachable: Option<u8>,
 }
@@ -40,7 +39,7 @@ impl Hop {
         Self {
             stats: PingStats::new(String::new(), target),
             nodes: Vec::new(),
-            pending: false,
+            latest_result: 0,
             dirty: false,
             unreachable: None,
         }
@@ -48,7 +47,9 @@ impl Hop {
 
     fn record(&mut self, observation: Observation) {
         if let Some(node) = self.nodes.iter_mut().find(|node| node.ip == observation.ip) {
-            *node = observation;
+            if observation.sequence > node.sequence {
+                *node = observation;
+            }
             return;
         }
         if self.nodes.len() == MAX_NODES_PER_HOP {
@@ -59,6 +60,9 @@ impl Hop {
                 .min_by_key(|(_, node)| node.sequence)
                 .map(|(index, _)| index)
                 .expect("full hop has observed nodes");
+            if observation.sequence < self.nodes[oldest].sequence {
+                return;
+            }
             self.nodes.remove(oldest);
         }
         self.nodes.push(observation);
@@ -102,6 +106,7 @@ struct LiveState {
     sent_hops: u8,
     terminal: Option<u8>,
     terminal_misses: u8,
+    terminal_confirmation: u64,
     send_error: Option<io::ErrorKind>,
     dirty: bool,
 }
@@ -115,6 +120,7 @@ impl LiveState {
             sent_hops: 0,
             terminal: None,
             terminal_misses: 0,
+            terminal_confirmation: 0,
             send_error: None,
             dirty: false,
         }
@@ -134,7 +140,6 @@ impl LiveState {
         }
         let hop = self.hop_mut(ttl);
         hop.stats.record_sent(sequence);
-        hop.pending = true;
         hop.dirty = true;
         self.dirty = true;
     }
@@ -151,12 +156,15 @@ impl LiveState {
         if !hop.stats.record_trace_result(probe.sequence, rtt) {
             return;
         }
-        hop.pending = false;
         hop.dirty = true;
-        hop.unreachable = reply.and_then(|reply| match reply.kind {
-            ReplyKind::Unreachable(code) => Some(code),
-            _ => None,
-        });
+        let latest = probe.sequence > hop.latest_result;
+        if latest {
+            hop.latest_result = probe.sequence;
+            hop.unreachable = reply.and_then(|reply| match reply.kind {
+                ReplyKind::Unreachable(code) => Some(code),
+                _ => None,
+            });
+        }
         if let Some((reply, rtt)) = sample.zip(rtt) {
             hop.record(Observation {
                 ip: reply.ip,
@@ -166,17 +174,18 @@ impl LiveState {
         }
         self.dirty = true;
         let Some(ttl) = probe.ttl else { return };
-        if destination && self.terminal.is_none_or(|terminal| ttl <= terminal) {
+        if destination && latest && self.terminal.is_none_or(|terminal| ttl <= terminal) {
             self.set_terminal(Some(ttl));
             self.terminal_misses = 0;
+            self.terminal_confirmation = probe.sequence;
             self.direct.nodes.clear();
-        } else {
-            self.miss_terminal(ttl);
+        } else if !destination {
+            self.miss_terminal(ttl, probe.sequence);
         }
     }
 
-    fn miss_terminal(&mut self, ttl: u8) {
-        if self.terminal == Some(ttl) {
+    fn miss_terminal(&mut self, ttl: u8, sequence: u64) {
+        if self.terminal == Some(ttl) && sequence > self.terminal_confirmation {
             self.terminal_misses += 1;
             if self.terminal_misses == MAX_TERMINAL_MISSES {
                 self.set_terminal(None);
@@ -358,14 +367,16 @@ struct Sweep {
     next: u16,
     limit: u8,
     direct: bool,
+    interval: Duration,
 }
 
 impl Sweep {
-    fn new(limit: u8, direct: bool) -> Self {
+    fn new(limit: u8, direct: bool, interval: Duration) -> Self {
         Self {
             next: 1,
             limit,
             direct,
+            interval,
         }
     }
 
@@ -382,7 +393,8 @@ impl Sweep {
     }
 
     fn spacing(&self) -> Duration {
-        ROUND_INTERVAL / (u32::from(self.limit) + u32::from(self.direct))
+        (self.interval / (u32::from(self.limit) + u32::from(self.direct)))
+            .max(Duration::from_nanos(1))
     }
 }
 
@@ -417,16 +429,19 @@ async fn handle_reply(
 pub(super) async fn run_live_trace(
     request: ProbeRequest,
     updates: &mpsc::Sender<TuiEvent>,
+    interval: Duration,
 ) -> Result<()> {
     let mut transport = LiveTransport::open(&request)?;
     let mut state = LiveState::new(request.target, request.max_hops);
     let mut pending = HashMap::<u16, Pending>::new();
     let mut sequence = 0;
-    let mut next_send = Instant::now();
-    let mut next_update = next_send;
+    let mut next_update = Instant::now();
     let direct_available =
         request.enable_direct_probe && direct_probe_ttl(request.max_hops).is_some();
-    let mut sweep = Sweep::new(request.max_hops, direct_available);
+    let mut sweep = Sweep::new(request.max_hops, direct_available, interval);
+    let mut send_spacing = sweep.spacing();
+    let mut send_timer = tokio::time::interval(send_spacing);
+    send_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         while let Ok(reply) = transport.replies.try_recv() {
             handle_reply(&request, &transport, &mut pending, &mut state, reply).await;
@@ -445,71 +460,9 @@ pub(super) async fn run_live_trace(
             }
             next_update = Instant::now() + UPDATE_INTERVAL;
         }
-        if now >= next_send {
-            if transport.exhausted(request.protocol) && pending.is_empty() {
-                // Open the new UDP socket before releasing the old one so its source port differs.
-                transport = LiveTransport::open(&request)?;
-            }
-            if !transport.exhausted(request.protocol) {
-                let slot = match sweep.step() {
-                    Some(Some(ttl)) if state.terminal.is_none_or(|limit| ttl <= limit) => {
-                        Some(Some(ttl))
-                    }
-                    Some(None)
-                        if state.terminal.is_none()
-                            && !state.hops.iter().any(|hop| hop.unreachable.is_some()) =>
-                    {
-                        Some(None)
-                    }
-                    _ => {
-                        let limit = state.terminal.unwrap_or(request.max_hops);
-                        sweep = Sweep::new(limit, direct_available && state.terminal.is_none());
-                        sweep.step()
-                    }
-                };
-                if let Some(ttl) = slot
-                    && !state.hop_mut(ttl).pending
-                {
-                    sequence += 1;
-                    match transport.send(&request, ttl, sequence).await {
-                        Ok((token, probe)) => {
-                            state.sent(ttl, sequence);
-                            debug_assert!(!pending.contains_key(&token));
-                            pending.insert(token, probe);
-                        }
-                        Err(error) => {
-                            let Some(kind) = error
-                                .downcast_ref::<io::Error>()
-                                .map(io::Error::kind)
-                                .filter(|kind| {
-                                    matches!(
-                                        kind,
-                                        io::ErrorKind::HostUnreachable
-                                            | io::ErrorKind::NetworkUnreachable
-                                            | io::ErrorKind::ConnectionRefused
-                                            | io::ErrorKind::ConnectionReset
-                                    )
-                                })
-                            else {
-                                return Err(error);
-                            };
-                            state.dirty |= state.send_error != Some(kind);
-                            state.send_error = Some(kind);
-                            if let Some(ttl) = ttl {
-                                state.miss_terminal(ttl);
-                            }
-                        }
-                    }
-                }
-            }
-            next_send = Instant::now() + sweep.spacing();
-        }
-        let wake = pending
-            .values()
-            .map(|probe| probe.deadline)
-            .fold(next_send, Instant::min);
+        let wake = pending.values().map(|probe| probe.deadline).min();
         let wake = if state.dirty {
-            wake.min(next_update)
+            Some(wake.map_or(next_update, |wake| wake.min(next_update)))
         } else {
             wake
         };
@@ -518,7 +471,82 @@ pub(super) async fn run_live_trace(
                 let reply = reply.context("traceroute receiver stopped")?;
                 handle_reply(&request, &transport, &mut pending, &mut state, reply).await;
             }
-            _ = tokio::time::sleep_until(wake.into()) => {}
+            _ = async {
+                if let Some(wake) = wake {
+                    tokio::time::sleep_until(wake.into()).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            _ = send_timer.tick() => {
+                if transport.exhausted(request.protocol) && pending.is_empty() {
+                    // Open the new UDP socket before releasing the old one so its source port differs.
+                    transport = LiveTransport::open(&request)?;
+                }
+                if !transport.exhausted(request.protocol) {
+                    let slot = match sweep.step() {
+                        Some(Some(ttl)) if state.terminal.is_none_or(|limit| ttl <= limit) => {
+                            Some(Some(ttl))
+                        }
+                        Some(None)
+                            if state.terminal.is_none()
+                                && !state.hops.iter().any(|hop| hop.unreachable.is_some()) =>
+                        {
+                            Some(None)
+                        }
+                        _ => {
+                            let limit = state.terminal.unwrap_or(request.max_hops);
+                            sweep = Sweep::new(
+                                limit,
+                                direct_available && state.terminal.is_none(),
+                                interval,
+                            );
+                            sweep.step()
+                        }
+                    };
+                    if let Some(ttl) = slot {
+                        sequence += 1;
+                        match transport.send(&request, ttl, sequence).await {
+                            Ok((token, probe)) => {
+                                state.sent(ttl, sequence);
+                                debug_assert!(!pending.contains_key(&token));
+                                pending.insert(token, probe);
+                            }
+                            Err(error) => {
+                                let Some(kind) = error
+                                    .downcast_ref::<io::Error>()
+                                    .map(io::Error::kind)
+                                    .filter(|kind| {
+                                        matches!(
+                                            kind,
+                                            io::ErrorKind::HostUnreachable
+                                                | io::ErrorKind::NetworkUnreachable
+                                                | io::ErrorKind::ConnectionRefused
+                                                | io::ErrorKind::ConnectionReset
+                                        )
+                                    })
+                                else {
+                                    return Err(error);
+                                };
+                                state.dirty |= state.send_error != Some(kind);
+                                state.send_error = Some(kind);
+                                if let Some(ttl) = ttl {
+                                    state.miss_terminal(ttl, sequence);
+                                }
+                            }
+                        }
+                    }
+                }
+                let spacing = sweep.spacing();
+                if spacing != send_spacing {
+                    send_spacing = spacing;
+                    send_timer = tokio::time::interval_at(
+                        tokio::time::Instant::now() + spacing,
+                        spacing,
+                    );
+                    send_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                }
+            }
         }
     }
 }
@@ -550,6 +578,101 @@ mod tests {
             kind,
             received_at: probe.started + Duration::from_millis(15),
         }
+    }
+
+    #[test]
+    fn sweep_spaces_probes_across_the_configured_interval() {
+        let interval = Duration::from_millis(800);
+        let without_direct_probe = Sweep::new(4, false, interval);
+        let with_direct_probe = Sweep::new(4, true, interval);
+        assert_eq!(without_direct_probe.spacing(), Duration::from_millis(200));
+        assert_eq!(with_direct_probe.spacing(), Duration::from_millis(160));
+        assert_eq!(without_direct_probe.spacing() * 4, interval);
+        assert_eq!(with_direct_probe.spacing() * 5, interval);
+        assert!(
+            !Sweep::new(255, false, Duration::from_nanos(1))
+                .spacing()
+                .is_zero()
+        );
+    }
+
+    #[test]
+    fn overlapping_probes_settle_independently_and_keep_the_newest_observation() {
+        let target = "192.0.2.8".parse().unwrap();
+        let router = "192.0.2.1".parse().unwrap();
+        let mut state = LiveState::new(target, 4);
+        let probes = [
+            pending(Some(2), 1),
+            pending(Some(2), 2),
+            pending(Some(2), 3),
+        ];
+        for probe in &probes {
+            state.sent(probe.ttl, probe.sequence);
+        }
+        let TuiEvent::TraceLiveUpdate { hops, .. } = state.snapshot() else {
+            panic!()
+        };
+        assert_eq!(
+            (hops[0].stats.sent, hops[0].stats.received, hops[0].settled),
+            (3, 0, 0)
+        );
+
+        let newest = reply(&probes[2], router, ReplyKind::Hop);
+        state.settle(&probes[2], Some(newest));
+        let mut oldest = reply(&probes[0], router, ReplyKind::Unreachable(1));
+        oldest.received_at = probes[0].started + Duration::from_millis(200);
+        state.settle(&probes[0], Some(oldest));
+        state.settle(&probes[0], Some(oldest));
+        assert_eq!(state.hops[1].unreachable, None);
+        let TuiEvent::TraceLiveUpdate { hops, .. } = state.snapshot() else {
+            panic!()
+        };
+        assert_eq!(
+            (hops[0].stats.sent, hops[0].stats.received, hops[0].settled),
+            (3, 2, 2)
+        );
+        assert_eq!(hops[0].stats.received, hops[0].settled);
+        assert_eq!(hops[0].hop.nodes[0].rtt_ms, 15.0);
+        assert_eq!(hops[0].stats.last_ms, Some(15.0));
+
+        state.settle(&probes[1], None);
+        let TuiEvent::TraceLiveUpdate { hops, .. } = state.snapshot() else {
+            panic!()
+        };
+        assert_eq!(
+            (hops[0].stats.sent, hops[0].stats.received, hops[0].settled),
+            (3, 2, 3)
+        );
+    }
+
+    #[test]
+    fn older_timeouts_do_not_override_a_newer_terminal_confirmation() {
+        let target = "192.0.2.8".parse().unwrap();
+        let mut state = LiveState::new(target, 4);
+        let confirmation = pending(Some(2), 4);
+        let older = [
+            pending(Some(2), 1),
+            pending(Some(2), 2),
+            pending(Some(2), 3),
+        ];
+        for probe in older.iter().chain([&confirmation]) {
+            state.sent(probe.ttl, probe.sequence);
+        }
+        state.settle(
+            &confirmation,
+            Some(reply(&confirmation, target, ReplyKind::Reached)),
+        );
+        for probe in &older {
+            state.settle(probe, None);
+        }
+        assert_eq!(state.terminal, Some(2));
+        assert_eq!(state.terminal_misses, 0);
+        for sequence in [7, 5, 6] {
+            let missed = pending(Some(2), sequence);
+            state.sent(missed.ttl, missed.sequence);
+            state.settle(&missed, None);
+        }
+        assert_eq!(state.terminal, None);
     }
 
     #[test]

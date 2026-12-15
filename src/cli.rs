@@ -480,6 +480,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(cli.count, Some(2));
+        assert_eq!(cli.interval, Duration::from_millis(200));
         assert_eq!(cli.size, Some(32));
         assert!(cli.quiet);
     }

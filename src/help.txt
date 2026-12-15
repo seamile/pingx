@@ -60,8 +60,8 @@ Notes:
   • ICMP/TCP/UDP Ping probes all resolved addresses; HTTP selects one address.
   • -T, -U, and -H are mutually exclusive; so are -4 and -6.
   • --ts-fmt requires -D: unix uses [seconds.microseconds], iso uses UTC RFC 3339.
-  • Traceroute rejects HTTP/GeoIP modes and ignores -c, -i, -w, -t, -q, -S, and --header.
-    TUI probes each hop every second until exit; text and JSON use three probes per hop.
+  • Traceroute rejects HTTP/GeoIP modes and ignores -c, -w, -t, -q, -S, and --header.
+    TUI uses -i as the probe cycle interval (default 1s); text and JSON use three probes per hop.
     JSON is emitted only after the target is reached.
   • JSON mode writes PingX-{P|R|G}-{target}.json in the current directory.
     A URL target contributes only its host; Ping and GeoIP add +N for extra targets.
