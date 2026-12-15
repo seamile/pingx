@@ -7,14 +7,14 @@ use ratatui::widgets::canvas::{Canvas, Line as CanvasLine, Points};
 use ratatui::widgets::{List, ListItem, ListState, Paragraph};
 
 const COLORS: [Color; 8] = [
-    Color::Rgb(0, 80, 255),
-    Color::Rgb(0, 200, 0),
-    Color::Rgb(255, 230, 0),
-    Color::Rgb(255, 0, 0),
-    Color::Rgb(160, 0, 255),
-    Color::Rgb(0, 255, 255),
-    Color::Rgb(255, 128, 0),
-    Color::Rgb(255, 0, 200),
+    Color::Rgb(68, 136, 255),
+    Color::Rgb(136, 238, 51),
+    Color::Rgb(255, 238, 68),
+    Color::Rgb(255, 60, 60),
+    Color::Rgb(255, 68, 238),
+    Color::Rgb(68, 230, 255),
+    Color::Rgb(255, 153, 0),
+    Color::Rgb(255, 182, 193),
 ];
 
 type Segment = Vec<(f64, f64)>;
