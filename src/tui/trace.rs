@@ -35,38 +35,102 @@ struct FlowSegment {
 }
 
 struct TraceLayout {
+    portrait: bool,
     header: Rect,
     map: Rect,
     hops: Rect,
+    statistics: Option<Rect>,
     footer: Rect,
 }
 
-fn trace_layout(area: Rect) -> TraceLayout {
+type HopRow = (Option<String>, String, String);
+
+struct TracePanes {
+    rows: [Vec<HopRow>; 2],
+}
+
+impl TracePanes {
+    fn new(state: &TraceState) -> Self {
+        let groups = hop_groups(state);
+        let split = groups.len().div_ceil(2);
+        let mut rows: [Vec<HopRow>; 2] = [Vec::new(), Vec::new()];
+        for (index, group) in groups.into_iter().enumerate() {
+            rows[usize::from(index >= split)].extend(group);
+        }
+        Self { rows }
+    }
+
+    fn row_counts(&self) -> [usize; 2] {
+        [self.rows[0].len(), self.rows[1].len()]
+    }
+
+    fn locate(&self, global: usize) -> Option<(usize, usize)> {
+        let left = self.rows[0].len();
+        if global < left {
+            Some((0, global))
+        } else if global < left + self.rows[1].len() {
+            Some((1, global - left))
+        } else {
+            None
+        }
+    }
+
+    fn global_index(&self, pane: usize, row: usize) -> Option<usize> {
+        if pane >= self.rows.len() {
+            return None;
+        }
+        (row < self.rows[pane].len()).then_some(if pane == 0 {
+            row
+        } else {
+            self.rows[0].len() + row
+        })
+    }
+}
+
+fn trace_layout(area: Rect, live: bool, pane_rows: [usize; 2]) -> TraceLayout {
     let area = viewport(area);
-    let sections = Layout::vertical([
+    let [header, body, footer] = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(0),
         Constraint::Length(3),
     ])
-    .split(area);
-    let body = Layout::horizontal([Constraint::Min(0), Constraint::Percentage(LIST_PANEL_WIDTH)])
-        .split(sections[1]);
+    .areas(area);
+    let portrait = is_portrait(area);
+    let (map, hops, statistics) = if portrait {
+        let stats_height = if live { 2 * ping::STAT_PANEL_HEIGHT } else { 0 };
+        let max_rows = pane_rows.into_iter().max().unwrap_or(0);
+        let [map, hops, statistics] = Layout::vertical([
+            Constraint::Min(0),
+            Constraint::Length(targets::height_for_rows(max_rows)),
+            Constraint::Length(stats_height),
+        ])
+        .areas(body);
+        (map, hops, statistics)
+    } else {
+        let [content, hops] =
+            Layout::horizontal([Constraint::Min(0), Constraint::Percentage(LIST_PANEL_WIDTH)])
+                .areas(body);
+        let stats_height = if live {
+            ping::STAT_PANEL_HEIGHT * ping::statistics_rows(content.width, false)
+        } else {
+            0
+        };
+        let [map, statistics] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(stats_height)]).areas(content);
+        (map, hops, statistics)
+    };
     TraceLayout {
-        header: sections[0],
-        map: body[0],
-        hops: body[1],
-        footer: sections[2],
+        portrait,
+        header,
+        map,
+        hops,
+        statistics: live.then_some(statistics),
+        footer,
     }
 }
 
-fn trace_content(area: Rect, live: bool) -> (Rect, Option<Rect>) {
-    if !live {
-        return (area, None);
-    }
-    let stats_height = ping::STAT_PANEL_HEIGHT * ping::statistics_rows(area.width, false);
-    let content =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(stats_height)]).split(area);
-    (content[0], Some(content[1]))
+fn trace_layout_for(state: &TraceState, area: Rect) -> TraceLayout {
+    trace_layout(area, state.live, TracePanes::new(state).row_counts())
 }
 
 pub(super) fn row_count(state: &TraceState) -> usize {
@@ -191,7 +255,8 @@ pub(super) fn draw_trace(frame: &mut Frame, state: &TraceState) {
     if draw_minimum_size_notice(frame) {
         return;
     }
-    let layout = trace_layout(frame.area());
+    let panes = TracePanes::new(state);
+    let layout = trace_layout(frame.area(), state.live, panes.row_counts());
     draw_header(
         frame,
         layout.header,
@@ -203,9 +268,8 @@ pub(super) fn draw_trace(frame: &mut Frame, state: &TraceState) {
         &state.status,
         None,
     );
-    let (map, statistics) = trace_content(layout.map, state.live);
-    draw_map(frame, state, map);
-    if let Some(area) = statistics {
+    draw_map(frame, state, layout.map);
+    if let Some(area) = layout.statistics {
         let (stats, settled) = selected_row_ttl(state)
             .and_then(|ttl| {
                 state
@@ -221,7 +285,11 @@ pub(super) fn draw_trace(frame: &mut Frame, state: &TraceState) {
             .unwrap_or_default();
         ping::draw_statistics(frame, stats, settled, area, false);
     }
-    draw_hops(frame, state, layout.hops);
+    if layout.portrait {
+        draw_hops_grid(frame, state, layout.hops, &panes);
+    } else {
+        draw_hops(frame, state, layout.hops);
+    }
     draw_footer(
         frame,
         layout.footer,
@@ -649,29 +717,43 @@ fn trace_route_nodes(state: &TraceState) -> Vec<(u16, &TuiTraceNode)> {
 }
 
 pub(super) fn hit_test(state: &TraceState, area: Rect, column: u16, row: u16) -> Option<usize> {
-    let layout = trace_layout(area);
+    let panes = TracePanes::new(state);
+    let layout = trace_layout(area, state.live, panes.row_counts());
 
-    let hops = panel("Hops").inner(layout.hops);
-    if column >= hops.x
-        && column < hops.right()
-        && row >= hops.y.saturating_add(1)
-        && row < hops.bottom()
+    if layout.portrait
+        && let Some((pane, row)) = targets::Grid::new(
+            layout.hops,
+            panes.row_counts(),
+            panes.locate(state.selected),
+            &state.scroll,
+        )
+        .hit_test(column, row)
     {
-        let visible_height = usize::from(hops.height.saturating_sub(1));
-        if visible_height > 0 {
-            let first_visible = state
-                .selected
-                .saturating_add(1)
-                .saturating_sub(visible_height);
-            let row = first_visible + usize::from(row.saturating_sub(hops.y.saturating_add(1)));
-            if row < row_count(state) {
-                return Some(row);
+        return panes.global_index(pane, row);
+    }
+
+    if !layout.portrait {
+        let hops = panel("Hops").inner(layout.hops);
+        if column >= hops.x
+            && column < hops.right()
+            && row >= hops.y.saturating_add(1)
+            && row < hops.bottom()
+        {
+            let visible_height = usize::from(hops.height.saturating_sub(1));
+            if visible_height > 0 {
+                let first_visible = state
+                    .selected
+                    .saturating_add(1)
+                    .saturating_sub(visible_height);
+                let row = first_visible + usize::from(row.saturating_sub(hops.y.saturating_add(1)));
+                if row < row_count(state) {
+                    return Some(row);
+                }
             }
         }
     }
 
-    let (map_area, _) = trace_content(layout.map, state.live);
-    let map = panel("Map").inner(map_area);
+    let map = panel("Map").inner(layout.map);
     if column < map.x || column >= map.right() || row < map.y || row >= map.bottom() {
         return None;
     }
@@ -756,19 +838,23 @@ fn project_nodes(state: &TraceState, area: Rect, ratio: f64) -> Projection<'_> {
     }
 }
 
-pub(super) fn contains_hops(area: Rect, column: u16, row: u16) -> bool {
-    let hops = trace_layout(area).hops;
+pub(super) fn contains_hops(state: &TraceState, area: Rect, column: u16, row: u16) -> bool {
+    let hops = trace_layout_for(state, area).hops;
     hops.contains((column, row).into())
 }
 
-fn draw_hops(frame: &mut Frame, state: &TraceState, area: ratatui::layout::Rect) {
-    let block = panel(format!("Hops ({} / {})", state.sent_hops, state.max_hops));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let rows: Vec<(Option<String>, String, String)> = state
+pub(super) fn sync_scroll(state: &mut TraceState) {
+    let panes = TracePanes::new(state);
+    if let Some((pane, row)) = panes.locate(state.selected) {
+        state.scroll.select(pane, row);
+    }
+}
+
+fn hop_groups(state: &TraceState) -> Vec<Vec<HopRow>> {
+    let mut groups: Vec<Vec<HopRow>> = state
         .hops
         .iter()
-        .flat_map(|hop| {
+        .map(|hop| {
             if hop.nodes.is_empty() {
                 vec![(Some(hop.ttl.to_string()), "*".into(), "*".into())]
             } else {
@@ -785,14 +871,80 @@ fn draw_hops(frame: &mut Frame, state: &TraceState, area: ratatui::layout::Rect)
                     .collect()
             }
         })
-        .chain(state.endpoint.iter().map(|node| {
-            (
-                Some("?".into()),
-                node.ip.clone(),
-                format!("{:.3} ms", node.rtt_ms),
-            )
-        }))
         .collect();
+    if let Some(node) = &state.endpoint {
+        let row = (
+            Some("?".into()),
+            node.ip.clone(),
+            format!("{:.3} ms", node.rtt_ms),
+        );
+        if let Some(last) = groups.last_mut() {
+            last.push(row);
+        } else {
+            groups.push(vec![row]);
+        }
+    }
+    groups
+}
+
+fn hop_rows(state: &TraceState) -> Vec<HopRow> {
+    hop_groups(state).into_iter().flatten().collect()
+}
+
+fn draw_hops_grid(
+    frame: &mut Frame,
+    state: &TraceState,
+    area: ratatui::layout::Rect,
+    panes: &TracePanes,
+) {
+    let title = format!("Hops ({} / {})", state.sent_hops, state.max_hops);
+    let rtt_width = if state.live {
+        0
+    } else {
+        panes
+            .rows
+            .iter()
+            .flatten()
+            .map(|row| row.2.width() as u16)
+            .max()
+            .unwrap_or(3)
+            .max(3)
+    };
+    let hop_width = 3;
+    targets::Grid::new(
+        area,
+        panes.row_counts(),
+        panes.locate(state.selected),
+        &state.scroll,
+    )
+    .draw(frame, title, |pane, row, width| {
+        let (hop, ip, rtt) = panes.rows[pane].get(row)?;
+        let mut spans = vec![
+            Span::raw(format!("{:>3}", hop.as_deref().unwrap_or_default())),
+            Span::raw("  "),
+        ];
+        let ip_width = if state.live {
+            width.saturating_sub(hop_width + 2)
+        } else {
+            width.saturating_sub(hop_width + 2 + 2 + rtt_width)
+        };
+        spans.push(Span::raw(truncate(ip, ip_width)));
+        if !state.live {
+            spans.push(Span::raw("  "));
+            spans.push(Span::raw(format!(
+                "{rtt:>width$}",
+                width = usize::from(rtt_width)
+            )));
+        }
+        Some(Line::from(spans).style(Style::default().fg(theme().text)))
+    });
+}
+
+fn draw_hops(frame: &mut Frame, state: &TraceState, area: ratatui::layout::Rect) {
+    let rows = hop_rows(state);
+    let block = panel(format!("Hops ({} / {})", state.sent_hops, state.max_hops));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
     let hop_width = 3;
     let rtt_width = if state.live {
         0
@@ -866,11 +1018,6 @@ mod tests {
             country: None,
             destination,
         }
-    }
-
-    fn trace_areas(area: Rect) -> (Rect, Rect) {
-        let layout = trace_layout(area);
-        (layout.map, layout.hops)
     }
 
     fn live_hop(hop: TuiTraceHop, sent: u64, recency: &[&str]) -> TuiTraceLiveHop {
@@ -1467,10 +1614,9 @@ mod tests {
             state.selected = selected;
             terminal.draw(|frame| draw_trace(frame, &state)).unwrap();
             let buffer = terminal.backend().buffer();
-            let layout = trace_layout(buffer.area);
-            let (map, statistics) = trace_content(layout.map, true);
-            let statistics = statistics.unwrap();
-            assert_eq!(map.bottom(), statistics.y);
+            let layout = trace_layout_for(&state, buffer.area);
+            let statistics = layout.statistics.unwrap();
+            assert_eq!(layout.map.bottom(), statistics.y);
             let stats_text: String = (statistics.y..statistics.bottom())
                 .flat_map(|y| (statistics.x..statistics.right()).map(move |x| (x, y)))
                 .map(|position| buffer[position].symbol())
@@ -1484,10 +1630,215 @@ mod tests {
             assert!(!hops_text.contains("RTT"));
             assert!(!hops_text.contains("123.456"));
         }
-        let layout = trace_layout(Rect::new(0, 0, 76, 24));
-        let (map, stats) = trace_content(layout.map, true);
-        assert_eq!(stats.unwrap().height, 2 * ping::STAT_PANEL_HEIGHT);
-        assert!(map.height > 0);
+        let layout = trace_layout_for(&state, Rect::new(0, 0, 76, 24));
+        assert_eq!(
+            layout.statistics.unwrap().height,
+            2 * ping::STAT_PANEL_HEIGHT
+        );
+        assert!(layout.map.height > 0);
+    }
+
+    #[test]
+    fn portrait_hops_scroll_and_select_between_map_and_statistics() {
+        let area = Rect::new(0, 0, 76, 59);
+        let mut state = TraceState {
+            live: true,
+            hops: (1..=16)
+                .map(|ttl| TuiTraceHop {
+                    ttl,
+                    nodes: vec![node(&format!("192.0.2.{ttl}"), 1.0, None, None, false)],
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let layout = trace_layout_for(&state, area);
+        let stats = layout.statistics.unwrap();
+        let columns: [Rect; 2] =
+            Layout::horizontal([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
+                .areas(layout.hops);
+        assert_eq!(layout.hops.height, 8);
+        assert_eq!(layout.hops.width, area.width);
+        assert_eq!(layout.map.bottom(), layout.hops.y);
+        assert_eq!(layout.hops.bottom(), stats.y);
+        assert_eq!(stats.bottom(), layout.footer.y);
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
+        terminal.draw(|frame| draw_trace(frame, &state)).unwrap();
+        let hops = panel("Hops").inner(layout.hops);
+        assert_eq!(hops.height, 6);
+        let row_text = |terminal: &Terminal<ratatui::backend::TestBackend>, row: u16| {
+            (hops.x..hops.right())
+                .map(|column| terminal.backend().buffer()[(column, row)].symbol())
+                .collect::<String>()
+        };
+        let first_row = row_text(&terminal, hops.y);
+        let last_row = row_text(&terminal, hops.y + hops.height - 1);
+        assert!(first_row.contains("192.0.2.1"));
+        assert!(first_row.contains("192.0.2.9"));
+        assert!(last_row.contains("192.0.2.6"));
+        assert!(last_row.contains("192.0.2.14"));
+        assert_eq!(hit_test(&state, area, columns[0].x + 2, hops.y), Some(0));
+        assert_eq!(hit_test(&state, area, columns[1].x + 2, hops.y), Some(8));
+
+        for _ in 0..7 {
+            update_trace(&mut state, TuiEvent::Navigate(1));
+        }
+        assert_eq!(state.selected, 7);
+        terminal.draw(|frame| draw_trace(frame, &state)).unwrap();
+        let first_row = row_text(&terminal, hops.y);
+        let last_row = row_text(&terminal, hops.y + hops.height - 1);
+        assert!(first_row.contains("192.0.2.3"));
+        assert!(first_row.contains("192.0.2.9"));
+        assert!(last_row.contains("192.0.2.8"));
+        assert!(last_row.contains("192.0.2.14"));
+
+        update_trace(&mut state, TuiEvent::Navigate(1));
+        assert_eq!(state.selected, 8);
+        terminal.draw(|frame| draw_trace(frame, &state)).unwrap();
+        let first_row = row_text(&terminal, hops.y);
+        let last_row = row_text(&terminal, hops.y + hops.height - 1);
+        assert!(first_row.contains("192.0.2.3"));
+        assert!(first_row.contains("192.0.2.9"));
+        assert!(last_row.contains("192.0.2.8"));
+        assert!(last_row.contains("192.0.2.14"));
+
+        for _ in 0..7 {
+            update_trace(&mut state, TuiEvent::Navigate(1));
+        }
+        assert_eq!(state.selected, 15);
+        terminal.draw(|frame| draw_trace(frame, &state)).unwrap();
+        let first_row = row_text(&terminal, hops.y);
+        let last_row = row_text(&terminal, hops.y + hops.height - 1);
+        assert!(first_row.contains("192.0.2.3"));
+        assert!(first_row.contains("192.0.2.11"));
+        assert!(last_row.contains("192.0.2.8"));
+        assert!(last_row.contains("192.0.2.16"));
+        assert_eq!(hit_test(&state, area, columns[0].x + 2, hops.y), Some(2));
+        assert_eq!(hit_test(&state, area, columns[1].x + 2, hops.y), Some(10));
+    }
+
+    #[test]
+    fn portrait_hops_split_by_hop_and_keep_nodes_together() {
+        let mut hops = (1..=16)
+            .map(|ttl| TuiTraceHop {
+                ttl,
+                nodes: vec![node(&format!("192.0.2.{ttl}"), 1.0, None, None, false)],
+            })
+            .collect::<Vec<_>>();
+        hops[0]
+            .nodes
+            .push(node("192.0.2.101", 2.0, None, None, false));
+        let state = TraceState {
+            live: true,
+            hops,
+            ..Default::default()
+        };
+        let area = Rect::new(0, 0, 76, 59);
+        let layout = trace_layout_for(&state, area);
+        assert_eq!(layout.hops.height, 8);
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
+        terminal.draw(|frame| draw_trace(frame, &state)).unwrap();
+        let hops = panel("Hops").inner(layout.hops);
+        let row_text = |row: u16| {
+            (hops.x..hops.right())
+                .map(|column| terminal.backend().buffer()[(column, row)].symbol())
+                .collect::<String>()
+        };
+        let first_row = row_text(hops.y);
+        let second_row = row_text(hops.y + 1);
+        assert!(first_row.contains("192.0.2.1"));
+        assert!(first_row.contains("192.0.2.9"));
+        assert!(second_row.contains("192.0.2.101"));
+        assert!(second_row.contains("192.0.2.10"));
+    }
+
+    #[test]
+    fn portrait_hops_new_node_does_not_scroll_the_other_list() {
+        let hops = (1..=16)
+            .map(|ttl| TuiTraceHop {
+                ttl,
+                nodes: vec![node(&format!("192.0.2.{ttl}"), 1.0, None, None, false)],
+            })
+            .collect();
+        let mut state = TraceState {
+            live: true,
+            hops,
+            ..Default::default()
+        };
+        for _ in 0..8 {
+            update_trace(&mut state, TuiEvent::Navigate(1));
+        }
+        assert_eq!(state.selected, 8);
+        let area = Rect::new(0, 0, 76, 59);
+        let layout = trace_layout_for(&state, area);
+        let columns: [Rect; 2] =
+            Layout::horizontal([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
+                .areas(layout.hops);
+        let inner = panel("Hops").inner(layout.hops);
+        let right_text = |terminal: &Terminal<ratatui::backend::TestBackend>| {
+            (0..inner.height)
+                .map(|visible_row| {
+                    let row = inner.y + visible_row;
+                    (columns[1].x + 2..columns[1].x + 2 + columns[1].width - 4)
+                        .map(|column| terminal.backend().buffer()[(column, row)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
+        terminal.draw(|frame| draw_trace(frame, &state)).unwrap();
+        let right_before = right_text(&terminal);
+
+        let mut updated = state.hops.clone();
+        updated[0]
+            .nodes
+            .push(node("192.0.2.101", 2.0, None, None, false));
+        update_trace(
+            &mut state,
+            TuiEvent::TraceUpdate {
+                hops: updated,
+                sent_hops: 16,
+                settled_hops: Some(16),
+                endpoint: None,
+            },
+        );
+        terminal.draw(|frame| draw_trace(frame, &state)).unwrap();
+        assert_eq!(right_text(&terminal), right_before);
+        let first_row: String = (inner.x..inner.right())
+            .map(|column| terminal.backend().buffer()[(column, inner.y)].symbol())
+            .collect();
+        assert!(first_row.contains("192.0.2.2"));
+        assert!(first_row.contains("192.0.2.9"));
+    }
+
+    #[test]
+    fn portrait_hops_grid_keeps_rtt_columns_in_both_cells() {
+        let state = TraceState {
+            hops: vec![
+                TuiTraceHop {
+                    ttl: 1,
+                    nodes: vec![node("192.0.2.1", 12.345, None, None, false)],
+                },
+                TuiTraceHop {
+                    ttl: 2,
+                    nodes: vec![node("192.0.2.2", 23.456, None, None, false)],
+                },
+            ],
+            ..Default::default()
+        };
+        let area = Rect::new(0, 0, 76, 59);
+        let layout = trace_layout_for(&state, area);
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
+        terminal.draw(|frame| draw_trace(frame, &state)).unwrap();
+        let hops = panel("Hops").inner(layout.hops);
+        let row: String = (hops.x..hops.right())
+            .map(|column| terminal.backend().buffer()[(column, hops.y)].symbol())
+            .collect();
+        assert!(row.contains("12.345 ms"));
+        assert!(row.contains("23.456 ms"));
     }
 
     #[test]
@@ -1504,20 +1855,20 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        let area = Rect::new(0, 0, 120, 30);
-        let layout = trace_layout(area);
-        let (map_area, stats) = trace_content(layout.map, true);
-        let map = panel("Map").inner(map_area);
-        let cell = cell_dimensions();
-        let projection = project_nodes(&state, map, cell.0 / cell.1);
-        let (_, _, longitude, latitude) = projection.nodes[0];
-        let marker = marker_cell(longitude, latitude, projection.view, map);
-        assert_eq!(
-            hit_test(&state, area, map.x + marker.0, map.y + marker.1),
-            Some(0)
-        );
-        let stats = stats.unwrap();
-        assert_eq!(hit_test(&state, area, stats.x + 1, stats.y + 1), None);
+        for area in [Rect::new(0, 0, 120, 30), Rect::new(0, 0, 76, 59)] {
+            let layout = trace_layout_for(&state, area);
+            let map = panel("Map").inner(layout.map);
+            let cell = cell_dimensions();
+            let projection = project_nodes(&state, map, cell.0 / cell.1);
+            let (_, _, longitude, latitude) = projection.nodes[0];
+            let marker = marker_cell(longitude, latitude, projection.view, map);
+            assert_eq!(
+                hit_test(&state, area, map.x + marker.0, map.y + marker.1),
+                Some(0)
+            );
+            let stats = layout.statistics.unwrap();
+            assert_eq!(hit_test(&state, area, stats.x + 1, stats.y + 1), None);
+        }
     }
 
     #[test]
@@ -1786,8 +2137,8 @@ mod tests {
             ..Default::default()
         };
         let area = Rect::new(0, 0, 120, 30);
-        let (map_area, hops_area) = trace_areas(area);
-        let hops = panel("Hops").inner(hops_area);
+        let layout = trace_layout_for(&state, area);
+        let hops = panel("Hops").inner(layout.hops);
         assert_eq!(hit_test(&state, area, hops.x, hops.y), None);
         assert_eq!(hit_test(&state, area, hops.x, hops.y + 1), Some(0));
         assert_eq!(hit_test(&state, area, hops.x, hops.y + 2), Some(1));
@@ -1803,7 +2154,7 @@ mod tests {
             .map(|(longitude, latitude, node)| (*longitude, *latitude, node.country.as_deref()))
             .collect::<Vec<_>>();
         let cell = cell_dimensions();
-        let map = panel("Map").inner(map_area);
+        let map = panel("Map").inner(layout.map);
         let route = trace_route(&state);
         let view = map::cached_route_view(
             &route,
@@ -1842,7 +2193,7 @@ mod tests {
             ..Default::default()
         };
         let area = Rect::new(0, 0, 120, 30);
-        let hops = trace_layout(area).hops;
+        let hops = trace_layout_for(&state, area).hops;
         update_trace(
             &mut state,
             TuiEvent::Scroll {
@@ -2340,7 +2691,7 @@ mod tests {
                 Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
             terminal.draw(|frame| draw_trace(frame, &state)).unwrap();
             let area = Rect::new(0, 0, width, height);
-            let inner = panel("Map").inner(trace_layout(area).map);
+            let inner = panel("Map").inner(trace_layout_for(&state, area).map);
             let buffer = terminal.backend().buffer();
             let mut destinations = Vec::new();
             for row in inner.y..inner.bottom() {

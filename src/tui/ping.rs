@@ -22,6 +22,7 @@ struct StatPanel {
 }
 
 struct PingLayout {
+    portrait: bool,
     header: Rect,
     chart: Rect,
     targets: Rect,
@@ -37,7 +38,8 @@ fn ping_layout(area: Rect, show_all: bool, target_count: usize) -> PingLayout {
         Constraint::Length(3),
     ])
     .split(area);
-    let (chart, targets, statistics) = if area.width < area.height {
+    let portrait = is_portrait(area);
+    let (chart, targets, statistics) = if portrait {
         let rows = if show_all { 1 } else { 2 };
         let [chart, targets, statistics] = Layout::vertical([
             Constraint::Min(0),
@@ -59,6 +61,7 @@ fn ping_layout(area: Rect, show_all: bool, target_count: usize) -> PingLayout {
         (chart, targets, statistics)
     };
     PingLayout {
+        portrait,
         header: sections[0],
         chart,
         targets,
@@ -80,6 +83,18 @@ pub(super) fn selected_position(state: &PingState) -> Option<usize> {
         .display_order
         .iter()
         .position(|&index| index == state.selected)
+}
+
+pub(super) fn sync_scroll(state: &mut PingState) {
+    if state.show_all {
+        return;
+    }
+    let count = state.display_order.len();
+    if let Some((pane, row)) =
+        selected_position(state).and_then(|position| targets::locate(position, count))
+    {
+        state.scroll.select(pane, row);
+    }
 }
 
 pub(super) fn sort_order(state: &PingState, mode: crate::cli::SortMode) -> Vec<usize> {
@@ -117,12 +132,7 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
         &state.status,
         Some(format!("time {:.3} s", elapsed / 1000.0)),
     );
-    draw_targets(
-        frame,
-        state,
-        layout.targets,
-        frame.area().width < frame.area().height,
-    );
+    draw_targets(frame, state, layout.targets, layout.portrait);
     draw_chart(frame, state, layout.chart);
     let stats = if state.show_all {
         all_statistics(&state.stats)
@@ -153,10 +163,23 @@ fn draw_targets(frame: &mut Frame, state: &PingState, area: Rect, grid: bool) {
     };
     let title = target_title(area.width, state.sort_mode);
     if grid {
-        targets::Grid::new(area, selected).draw(frame, title, |position| {
+        let count = state.display_order.len();
+        let scroll = if state.show_all {
+            targets::Scroll::default()
+        } else {
+            state.scroll
+        };
+        targets::Grid::new(
+            area,
+            targets::pane_rows(count),
+            selected.and_then(|position| targets::locate(position, count)),
+            &scroll,
+        )
+        .draw(frame, title, |pane, row, width| {
+            let position = targets::global_index(pane, row, count)?;
             let &index = state.display_order.get(position)?;
-            Some((
-                state.addresses[index].as_str(),
+            Some(Line::styled(
+                truncate(&state.addresses[index], width),
                 Style::default().fg(color(index)),
             ))
         });
@@ -185,15 +208,28 @@ pub(super) fn hit_test_target(
     column: u16,
     row: u16,
 ) -> Option<usize> {
-    let targets = ping_layout(area, state.show_all, state.display_order.len()).targets;
+    let layout = ping_layout(area, state.show_all, state.display_order.len());
     let selected = (!state.show_all)
         .then(|| selected_position(state))
         .flatten();
-    if area.width < area.height {
-        let position = targets::Grid::new(targets, selected).hit_test(column, row)?;
+    if layout.portrait {
+        let count = state.display_order.len();
+        let scroll = if state.show_all {
+            targets::Scroll::default()
+        } else {
+            state.scroll
+        };
+        let (pane, row) = targets::Grid::new(
+            layout.targets,
+            targets::pane_rows(count),
+            selected.and_then(|position| targets::locate(position, count)),
+            &scroll,
+        )
+        .hit_test(column, row)?;
+        let position = targets::global_index(pane, row, count)?;
         return state.display_order.get(position).copied();
     }
-    let inner = panel("Targets").inner(targets);
+    let inner = panel("Targets").inner(layout.targets);
     if column < inner.x || column >= inner.right() || row < inner.y || row >= inner.bottom() {
         return None;
     }
@@ -746,8 +782,9 @@ mod tests {
         let mut state = state();
         state.addresses = (0..6).map(|index| format!("host-{index}")).collect();
         state.display_order = vec![5, 4, 3, 2, 1, 0];
-        let area = Rect::new(0, 0, 81, 100);
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(81, 100)).unwrap();
+        let area = Rect::new(0, 0, 81, 68);
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
         for show_all in [true, false] {
             state.show_all = show_all;
             state.selected = 0;
@@ -755,8 +792,8 @@ mod tests {
             let layout = ping_layout(area, show_all, state.addresses.len());
             let buffer = terminal.backend().buffer();
             let titles = ["Packets", "Rtt"].map(|title| find_text(buffer, title).unwrap());
-            let first = if show_all { "host-5" } else { "host-3" };
-            let second = if show_all { "host-4" } else { "host-2" };
+            let first = "host-5";
+            let second = "host-2";
             for (label, (stat_x, stat_y)) in [first, second].into_iter().zip(titles) {
                 let (x, y) = find_text(buffer, label).unwrap();
                 assert_eq!(x, stat_x);
@@ -766,7 +803,7 @@ mod tests {
             assert_eq!(layout.chart.width, area.width);
             assert_eq!(layout.chart.bottom(), layout.targets.y);
             assert_eq!(layout.statistics.bottom(), layout.footer.y);
-            assert_eq!(layout.targets.height, 4);
+            assert_eq!(layout.targets.height, 5);
             let selected = if show_all { "host-2" } else { "host-0" };
             let (x, y) = find_text(buffer, selected).unwrap();
             assert_eq!(
@@ -785,6 +822,63 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn portrait_target_height_scales_with_count() {
+        for (count, height) in [(0, 3), (1, 3), (2, 3), (3, 4), (12, 8), (13, 8)] {
+            assert_eq!(targets::height(count), height);
+        }
+        assert_eq!(targets::pane_rows(5), [3, 2]);
+        assert_eq!(targets::pane_rows(16), [8, 8]);
+    }
+
+    #[test]
+    fn portrait_target_panes_scroll_independently() {
+        let mut state = state();
+        state.addresses = (0..14).map(|index| format!("host-{index}")).collect();
+        state.display_order = (0..14).collect();
+        state.show_all = false;
+        let area = Rect::new(0, 0, 76, 59);
+        let layout = ping_layout(area, false, 14);
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
+        let target_area = panel("Targets").inner(layout.targets);
+        let row_text = |terminal: &Terminal<ratatui::backend::TestBackend>, row: u16| {
+            (target_area.x..target_area.right())
+                .map(|column| terminal.backend().buffer()[(column, row)].symbol())
+                .collect::<String>()
+        };
+
+        terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
+        let first_row = row_text(&terminal, target_area.y);
+        assert!(first_row.contains("host-0"));
+        assert!(first_row.contains("host-7"));
+
+        for _ in 0..6 {
+            update_ping(&mut state, TuiEvent::Navigate(1));
+        }
+        assert_eq!(state.selected, 6);
+        terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
+        let first_row = row_text(&terminal, target_area.y);
+        assert!(first_row.contains("host-1"));
+        assert!(first_row.contains("host-7"));
+
+        update_ping(&mut state, TuiEvent::Navigate(1));
+        assert_eq!(state.selected, 7);
+        terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
+        let first_row = row_text(&terminal, target_area.y);
+        assert!(first_row.contains("host-1"));
+        assert!(first_row.contains("host-7"));
+
+        for _ in 0..6 {
+            update_ping(&mut state, TuiEvent::Navigate(1));
+        }
+        assert_eq!(state.selected, 13);
+        terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
+        let first_row = row_text(&terminal, target_area.y);
+        assert!(first_row.contains("host-1"));
+        assert!(first_row.contains("host-8"));
     }
 
     #[test]

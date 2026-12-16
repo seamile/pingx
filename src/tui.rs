@@ -124,6 +124,11 @@ fn cell_dimensions() -> (f64, f64) {
         .unwrap_or((1.0, 2.0))
 }
 
+fn is_portrait(area: Rect) -> bool {
+    let (cell_width, cell_height) = cell_dimensions();
+    f64::from(area.width) * cell_width < f64::from(area.height) * cell_height
+}
+
 fn truncate(text: &str, width: u16) -> String {
     let width = usize::from(width);
     if text.width() <= width {
@@ -259,7 +264,15 @@ mod tests {
     #[test]
     fn all_views_fill_wide_and_tall_terminal_areas() {
         let mut app = switching_app();
-        for (width, height) in [(240, 24), (80, 90), (76, 24)] {
+        for (width, height, portrait) in [
+            (240, 24, false),
+            (80, 90, true),
+            (80, 68, true),
+            (76, 59, true),
+            (80, 41, true),
+            (80, 40, false),
+            (76, 24, false),
+        ] {
             let mut terminal =
                 Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
             let [_, body, _] = Layout::vertical([
@@ -282,10 +295,20 @@ mod tests {
                 assert_eq!(buffer[(0, height - 1)].symbol(), "╰");
                 assert_eq!(buffer[(width - 1, height - 1)].symbol(), "╯");
                 assert_eq!(buffer[(0, 3)].symbol(), "╭");
-                if width >= height || matches!(mode, AppMode::Trace) {
-                    assert_eq!(buffer[(list.x, 3)].symbol(), "╭");
-                } else {
+                if portrait {
                     assert_eq!(buffer[(list.x, 3)].symbol(), "─");
+                    let title = if matches!(mode, AppMode::Trace) {
+                        "╭ Hops"
+                    } else {
+                        "╭ Targets"
+                    };
+                    assert!((4..height - 3).any(|row| {
+                        let prefix: String =
+                            (0..12).map(|col| buffer[(col, row)].symbol()).collect();
+                        prefix.starts_with(title)
+                    }));
+                } else {
+                    assert_eq!(buffer[(list.x, 3)].symbol(), "╭");
                 }
                 assert_eq!(buffer[(width - 1, 3)].symbol(), "╮");
                 assert_eq!(buffer[(0, height - 3)].symbol(), "╭");
@@ -1113,6 +1136,7 @@ struct PingState {
     stats: Vec<TuiPingStats>,
     settled: Vec<u64>,
     latest: Vec<u64>,
+    scroll: targets::Scroll,
     notifications: Notifications,
 }
 
@@ -1177,6 +1201,7 @@ struct TraceState {
     live: bool,
     live_hops: BTreeMap<u8, TuiTraceLiveHop>,
     endpoint_stats: Option<(TuiPingStats, u64)>,
+    scroll: targets::Scroll,
     geo: Option<crate::geoip::GeoIpManager>,
     map_cache: std::cell::RefCell<Option<map::MapCache>>,
     map_view_cache: std::cell::RefCell<Option<map::ViewCache>>,
@@ -1188,6 +1213,7 @@ struct GeoIpState {
     targets: Vec<TuiGeoIpTarget>,
     selected: usize,
     show_all: bool,
+    scroll: targets::Scroll,
     status: String,
     pulse: bool,
     ripple_selected: Option<usize>,
@@ -1801,12 +1827,15 @@ fn target_position(
 fn apply_ping_view(state: &mut PingState, pending: PendingView) {
     if pending.show_all {
         state.show_all = state.addresses.len() > 1;
+        state.scroll = Default::default();
         return;
     }
     if let Some(target) = pending.target.as_ref() {
         if let Some((index, _)) = target_position(state.target_refs.iter().cloned(), target) {
             state.selected = index;
             state.show_all = false;
+            state.scroll = Default::default();
+            ping::sync_scroll(state);
             return;
         }
         if pending.fallback.is_none() {
@@ -1821,12 +1850,17 @@ fn apply_ping_view(state: &mut PingState, pending: PendingView) {
         let (row, show_all) = fallback.clamp(state.addresses.len());
         state.selected = state.display_order.get(row).copied().unwrap_or(row);
         state.show_all = show_all;
+        state.scroll = Default::default();
+        if !state.show_all {
+            ping::sync_scroll(state);
+        }
     }
 }
 
 fn apply_geoip_view(state: &mut GeoIpState, pending: PendingView) {
     if pending.show_all {
         state.show_all = state.targets.len() > 1;
+        state.scroll = Default::default();
         refresh_geoip_ripple(state);
         return;
     }
@@ -1837,6 +1871,8 @@ fn apply_geoip_view(state: &mut GeoIpState, pending: PendingView) {
         ) {
             state.selected = index;
             state.show_all = false;
+            state.scroll = Default::default();
+            geoip::sync_scroll(state);
             refresh_geoip_ripple(state);
             return;
         }
@@ -1850,6 +1886,10 @@ fn apply_geoip_view(state: &mut GeoIpState, pending: PendingView) {
     }
     if let Some(fallback) = pending.fallback {
         (state.selected, state.show_all) = fallback.clamp(state.targets.len());
+    }
+    state.scroll = Default::default();
+    if !state.show_all {
+        geoip::sync_scroll(state);
     }
     refresh_geoip_ripple(state);
 }
@@ -2335,6 +2375,7 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
             state.locations = locations;
             state.selected = 0;
             state.show_all = state.addresses.len() > 1;
+            state.scroll = Default::default();
             state.display_order = (0..state.addresses.len()).collect();
             state.sort_mode = sort_mode;
             refresh_ping_order(state);
@@ -2377,6 +2418,7 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
             if let Some(index) = ping::hit_test_target(state, area, column, row) {
                 state.selected = index;
                 state.show_all = false;
+                ping::sync_scroll(state);
             }
         }
         TuiEvent::Scroll {
@@ -2410,21 +2452,30 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
                     .min(state.display_order.len() - 1);
                 state.selected = state.display_order[position];
             }
+            ping::sync_scroll(state);
         }
         TuiEvent::ToggleAll => {
             if state.addresses.len() > 1 {
                 state.show_all = !state.show_all;
+                if state.show_all {
+                    state.scroll = Default::default();
+                } else {
+                    ping::sync_scroll(state);
+                }
             }
         }
         TuiEvent::ToggleSort => {
             if state.addresses.len() > 1 {
                 state.sort_mode = state.sort_mode.next();
                 refresh_ping_order(state);
+                state.scroll = Default::default();
+                ping::sync_scroll(state);
             }
         }
         TuiEvent::Tick => {
             if state.sort_mode != crate::cli::SortMode::Default {
                 state.display_order = ping::sort_order(state, state.sort_mode);
+                ping::sync_scroll(state);
             }
         }
         TuiEvent::Finished(error) => {
@@ -2486,6 +2537,7 @@ fn update_trace(state: &mut TraceState, event: TuiEvent) {
             state.max_hops = max_hops;
             state.status = "Probing".to_string();
             state.selected = 0;
+            state.scroll = Default::default();
             state.ripple_selected = None;
             state.ripple_started_at = None;
             state.flow_phase = TraceFlowPhase::Probing;
@@ -2583,6 +2635,7 @@ fn update_trace(state: &mut TraceState, event: TuiEvent) {
                         .selected
                         .min(trace::row_count(state).saturating_sub(1))
                 });
+            trace::sync_scroll(state);
             refresh_trace_ripple(state);
             update_trace_animation(state, &previous);
         }
@@ -2608,6 +2661,7 @@ fn update_trace(state: &mut TraceState, event: TuiEvent) {
                     trace::row_for_identity(&state.hops, state.endpoint.as_ref(), *ttl, ip)
                 })
                 .unwrap_or(fallback);
+            trace::sync_scroll(state);
             refresh_trace_ripple(state);
             update_trace_animation(state, &previous);
         }
@@ -2620,6 +2674,7 @@ fn update_trace(state: &mut TraceState, event: TuiEvent) {
             let area = Rect::new(0, 0, width, height);
             if let Some(selected) = trace::hit_test(state, area, column, row) {
                 state.selected = selected;
+                trace::sync_scroll(state);
                 refresh_trace_ripple(state);
             }
         }
@@ -2631,7 +2686,7 @@ fn update_trace(state: &mut TraceState, event: TuiEvent) {
             delta,
         } if width >= MIN_TERMINAL_WIDTH
             && height >= MIN_TERMINAL_HEIGHT
-            && trace::contains_hops(Rect::new(0, 0, width, height), column, row) =>
+            && trace::contains_hops(state, Rect::new(0, 0, width, height), column, row) =>
         {
             update_trace(state, TuiEvent::Navigate(delta));
         }
@@ -2641,6 +2696,7 @@ fn update_trace(state: &mut TraceState, event: TuiEvent) {
                 .selected
                 .saturating_add_signed(delta as isize)
                 .min(node_count.saturating_sub(1));
+            trace::sync_scroll(state);
             refresh_trace_ripple(state);
         }
         TuiEvent::Tick => state.pulse = !state.pulse,
@@ -2697,6 +2753,7 @@ fn update_geoip(state: &mut GeoIpState, event: TuiEvent) {
             if let Some(selected) = geoip::hit_test(state, area, column, row) {
                 state.selected = selected;
                 state.show_all = false;
+                geoip::sync_scroll(state);
                 refresh_geoip_ripple(state);
             }
         }
@@ -2729,11 +2786,17 @@ fn update_geoip(state: &mut GeoIpState, event: TuiEvent) {
                     .saturating_add_signed(delta as isize)
                     .min(state.targets.len() - 1);
             }
+            geoip::sync_scroll(state);
             refresh_geoip_ripple(state);
         }
         TuiEvent::ToggleAll => {
             if state.targets.len() > 1 {
                 state.show_all = !state.show_all;
+                if state.show_all {
+                    state.scroll = Default::default();
+                } else {
+                    geoip::sync_scroll(state);
+                }
                 refresh_geoip_ripple(state);
             }
         }
