@@ -1,4 +1,4 @@
-use super::{DESTINATION, TEXT, truncate, viewport};
+use super::{theme, truncate, viewport};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
 const DEFAULT_DISPLAY_DURATION: Duration = Duration::from_secs(5);
-const ERROR_BACKGROUND: Color = Color::Rgb(64, 24, 24);
 const MAX_CONTENT_WIDTH: u16 = 32;
 
 #[derive(Default)]
@@ -20,7 +19,7 @@ struct Notification {
     message: String,
     started_at: Instant,
     duration: Duration,
-    background: Color,
+    background: Option<Color>,
 }
 
 impl Notification {
@@ -39,9 +38,15 @@ impl Notifications {
     }
 
     pub(super) fn error(&mut self, message: impl Into<String>) {
-        self.error_with(message, ERROR_BACKGROUND, DEFAULT_DISPLAY_DURATION);
+        self.active = Some(Notification {
+            message: message.into(),
+            started_at: Instant::now(),
+            duration: DEFAULT_DISPLAY_DURATION,
+            background: None,
+        });
     }
 
+    #[cfg(test)]
     pub(super) fn error_with(
         &mut self,
         message: impl Into<String>,
@@ -52,7 +57,7 @@ impl Notifications {
             message: message.into(),
             started_at: Instant::now(),
             duration,
-            background,
+            background: Some(background),
         });
     }
 
@@ -63,7 +68,9 @@ impl Notifications {
         let Some(message) = notification.active_message(Instant::now()) else {
             return;
         };
-        let background = notification.background;
+        let background = notification
+            .background
+            .unwrap_or_else(|| theme().error_background);
         let viewport = viewport(frame.area());
         if viewport.width < 8 || viewport.height < 4 {
             return;
@@ -87,18 +94,18 @@ impl Notifications {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(DESTINATION))
+            .border_style(Style::default().fg(theme().destination))
             .style(Style::default().bg(background))
             .padding(Padding::horizontal(1))
             .title(Line::from(Span::styled(
                 " ERROR ",
                 Style::default()
-                    .fg(DESTINATION)
+                    .fg(theme().destination)
                     .add_modifier(Modifier::BOLD),
             )));
         frame.render_widget(
             Paragraph::new(lines.join("\n"))
-                .style(Style::default().fg(TEXT).bg(background))
+                .style(Style::default().fg(theme().text).bg(background))
                 .block(block),
             area,
         );
@@ -143,7 +150,7 @@ mod tests {
             message: "failed".into(),
             started_at,
             duration: Duration::from_secs(3),
-            background: ERROR_BACKGROUND,
+            background: Some(theme().error_background),
         };
         assert_eq!(
             notification.active_message(started_at + Duration::from_secs(2)),

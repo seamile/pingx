@@ -257,11 +257,11 @@ fn draw_map_at(frame: &mut Frame, state: &TraceState, area: Rect, now: Instant) 
         let is_start = route.first() == Some(&(longitude, latitude));
         let is_selected = state.selected == index;
         let (priority, symbol, color) = if node.destination {
-            (2, "▲", DESTINATION)
+            (2, "▲", theme().destination)
         } else if is_start {
-            (1, "●", START)
+            (1, "●", theme().start)
         } else {
-            (0, "●", INTERMEDIATE)
+            (0, "●", theme().intermediate)
         };
         let marker = markers.entry((column, row)).or_insert(MapMarker {
             priority,
@@ -360,6 +360,7 @@ fn draw_map_at(frame: &mut Frame, state: &TraceState, area: Rect, now: Instant) 
     let moving_dashes = flow_dashes(&projected_route, flow_started_at, now, view, inner, cell);
     frame.render_widget(
         Canvas::default()
+            .background_color(theme().background.unwrap_or(ratatui::style::Color::Reset))
             .x_bounds(view.x)
             .y_bounds(view.y)
             .paint(move |context| {
@@ -369,7 +370,7 @@ fn draw_map_at(frame: &mut Frame, state: &TraceState, area: Rect, now: Instant) 
                         y1: from.1,
                         x2: to.0,
                         y2: to.1,
-                        color: ROUTE,
+                        color: theme().route,
                     });
                 }
                 for pair in displayed_route.windows(2) {
@@ -378,7 +379,7 @@ fn draw_map_at(frame: &mut Frame, state: &TraceState, area: Rect, now: Instant) 
                         y1: pair[0].1,
                         x2: pair[1].0,
                         y2: pair[1].1,
-                        color: ROUTE,
+                        color: theme().route,
                     });
                 }
                 for (x1, y1, x2, y2) in &moving_dashes {
@@ -387,7 +388,7 @@ fn draw_map_at(frame: &mut Frame, state: &TraceState, area: Rect, now: Instant) 
                         y1: *y1,
                         x2: *x2,
                         y2: *y2,
-                        color: FLOW,
+                        color: theme().flow,
                     });
                 }
                 for (points, color) in &ripples {
@@ -826,7 +827,7 @@ fn draw_hops(frame: &mut Frame, state: &TraceState, area: ratatui::layout::Rect)
         header.push(Cell::from(Line::from("RTT").alignment(Alignment::Right)));
         widths.push(Constraint::Length(rtt_width));
     }
-    let header = Row::new(header).style(Style::default().fg(SECONDARY));
+    let header = Row::new(header).style(Style::default().fg(theme().secondary));
     let mut selection = TableState::default().with_selected(Some(state.selected));
     frame.render_stateful_widget(
         Table::new(items, widths)
@@ -1081,9 +1082,9 @@ mod tests {
                 let cells = terminal.backend().buffer().content();
                 assert!(cells.iter().any(|cell| cell.symbol() == "▲"));
                 if elapsed.is_zero() {
-                    assert!(!cells.iter().any(|cell| cell.fg == ROUTE));
+                    assert!(!cells.iter().any(|cell| cell.fg == theme().route));
                 } else if elapsed == duration && longitude < 0.0 {
-                    assert!(cells.iter().any(|cell| cell.fg == ROUTE));
+                    assert!(cells.iter().any(|cell| cell.fg == theme().route));
                 }
             }
         }
@@ -1146,12 +1147,10 @@ mod tests {
                 .draw(|frame| draw_map_at(frame, &state, area, now))
                 .unwrap();
             let buffer = terminal.backend().buffer();
-            assert!(buffer.content().iter().any(|cell| cell.fg == ROUTE));
+            assert!(buffer.content().iter().any(|cell| cell.fg == theme().route));
             assert_eq!(
-                second_leg_rows
-                    .clone()
-                    .any(|row| (inner.x..inner.right())
-                        .any(|column| buffer[(column, row)].fg == ROUTE)),
+                second_leg_rows.clone().any(|row| (inner.x..inner.right())
+                    .any(|column| buffer[(column, row)].fg == theme().route)),
                 second_leg_visible,
             );
         }
@@ -1622,15 +1621,15 @@ mod tests {
             buffer
                 .content()
                 .iter()
-                .any(|cell| cell.symbol() == "●" && cell.fg == INTERMEDIATE)
+                .any(|cell| cell.symbol() == "●" && cell.fg == theme().intermediate)
         );
         assert!(
             buffer
                 .content()
                 .iter()
-                .any(|cell| cell.fg == ROUTE && !matches!(cell.symbol(), "●" | "▲"))
+                .any(|cell| cell.fg == theme().route && !matches!(cell.symbol(), "●" | "▲"))
         );
-        assert_ne!(ROUTE, BORDER);
+        assert_ne!(theme().route, theme().border);
     }
     #[test]
     fn table_has_no_bullets_or_gap_rows_and_right_aligns_rtt() {
@@ -1926,7 +1925,7 @@ mod tests {
             buffer
                 .content()
                 .iter()
-                .any(|cell| cell.symbol() == "▲" && cell.fg == DESTINATION)
+                .any(|cell| cell.symbol() == "▲" && cell.fg == theme().destination)
         );
         assert!(!buffer.content().iter().any(|cell| cell.symbol() == "●"));
     }
@@ -2221,8 +2220,8 @@ mod tests {
                 .unwrap();
             let buffer = terminal.backend().buffer();
             (
-                buffer.content().iter().any(|cell| cell.fg == ROUTE),
-                buffer.content().iter().any(|cell| cell.fg == FLOW),
+                buffer.content().iter().any(|cell| cell.fg == theme().route),
+                buffer.content().iter().any(|cell| cell.fg == theme().flow),
             )
         };
 
@@ -2285,7 +2284,7 @@ mod tests {
                 .buffer()
                 .content()
                 .iter()
-                .any(|cell| cell.fg == FLOW)
+                .any(|cell| cell.fg == theme().flow)
         );
     }
 
@@ -2342,7 +2341,8 @@ mod tests {
                         destinations.push((column, row));
                     }
                     if column == inner.x || column == inner.right() - 1 {
-                        assert!(!matches!(cell.fg, ROUTE | FLOW));
+                        assert_ne!(cell.fg, theme().route);
+                        assert_ne!(cell.fg, theme().flow);
                     }
                 }
             }
@@ -2397,7 +2397,7 @@ mod tests {
                 .unwrap();
             let cells = terminal.backend().buffer().content();
             assert!(cells.iter().any(|cell| cell.symbol() == "▲"));
-            assert!(!cells.iter().any(|cell| cell.fg == ROUTE));
+            assert!(!cells.iter().any(|cell| cell.fg == theme().route));
 
             update_trace(
                 &mut state,
@@ -2425,8 +2425,10 @@ mod tests {
                 .flat_map(|row| (0..120).map(move |column| (column, row)))
                 .find(|&position| buffer[position].symbol() == "▲")
                 .expect("destination remains visible");
-            assert!(buffer.content().iter().any(|cell| cell.fg == ROUTE));
-            assert!((0..120).all(|column| buffer[(column, destination_row - 1)].fg != ROUTE));
+            assert!(buffer.content().iter().any(|cell| cell.fg == theme().route));
+            assert!(
+                (0..120).all(|column| buffer[(column, destination_row - 1)].fg != theme().route)
+            );
             advance_trace_animation(&mut state, ends_at);
             assert!(matches!(
                 state.flow_phase,
@@ -2604,7 +2606,7 @@ mod tests {
         assert!(header.contains("TRACEROUTE"));
         assert!(header.contains("google.com (142.251.34.206)"));
         assert!(buffer.content().iter().any(|cell| cell.symbol() == "T"
-            && cell.fg == PRIMARY
+            && cell.fg == theme().primary
             && cell.modifier.contains(Modifier::BOLD)));
         let text: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
         assert!(!text.contains("Ctrl+C"));

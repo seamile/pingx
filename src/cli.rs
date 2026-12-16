@@ -57,6 +57,25 @@ impl SortMode {
     }
 }
 
+#[derive(
+    ValueEnum, serde::Deserialize, serde::Serialize, Debug, Clone, Copy, Default, PartialEq, Eq,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemeName {
+    #[default]
+    Default,
+    CatppuccinLatte,
+    CatppuccinFrappe,
+    CatppuccinMacchiato,
+    CatppuccinMocha,
+    GruvboxDark,
+    GruvboxLight,
+    Nord,
+    SolarizedDark,
+    SolarizedLight,
+    Tango,
+}
+
 #[derive(Parser, Debug, Clone)]
 #[command(
     author,
@@ -227,6 +246,10 @@ pub struct Cli {
         help_heading = "Common Options"
     )]
     pub output: Option<OutputMode>,
+
+    /// Select a color theme for the TUI.
+    #[arg(long, value_enum, value_name = "NAME", help_heading = "Common Options")]
+    pub theme: Option<ThemeName>,
 
     /// Trace the route to a single IPv4, IPv6, or domain target.
     #[arg(
@@ -410,6 +433,39 @@ mod tests {
         ] {
             assert!(parse(&args).is_err(), "unexpected success for {args:?}");
         }
+    }
+
+    #[test]
+    fn theme_names_match_help_and_config() {
+        let help = parse(&["-h"])
+            .unwrap_err()
+            .to_string()
+            .replace("\r\n", "\n");
+        let (_, themes) = help.split_once("Available themes:\n").unwrap();
+        let (themes, _) = themes.split_once("\n\n").unwrap();
+        let names: Vec<_> = themes
+            .split_whitespace()
+            .map(|name| name.trim_end_matches(','))
+            .collect();
+        assert_eq!(names.len(), ThemeName::value_variants().len());
+        assert_eq!(parse(&["example.com"]).unwrap().theme, None);
+        for &theme in ThemeName::value_variants() {
+            let value = theme.to_possible_value().unwrap();
+            let name = value.get_name();
+            assert!(names.contains(&name), "missing theme in -h: {name}");
+            let cli = parse(&["--theme", name, "example.com"]).unwrap();
+            assert_eq!(cli.theme, Some(theme));
+            assert_eq!(cli.targets, ["example.com"]);
+            let toml = format!(r#"theme = "{name}""#);
+            assert_eq!(
+                toml::from_str::<crate::config::Config>(&toml)
+                    .unwrap()
+                    .theme,
+                theme
+            );
+        }
+        assert!(parse(&["--theme=unknown", "example.com"]).is_err());
+        assert!(parse(&["example.com", "--theme"]).is_err());
     }
 
     #[test]

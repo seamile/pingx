@@ -138,11 +138,24 @@ fn ripple_points(longitude: f64, latitude: f64, radius_x: f64, radius_y: f64) ->
 fn fade_color(color: Color, opacity: f64) -> Color {
     let opacity = opacity.clamp(0.0, 1.0);
     match color {
-        Color::Rgb(red, green, blue) => Color::Rgb(
-            (f64::from(red) * opacity).round() as u8,
-            (f64::from(green) * opacity).round() as u8,
-            (f64::from(blue) * opacity).round() as u8,
-        ),
+        Color::Rgb(red, green, blue) => {
+            let background = match super::theme().background.unwrap_or(Color::Rgb(0, 0, 0)) {
+                Color::Rgb(red, green, blue) => [red, green, blue],
+                _ => [0, 0, 0],
+            };
+            let foreground = [red, green, blue];
+            Color::Rgb(
+                (f64::from(background[0])
+                    + (f64::from(foreground[0]) - f64::from(background[0])) * opacity)
+                    .round() as u8,
+                (f64::from(background[1])
+                    + (f64::from(foreground[1]) - f64::from(background[1])) * opacity)
+                    .round() as u8,
+                (f64::from(background[2])
+                    + (f64::from(foreground[2]) - f64::from(background[2])) * opacity)
+                    .round() as u8,
+            )
+        }
         color => color,
     }
 }
@@ -150,6 +163,19 @@ fn fade_color(color: Color, opacity: f64) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ripple_fade_uses_the_theme_background_and_keeps_official_endpoints() {
+        let source = Color::Rgb(200, 100, 50);
+        super::super::theme::set_active(crate::cli::ThemeName::SolarizedLight);
+        assert_eq!(fade_color(source, 0.0), Color::Rgb(253, 246, 227));
+        assert_eq!(fade_color(source, 1.0), source);
+        assert_eq!(fade_color(source, 0.5), Color::Rgb(227, 173, 139));
+
+        super::super::theme::set_active(crate::cli::ThemeName::Default);
+        assert_eq!(fade_color(source, 0.0), Color::Rgb(0, 0, 0));
+        assert_eq!(fade_color(source, 1.0), source);
+    }
 
     #[test]
     fn selected_marker_blinks_twice_per_second() {
@@ -185,7 +211,7 @@ mod tests {
                     Marker {
                         longitude,
                         latitude,
-                        color: START,
+                        color: theme().start,
                     },
                     start,
                     start + Duration::from_millis(450),
@@ -209,7 +235,7 @@ mod tests {
         let marker = Marker {
             longitude: 110.0,
             latitude: 30.0,
-            color: START,
+            color: theme().start,
         };
         let view = map::View {
             x: [-10.0, 10.0],
@@ -229,7 +255,7 @@ mod tests {
         assert!(
             rings
                 .iter()
-                .all(|(_, color)| *color == fade_color(START, 0.5))
+                .all(|(_, color)| *color == fade_color(theme().start, 0.5))
         );
         let (radius_x, radius_y) = ripple_radius(view, area, (1.0, 2.0), 0.5);
         assert!(radius_x > 0.0);

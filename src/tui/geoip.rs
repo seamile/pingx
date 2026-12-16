@@ -124,9 +124,9 @@ fn draw_map(frame: &mut Frame, state: &GeoIpState, area: Rect) {
         let cell = marker_cell(longitude, latitude, view, inner);
         let selected = !state.show_all && index == state.selected;
         let (symbol, color) = if selected {
-            ("▲", DESTINATION)
+            ("▲", theme().destination)
         } else {
-            ("●", INTERMEDIATE)
+            ("●", theme().intermediate)
         };
         let marker = MapMarker {
             longitude,
@@ -164,6 +164,7 @@ fn draw_map(frame: &mut Frame, state: &GeoIpState, area: Rect) {
         .unwrap_or_default();
     frame.render_widget(
         Canvas::default()
+            .background_color(theme().background.unwrap_or(ratatui::style::Color::Reset))
             .x_bounds(view.x)
             .y_bounds(view.y)
             .paint(|context| {
@@ -365,7 +366,7 @@ mod tests {
                 cell.symbol()
                     .chars()
                     .any(|character| ('\u{2800}'..='\u{28ff}').contains(&character))
-                    && cell.fg != BORDER
+                    && cell.fg != theme().border
                     && (column as i32 - i32::from(marker.0)).abs() <= RIPPLE_MAX_COLUMNS
                     && (row as i32 - i32::from(marker.1)).abs() <= RIPPLE_MAX_ROWS
             })
@@ -396,7 +397,7 @@ mod tests {
             buffer
                 .content()
                 .iter()
-                .filter(|cell| cell.symbol() == "●" && cell.fg == INTERMEDIATE)
+                .filter(|cell| cell.symbol() == "●" && cell.fg == theme().intermediate)
                 .count(),
             2
         );
@@ -427,7 +428,7 @@ mod tests {
             buffer
                 .content()
                 .iter()
-                .any(|cell| cell.symbol() == "▲" && cell.fg == DESTINATION)
+                .any(|cell| cell.symbol() == "▲" && cell.fg == theme().destination)
         );
         assert!(find_text(buffer, "Map · Local").is_some());
         assert!(find_text(buffer, "Guangzhou, Guangdong, China").is_some());
@@ -560,7 +561,7 @@ mod tests {
             buffer
                 .content()
                 .iter()
-                .any(|cell| cell.symbol() == "●" && cell.fg == INTERMEDIATE)
+                .any(|cell| cell.symbol() == "●" && cell.fg == theme().intermediate)
         );
         assert_eq!(state.ripple_started_at, None);
     }
@@ -630,7 +631,7 @@ mod tests {
             buffer
                 .content()
                 .iter()
-                .filter(|cell| cell.symbol() == "●" && cell.fg == INTERMEDIATE)
+                .filter(|cell| cell.symbol() == "●" && cell.fg == theme().intermediate)
                 .count(),
             2
         );
@@ -657,13 +658,13 @@ mod tests {
             buffer
                 .content()
                 .iter()
-                .any(|cell| cell.symbol() == "▲" && cell.fg == DESTINATION)
+                .any(|cell| cell.symbol() == "▲" && cell.fg == theme().destination)
         );
         assert!(
             buffer
                 .content()
                 .iter()
-                .any(|cell| cell.symbol() == "●" && cell.fg == INTERMEDIATE)
+                .any(|cell| cell.symbol() == "●" && cell.fg == theme().intermediate)
         );
         let (selected, _, map) = marker_position(&state, 0);
         let (same_country, _, _) = marker_position(&state, 1);

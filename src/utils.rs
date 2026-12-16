@@ -834,6 +834,7 @@ mod tests {
             geo: false,
             fetch_geo: false,
             output: None,
+            theme: None,
             interface: None,
             traceroute: false,
             udp: false,

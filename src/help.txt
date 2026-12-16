@@ -10,6 +10,16 @@ Arguments:
 Options:
   -h, --help                Print help
   -v, --version             Print version
+      --theme <NAME>        TUI only. Overrides theme = "NAME" in
+                            ~/.config/pingx/config.toml [default: default]
+                            Available themes:
+                              default
+                              catppuccin-latte, catppuccin-frappe,
+                              catppuccin-macchiato, catppuccin-mocha
+                              gruvbox-dark, gruvbox-light
+                              nord
+                              solarized-dark, solarized-light
+                              tango
 
 Ping Options:
   -c <COUNT>                Send COUNT probes per resolved address

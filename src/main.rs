@@ -14,7 +14,7 @@ mod utils;
 mod windivert;
 
 use clap::{CommandFactory, Parser};
-use cli::{Cli, OutputMode};
+use cli::{Cli, OutputMode, ThemeName};
 use session::Session;
 
 #[tokio::main]
@@ -54,6 +54,7 @@ async fn main() {
     let interactive_terminal = std::io::IsTerminal::is_terminal(&std::io::stdin())
         && std::io::IsTerminal::is_terminal(&std::io::stdout());
     let requested_output = select_output_mode(args.output, config.output);
+    args.theme = Some(select_theme(args.theme, config.theme));
     let (output_mode, fallback_reason) = resolve_output_mode(
         requested_output,
         OutputContext {
@@ -267,6 +268,10 @@ fn finish_tui(result: anyhow::Result<bool>) {
     }
 }
 
+fn select_theme(cli_theme: Option<ThemeName>, config_theme: ThemeName) -> ThemeName {
+    cli_theme.unwrap_or(config_theme)
+}
+
 fn select_output_mode(cli_output: Option<OutputMode>, config_output: OutputMode) -> OutputMode {
     cli_output.unwrap_or(config_output)
 }
@@ -318,6 +323,15 @@ mod tests {
             quiet_ping: false,
             interactive_terminal: true,
         }
+    }
+
+    #[test]
+    fn explicit_theme_overrides_config_even_for_default() {
+        assert_eq!(select_theme(None, ThemeName::Nord), ThemeName::Nord);
+        assert_eq!(
+            select_theme(Some(ThemeName::Default), ThemeName::Nord),
+            ThemeName::Default
+        );
     }
 
     #[test]

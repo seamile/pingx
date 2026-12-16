@@ -23,6 +23,7 @@ mod map;
 mod map_effect;
 mod notification;
 mod ping;
+pub(crate) mod theme;
 mod trace;
 
 use geoip::draw_geoip;
@@ -30,18 +31,9 @@ use notification::Notifications;
 use ping::draw_ping;
 use trace::draw_trace;
 
-const PRIMARY: Color = Color::Rgb(127, 166, 201);
-const PANEL_TITLE: Color = Color::Rgb(185, 215, 238);
-const BORDER: Color = Color::Rgb(82, 109, 136);
-const TEXT: Color = Color::Rgb(203, 213, 225);
-const SECONDARY: Color = Color::Rgb(137, 151, 168);
-const SUCCESS: Color = Color::Rgb(105, 198, 160);
-const WARNING: Color = Color::Rgb(229, 188, 112);
-const START: Color = Color::Rgb(52, 211, 153);
-const DESTINATION: Color = Color::Rgb(248, 113, 113);
-const INTERMEDIATE: Color = Color::Rgb(250, 204, 21);
-const ROUTE: Color = Color::Rgb(251, 146, 60);
-const FLOW: Color = Color::Rgb(255, 214, 102);
+fn theme() -> theme::Theme {
+    theme::active()
+}
 const PING_FRAME_INTERVAL: Duration = Duration::from_millis(100);
 const MIN_TERMINAL_WIDTH: u16 = 76;
 const MIN_TERMINAL_HEIGHT: u16 = 24;
@@ -54,14 +46,18 @@ fn panel(title: impl Into<String>) -> Block<'static> {
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BORDER))
-        .style(Style::default().fg(TEXT))
+        .border_style(Style::default().fg(theme().border))
+        .style(
+            Style::default()
+                .fg(theme().text)
+                .bg(theme().background.unwrap_or(Color::Reset)),
+        )
         .padding(Padding::horizontal(1));
     if !title.is_empty() {
         block = block.title(Line::from(Span::styled(
             format!(" {title} "),
             Style::default()
-                .fg(PANEL_TITLE)
+                .fg(theme().panel_title)
                 .add_modifier(Modifier::BOLD),
         )));
     }
@@ -90,6 +86,12 @@ fn draw_minimum_size_notice(frame: &mut Frame) -> bool {
         height,
     );
     frame.render_widget(Clear, area);
+    if let Some(background) = theme().background {
+        frame.render_widget(
+            Block::default().style(Style::default().bg(background)),
+            area,
+        );
+    }
     frame.render_widget(
         Paragraph::new(format!(
             "Resize to at least {MIN_TERMINAL_WIDTH}x{MIN_TERMINAL_HEIGHT}\nCurrent size: {}x{}",
@@ -175,7 +177,9 @@ fn draw_header(
         Layout::horizontal([Constraint::Min(0), Constraint::Length(right_width)]).split(inner);
     let mut spans = vec![Span::styled(
         mode.to_string(),
-        Style::default().fg(PRIMARY).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(theme().primary)
+            .add_modifier(Modifier::BOLD),
     )];
     for detail in details {
         spans.push(Span::raw(format!("  {detail}")));
@@ -198,7 +202,9 @@ fn draw_footer(frame: &mut Frame, area: Rect, shortcuts: &[(&str, &str)]) {
         }
         spans.push(Span::styled(
             (*key).to_string(),
-            Style::default().fg(PRIMARY).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme().primary)
+                .add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::raw(format!(" {action}")));
     }
@@ -313,7 +319,7 @@ mod tests {
                 .iter()
                 .any(|cell| cell.symbol() == "T" && cell.modifier.contains(Modifier::BOLD))
         );
-        assert_eq!(buffer[(2, 0)].fg, PANEL_TITLE);
+        assert_eq!(buffer[(2, 0)].fg, theme().panel_title);
         assert_eq!(buffer[(1, 1)].symbol(), " ");
         assert_eq!(buffer[(2, 1)].symbol(), "c");
         assert_eq!(buffer[(28, 1)].symbol(), " ");
@@ -324,9 +330,36 @@ mod tests {
             buffer
                 .content()
                 .iter()
-                .any(|cell| cell.symbol() == "q" && cell.fg == PRIMARY)
+                .any(|cell| cell.symbol() == "q" && cell.fg == theme().primary)
         );
         assert!(!buffer.content().iter().any(|cell| cell.symbol() == "C"));
+    }
+
+    #[test]
+    fn each_view_paints_each_preset_background() {
+        use clap::ValueEnum;
+
+        let mut app = switching_app();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        for &theme_name in crate::cli::ThemeName::value_variants() {
+            let background = theme::Theme::from_name(theme_name)
+                .background
+                .unwrap_or(Color::Reset);
+            app.base.theme = theme_name;
+            for mode in [AppMode::Ping, AppMode::Trace, AppMode::GeoIp] {
+                app.mode = mode;
+                terminal.draw(|frame| draw_app(frame, &app)).unwrap();
+                assert!(
+                    terminal
+                        .backend()
+                        .buffer()
+                        .content()
+                        .iter()
+                        .all(|cell| cell.bg == background),
+                    "{theme_name:?} background changed while drawing {mode:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1265,11 +1298,17 @@ impl Selection {
 struct AppBase {
     cli: crate::cli::Cli,
     initial_mode: AppMode,
+    theme: crate::cli::ThemeName,
 }
 
 impl AppBase {
     fn new(cli: crate::cli::Cli, initial_mode: AppMode) -> Self {
-        Self { cli, initial_mode }
+        let theme = cli.theme.unwrap_or_default();
+        Self {
+            cli,
+            initial_mode,
+            theme,
+        }
     }
 
     fn ping_cli(&self, reset_sort: bool) -> crate::cli::Cli {
@@ -1513,6 +1552,13 @@ fn mode_frame_interval(mode: AppMode) -> Duration {
 }
 
 fn draw_app(frame: &mut Frame, app: &PingGeoIpApp) {
+    theme::set_active(app.base.theme);
+    if let Some(background) = theme().background {
+        frame.render_widget(
+            Block::default().style(Style::default().bg(background)),
+            frame.area(),
+        );
+    }
     match app.mode {
         AppMode::Ping => draw_ping(frame, &app.ping),
         AppMode::Trace => draw_trace(frame, &app.trace),
@@ -1538,17 +1584,24 @@ fn draw_authorization_prompt(frame: &mut Frame, reason: &str) {
     );
     frame.render_widget(Clear, area);
     let lines = vec![
-        Line::from(Span::styled(reason.to_string(), Style::default().fg(TEXT))),
+        Line::from(Span::styled(
+            reason.to_string(),
+            Style::default().fg(theme().text),
+        )),
         Line::from(""),
         Line::from(vec![
             Span::styled(
                 "y",
-                Style::default().fg(PRIMARY).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme().primary)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::raw(" authorize    "),
             Span::styled(
                 "n",
-                Style::default().fg(PRIMARY).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme().primary)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::raw(" cancel"),
         ]),

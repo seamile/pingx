@@ -6,17 +6,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::canvas::{Canvas, Line as CanvasLine, Points};
 use ratatui::widgets::{List, ListItem, ListState, Paragraph};
 
-const COLORS: [Color; 8] = [
-    Color::Rgb(68, 136, 255),
-    Color::Rgb(136, 238, 51),
-    Color::Rgb(255, 238, 68),
-    Color::Rgb(255, 60, 60),
-    Color::Rgb(255, 68, 238),
-    Color::Rgb(68, 230, 255),
-    Color::Rgb(255, 153, 0),
-    Color::Rgb(255, 182, 193),
-];
-
 type Segment = Vec<(f64, f64)>;
 type Series = Vec<(usize, Vec<Segment>)>;
 pub(super) const STAT_PANEL_HEIGHT: u16 = 4;
@@ -58,10 +47,11 @@ fn ping_layout(area: Rect) -> PingLayout {
 }
 
 fn color(index: usize) -> Color {
-    if let Some(color) = COLORS.get(index) {
-        return *color;
+    let theme = theme();
+    if theme.background.is_none() && index >= theme.chart_count {
+        return Color::Indexed((index + 16) as u8);
     }
-    Color::Indexed((index + 16) as u8)
+    theme.chart[index % theme.chart_count]
 }
 
 pub(super) fn selected_position(state: &PingState) -> Option<usize> {
@@ -290,6 +280,7 @@ fn draw_chart(frame: &mut Frame, state: &PingState, area: Rect) {
     let (first, last) = window(state);
     frame.render_widget(
         Canvas::default()
+            .background_color(theme().background.unwrap_or(Color::Reset))
             .marker(Marker::Braille)
             .x_bounds([first as f64, last as f64])
             .y_bounds(bounds)
@@ -318,7 +309,7 @@ fn draw_chart(frame: &mut Frame, state: &PingState, area: Rect) {
         plot,
     );
     let buffer = frame.buffer_mut();
-    let axis_style = Style::default().fg(BORDER);
+    let axis_style = Style::default().fg(theme().border);
     for row in plot.y..plot.bottom() {
         buffer.set_string(plot.x - 1, row, "│", axis_style);
     }
@@ -335,7 +326,7 @@ fn draw_chart(frame: &mut Frame, state: &PingState, area: Rect) {
             - ((value - bounds[0]) / (bounds[1] - bounds[0]) * f64::from(plot.height - 1)).round()
                 as u16;
         let label = format!("{value:>width$.0}", width = usize::from(label_width - 1));
-        buffer.set_string(inner.x, row, label, Style::default().fg(SECONDARY));
+        buffer.set_string(inner.x, row, label, Style::default().fg(theme().secondary));
     }
     let mut occupied_until = plot.x;
     for sequence in x_ticks(first) {
@@ -347,7 +338,7 @@ fn draw_chart(frame: &mut Frame, state: &PingState, area: Rect) {
                 column,
                 plot.bottom() + 1,
                 &label,
-                Style::default().fg(SECONDARY),
+                Style::default().fg(theme().secondary),
             );
             occupied_until = column + label.len() as u16 + 1;
         }
@@ -507,25 +498,25 @@ pub(super) fn draw_statistics(
             title: "Packets",
             top: ("send", stats.sent.to_string()),
             bottom: ("recv", stats.received.to_string()),
-            color: SUCCESS,
+            color: theme().success,
         },
         StatPanel {
             title: "Rtt",
             top: ("max", metric(stats.max_ms)),
             bottom: ("min", metric(stats.min_ms)),
-            color: PRIMARY,
+            color: theme().primary,
         },
         StatPanel {
             title: "Stat",
             top: ("avg", metric(stats.avg_ms)),
             bottom: ("loss", format!("{loss:.1} %")),
-            color: WARNING,
+            color: theme().warning,
         },
         StatPanel {
             title: "Wave",
             top: ("jitter", metric(stats.jitter_ms)),
             bottom: ("mdev", metric(stats.mdev_ms)),
-            color: Color::Rgb(173, 151, 196),
+            color: theme().wave,
         },
     ];
     let panels = if show_all { &panels[..2] } else { &panels[..] };
@@ -583,7 +574,7 @@ fn draw_stat_panel(frame: &mut Frame, stat_panel: &StatPanel, area: Rect) {
         let value = fit_stat_value(value, value_width);
         let gap = box_width.saturating_sub(label.width() + value.width());
         Line::from(vec![
-            Span::styled(*label, Style::default().fg(SECONDARY)),
+            Span::styled(*label, Style::default().fg(theme().secondary)),
             Span::raw(" ".repeat(gap)),
             Span::styled(
                 value,
@@ -1258,7 +1249,7 @@ mod tests {
             "unexpected header: {header:?}"
         );
         assert!(buffer.content().iter().any(|cell| cell.symbol() == "P"
-            && cell.fg == PRIMARY
+            && cell.fg == theme().primary
             && cell.modifier.contains(Modifier::BOLD)));
         assert!(buffer.content().iter().any(|cell| cell.fg == color(1)));
         let titles =
@@ -1311,7 +1302,7 @@ mod tests {
             loss_value.0 + "1.6 %".len() as u16
         );
         assert!(buffer.content().iter().any(|cell| cell.symbol() == "1"
-            && cell.fg == SUCCESS
+            && cell.fg == theme().success
             && cell.modifier.contains(Modifier::BOLD)));
 
         let narrow = Rect::new(0, 0, 60, 8);
@@ -1340,8 +1331,8 @@ mod tests {
     fn address_colors_remain_distinct_beyond_the_base_palette() {
         let colors: std::collections::HashSet<_> = (0..64).map(color).collect();
         assert_eq!(colors.len(), 64);
-        for left in 0..COLORS.len() {
-            for right in left + 1..COLORS.len() {
+        for left in 0..theme().chart.len() {
+            for right in left + 1..theme().chart.len() {
                 let (
                     Color::Rgb(left_red, left_green, left_blue),
                     Color::Rgb(right_red, right_green, right_blue),
@@ -1355,6 +1346,13 @@ mod tests {
                 assert!(distance.sqrt() >= 90.0);
             }
         }
+    }
+
+    #[test]
+    fn preset_chart_colors_cycle_after_their_palette() {
+        super::super::theme::set_active(crate::cli::ThemeName::GruvboxLight);
+        assert_eq!(color(0), color(7));
+        super::super::theme::set_active(crate::cli::ThemeName::Default);
     }
 
     #[test]

@@ -37,6 +37,7 @@ pub(super) fn unwrap_route(route: &mut [(f64, f64)]) {
 
 pub(super) struct MapCache {
     view: View,
+    theme: theme::Theme,
     buffer: Buffer,
 }
 
@@ -274,12 +275,12 @@ pub(super) fn draw_base(
     cache: &std::cell::RefCell<Option<MapCache>>,
 ) {
     let mut cache = cache.borrow_mut();
-    if cache
-        .as_ref()
-        .is_none_or(|cached| cached.view != view || cached.buffer.area != area)
-    {
+    if cache.as_ref().is_none_or(|cached| {
+        cached.view != view || cached.buffer.area != area || cached.theme != theme()
+    }) {
         let mut buffer = Buffer::empty(area);
         Canvas::default()
+            .background_color(theme().background.unwrap_or(ratatui::style::Color::Reset))
             .x_bounds(view.x)
             .y_bounds(view.y)
             .paint(|context| {
@@ -303,7 +304,7 @@ pub(super) fn draw_base(
                                     y1,
                                     x2: x2 + shift,
                                     y2,
-                                    color: BORDER,
+                                    color: theme().border,
                                 });
                             }
                         }
@@ -311,7 +312,11 @@ pub(super) fn draw_base(
                 }
             })
             .render(area, &mut buffer);
-        *cache = Some(MapCache { view, buffer });
+        *cache = Some(MapCache {
+            view,
+            theme: theme(),
+            buffer,
+        });
     }
     let cached = &cache.as_ref().unwrap().buffer;
     for y in area.y..area.bottom() {

@@ -1,4 +1,4 @@
-use crate::cli::OutputMode;
+use crate::cli::{OutputMode, ThemeName};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -10,6 +10,8 @@ pub struct Config {
     pub ipv6_db: Option<String>,
     #[serde(default)]
     pub output: OutputMode,
+    #[serde(default)]
+    pub theme: ThemeName,
 }
 
 pub struct ConfigManager {
@@ -74,6 +76,7 @@ mod tests {
             ipv4_db: Some("v4.bin".to_string()),
             ipv6_db: None,
             output: OutputMode::Json,
+            theme: ThemeName::CatppuccinMocha,
         };
 
         let toml_str = toml::to_string(&config).unwrap();
@@ -87,6 +90,15 @@ mod tests {
         assert_eq!(loaded.ipv4_db, Some("v4.bin".to_string()));
         assert_eq!(loaded.ipv6_db, None);
         assert_eq!(loaded.output, OutputMode::Json);
+        assert_eq!(loaded.theme, ThemeName::CatppuccinMocha);
+        assert!(toml_str.contains(r#"theme = "catppuccin-mocha""#));
+    }
+
+    #[test]
+    fn theme_defaults_and_validation() {
+        let old: Config = toml::from_str(r#"output = "text""#).unwrap();
+        assert_eq!(old.theme, ThemeName::Default);
+        assert!(toml::from_str::<Config>(r#"theme = "unknown""#).is_err());
     }
 
     #[test]

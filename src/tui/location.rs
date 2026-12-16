@@ -10,7 +10,7 @@ pub(super) fn draw(frame: &mut Frame, location: &str, area: Rect) {
     let left = area.right() - width;
     let bottom = area.y + 2;
     let text_area = Rect::new(left + 2, area.y + 1, width - 4, 1);
-    let border_style = Style::default().fg(BORDER);
+    let border_style = Style::default().fg(theme().border);
     let blank = " ".repeat(usize::from(width - 2));
     let border = "─".repeat(usize::from(width - 2));
     let buffer = frame.buffer_mut();
@@ -27,7 +27,7 @@ pub(super) fn draw(frame: &mut Frame, location: &str, area: Rect) {
     frame.render_widget(
         Paragraph::new(location)
             .alignment(Alignment::Center)
-            .style(Style::default().fg(PRIMARY)),
+            .style(Style::default().fg(theme().primary)),
         text_area,
     );
 }
