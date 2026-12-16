@@ -9,6 +9,10 @@ use ratatui::widgets::{List, ListItem, ListState, Paragraph};
 type Segment = Vec<(f64, f64)>;
 type Series = Vec<(usize, Vec<Segment>)>;
 pub(super) const STAT_PANEL_HEIGHT: u16 = 4;
+const BASE_SAMPLE_COUNT: u64 = 30;
+const BASE_PLOT_WIDTH: u16 = 81;
+const BASE_PLOT_HEIGHT: u16 = 16;
+pub(super) const MAX_STORED_SAMPLES: u64 = 1024;
 const STAT_MIN_PANEL_WIDTH: u16 = 16;
 
 struct StatPanel {
@@ -182,18 +186,22 @@ pub(super) fn contains_targets(area: Rect, column: u16, row: u16) -> bool {
     targets.contains((column, row).into())
 }
 
-fn window(state: &PingState) -> (u64, u64) {
+fn sample_count(plot_width: u16) -> u64 {
+    (u64::from(plot_width) * BASE_SAMPLE_COUNT / u64::from(BASE_PLOT_WIDTH)).max(6)
+}
+
+fn window(state: &PingState, count: u64) -> (u64, u64) {
     let latest = if state.show_all {
         state.latest.iter().copied().max().unwrap_or(0)
     } else {
         state.latest.get(state.selected).copied().unwrap_or(0)
     };
-    let first = latest.saturating_sub(29).max(1);
-    (first, first.saturating_add(29))
+    let first = latest.saturating_sub(count - 1).max(1);
+    (first, first.saturating_add(count - 1))
 }
 
-fn visible_series(state: &PingState) -> Series {
-    let (first, last) = window(state);
+fn visible_series(state: &PingState, count: u64) -> Series {
+    let (first, last) = window(state, count);
     state
         .samples
         .iter()
@@ -239,8 +247,34 @@ fn y_bounds(series: &Series) -> [f64; 2] {
     ]
 }
 
-fn x_ticks(first: u64) -> impl Iterator<Item = u64> {
-    (0..6).map(move |index| first + index * 5)
+fn x_ticks(first: u64, count: u64) -> impl Iterator<Item = u64> {
+    let stride = (count / 6).max(1);
+    (0..6).map(move |index| first + index * stride)
+}
+
+fn chart_plot(inner: Rect, label_width: u16) -> Rect {
+    let available_width = inner.width.saturating_sub(label_width + 1);
+    let max_height = inner.height.saturating_sub(2);
+    let height_for_width = ((u32::from(available_width) * u32::from(BASE_PLOT_HEIGHT)
+        + u32::from(BASE_PLOT_WIDTH) / 2)
+        / u32::from(BASE_PLOT_WIDTH))
+    .max(1)
+    .min(u32::from(max_height)) as u16;
+    let width_for_height = ((u32::from(height_for_width) * u32::from(BASE_PLOT_WIDTH)
+        + u32::from(BASE_PLOT_HEIGHT) / 2)
+        / u32::from(BASE_PLOT_HEIGHT)) as u16;
+    let plot_width = available_width.min(width_for_height);
+    let plot_height = ((u32::from(plot_width) * u32::from(BASE_PLOT_HEIGHT)
+        + u32::from(BASE_PLOT_WIDTH) / 2)
+        / u32::from(BASE_PLOT_WIDTH))
+    .max(1) as u16;
+    let content_height = plot_height + 2;
+    Rect::new(
+        inner.x + label_width + available_width.saturating_sub(plot_width) / 2,
+        inner.y + inner.height.saturating_sub(content_height) / 2,
+        plot_width,
+        plot_height,
+    )
 }
 
 fn selected_location(state: &PingState) -> Option<&str> {
@@ -265,19 +299,18 @@ fn draw_chart(frame: &mut Frame, state: &PingState, area: Rect) {
     let block = panel("Latency (ms)");
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let series = visible_series(state);
+    let initial_count = sample_count(inner.width.saturating_sub(5));
+    let label_width =
+        (format!("{:.0}", y_bounds(&visible_series(state, initial_count))[1]).len() as u16 + 1)
+            .max(4);
+    let plot = chart_plot(inner, label_width);
+    let count = sample_count(plot.width);
+    let series = visible_series(state, count);
     let bounds = y_bounds(&series);
-    let label_width = (format!("{:.0}", bounds[1]).len() as u16 + 1).max(4);
     if inner.width < label_width + 5 || inner.height < 4 {
         return;
     }
-    let plot = Rect::new(
-        inner.x + label_width,
-        inner.y,
-        inner.width - label_width - 1,
-        inner.height - 2,
-    );
-    let (first, last) = window(state);
+    let (first, last) = window(state, count);
     frame.render_widget(
         Canvas::default()
             .background_color(theme().background.unwrap_or(Color::Reset))
@@ -287,7 +320,10 @@ fn draw_chart(frame: &mut Frame, state: &PingState, area: Rect) {
             .paint(|context| {
                 for (index, segments) in &series {
                     for segment in segments {
-                        let points = pchip(segment, (usize::from(plot.width) * 2 / 29).max(3));
+                        let points = pchip(
+                            segment,
+                            (usize::from(plot.width) * 2 / (count as usize - 1)).max(3),
+                        );
                         if points.len() == 1 {
                             context.draw(&Points {
                                 coords: &points,
@@ -329,9 +365,11 @@ fn draw_chart(frame: &mut Frame, state: &PingState, area: Rect) {
         buffer.set_string(inner.x, row, label, Style::default().fg(theme().secondary));
     }
     let mut occupied_until = plot.x;
-    for sequence in x_ticks(first) {
-        let column =
-            plot.x + ((sequence - first) as f64 / 29.0 * f64::from(plot.width - 1)).round() as u16;
+    for sequence in x_ticks(first, count) {
+        let column = plot.x
+            + ((sequence - first) as f64 / (count - 1) as f64
+                * f64::from(plot.width.saturating_sub(1)))
+            .round() as u16;
         let label = sequence.to_string();
         if column >= occupied_until && column + label.len() as u16 <= inner.right() {
             buffer.set_string(
@@ -649,17 +687,48 @@ mod tests {
             record_sample(&mut state, 0, sequence, Some(sequence as f64));
         }
         record_sample(&mut state, 1, 20, Some(19.0));
-        assert_eq!(state.samples[0].len(), 30);
-        assert_eq!(window(&state), (12, 41));
+        assert_eq!(state.samples[0].len(), 41);
+        assert_eq!(window(&state, 30), (12, 41));
         assert_eq!(
-            x_ticks(12).collect::<Vec<_>>(),
+            x_ticks(12, 30).collect::<Vec<_>>(),
             vec![12, 17, 22, 27, 32, 37]
         );
-        assert_eq!(y_bounds(&visible_series(&state)), [10.0, 60.0]);
+        assert_eq!(y_bounds(&visible_series(&state, 30)), [10.0, 60.0]);
         state.show_all = false;
         state.selected = 1;
-        assert_eq!(window(&state), (1, 30));
-        assert_eq!(y_bounds(&visible_series(&state)), [10.0, 30.0]);
+        assert_eq!(window(&state, 30), (1, 30));
+        assert_eq!(y_bounds(&visible_series(&state, 30)), [10.0, 30.0]);
+    }
+
+    #[test]
+    fn wider_plot_displays_more_history_at_the_same_sample_density() {
+        assert_eq!(sample_count(BASE_PLOT_WIDTH), BASE_SAMPLE_COUNT);
+        assert!(sample_count(BASE_PLOT_WIDTH * 2) > BASE_SAMPLE_COUNT);
+        assert!(sample_count(BASE_PLOT_WIDTH / 2) < BASE_SAMPLE_COUNT);
+        let mut state = state();
+        for sequence in 1..=120 {
+            record_sample(&mut state, 0, sequence, Some(sequence as f64));
+        }
+        assert_eq!(window(&state, sample_count(BASE_PLOT_WIDTH * 2)), (61, 120));
+    }
+
+    #[test]
+    fn tall_plot_caps_and_centers_the_waveform_height() {
+        let inner = panel("Latency (ms)").inner(Rect::new(0, 0, 92, 90));
+        let plot = chart_plot(inner, 4);
+        assert_eq!(plot.height, BASE_PLOT_HEIGHT);
+        assert_eq!(plot.y, inner.y + (inner.height - BASE_PLOT_HEIGHT - 2) / 2);
+    }
+
+    #[test]
+    fn short_wide_plot_is_letterboxed_without_distorting_the_waveform() {
+        let inner = panel("Latency (ms)").inner(Rect::new(0, 0, 180, 12));
+        let plot = chart_plot(inner, 4);
+        let ratio = f64::from(plot.width) / f64::from(plot.height);
+        let base_ratio = f64::from(BASE_PLOT_WIDTH) / f64::from(BASE_PLOT_HEIGHT);
+        assert!((ratio - base_ratio).abs() < 0.1);
+        assert!(plot.x > inner.x + 4);
+        assert!(plot.right() < inner.right());
     }
 
     #[test]
@@ -668,11 +737,11 @@ mod tests {
         for (sequence, rtt) in [(1, Some(1.0)), (2, None), (3, Some(3.0)), (5, Some(5.0))] {
             record_sample(&mut state, 0, sequence, rtt);
         }
-        let series = visible_series(&state);
+        let series = visible_series(&state, 30);
         assert_eq!(series[0].1.len(), 3);
         assert!(series[0].1.iter().all(|segment| segment.len() == 1));
         assert_eq!(
-            y_bounds(&visible_series(&PingState::default())),
+            y_bounds(&visible_series(&PingState::default(), 30)),
             [0.0, 10.0]
         );
     }
@@ -707,7 +776,7 @@ mod tests {
     #[test]
     fn statistics_snapshot_survives_a_late_reply_outside_window() {
         let mut state = state();
-        record_sample(&mut state, 0, 100, Some(50.0));
+        record_sample(&mut state, 0, MAX_STORED_SAMPLES + 100, Some(50.0));
         update_ping(
             &mut state,
             TuiEvent::PingProbe {

@@ -69,7 +69,7 @@ fn bar_panel() -> Block<'static> {
 }
 
 fn viewport(area: Rect) -> Rect {
-    fitted_area(area, cell_dimensions())
+    area
 }
 
 fn draw_minimum_size_notice(frame: &mut Frame) -> bool {
@@ -121,15 +121,6 @@ fn cell_dimensions() -> (f64, f64) {
             ))
         })
         .unwrap_or((1.0, 2.0))
-}
-
-fn fitted_area(area: Rect, cell: (f64, f64)) -> Rect {
-    let ratio = 1.6 * cell.1 / cell.0;
-    let width = area
-        .width
-        .min((f64::from(area.height) * ratio).floor() as u16);
-    let height = area.height.min((f64::from(width) / ratio).round() as u16);
-    Rect::new(area.x + (area.width - width) / 2, area.y, width, height)
 }
 
 fn truncate(text: &str, width: u16) -> String {
@@ -221,23 +212,14 @@ mod tests {
     use crossterm::event::KeyModifiers;
 
     #[test]
-    fn visual_aspect_and_resize() {
-        assert_eq!(
-            fitted_area(Rect::new(0, 0, 160, 50), (1.0, 2.0)),
-            Rect::new(0, 0, 160, 50)
-        );
-        assert_eq!(
-            fitted_area(Rect::new(0, 0, 200, 40), (1.0, 2.0)),
-            Rect::new(36, 0, 128, 40)
-        );
-        assert_eq!(
-            fitted_area(Rect::new(0, 0, 100, 50), (10.0, 20.0)),
-            Rect::new(0, 0, 100, 31)
-        );
-        assert_eq!(
-            fitted_area(Rect::new(10, 5, 100, 50), (10.0, 20.0)),
-            Rect::new(10, 5, 100, 31)
-        );
+    fn viewport_uses_the_entire_terminal() {
+        for area in [
+            Rect::new(0, 0, 240, 24),
+            Rect::new(0, 0, 80, 90),
+            Rect::new(10, 5, 100, 50),
+        ] {
+            assert_eq!(viewport(area), area);
+        }
     }
 
     #[test]
@@ -271,6 +253,38 @@ mod tests {
         terminal
             .draw(|frame| assert!(!draw_minimum_size_notice(frame)))
             .unwrap();
+    }
+
+    #[test]
+    fn all_views_fill_wide_and_tall_terminal_areas() {
+        let mut app = switching_app();
+        for (width, height) in [(240, 24), (80, 90), (76, 24)] {
+            let mut terminal =
+                Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+            let [_, body, _] = Layout::vertical([
+                Constraint::Length(3),
+                Constraint::Min(0),
+                Constraint::Length(3),
+            ])
+            .areas(Rect::new(0, 0, width, height));
+            let [_, list] =
+                Layout::horizontal([Constraint::Min(0), Constraint::Percentage(LIST_PANEL_WIDTH)])
+                    .areas(body);
+            let expected_list_width = (width * LIST_PANEL_WIDTH + 50) / 100;
+            assert!(list.width.abs_diff(expected_list_width) <= 1);
+            for mode in [AppMode::Ping, AppMode::Trace, AppMode::GeoIp] {
+                app.mode = mode;
+                terminal.draw(|frame| draw_app(frame, &app)).unwrap();
+                let buffer = terminal.backend().buffer();
+                assert_eq!(buffer[(0, 0)].symbol(), "╭");
+                assert_eq!(buffer[(width - 1, 0)].symbol(), "╮");
+                assert_eq!(buffer[(0, height - 1)].symbol(), "╰");
+                assert_eq!(buffer[(width - 1, height - 1)].symbol(), "╯");
+                assert_eq!(buffer[(0, 3)].symbol(), "╭");
+                assert_eq!(buffer[(list.x, 3)].symbol(), "╭");
+                assert_eq!(buffer[(width - 1, 3)].symbol(), "╮");
+            }
+        }
     }
 
     #[test]
@@ -2431,7 +2445,9 @@ fn refresh_ping_order(state: &mut PingState) {
 fn record_sample(state: &mut PingState, index: usize, sequence: u64, rtt: Option<f64>) {
     if let Some(samples) = state.samples.get_mut(index) {
         state.latest[index] = state.latest[index].max(sequence);
-        let first = state.latest[index].saturating_sub(29).max(1);
+        let first = state.latest[index]
+            .saturating_sub(ping::MAX_STORED_SAMPLES - 1)
+            .max(1);
         if sequence >= first {
             samples.insert(sequence, rtt.filter(|rtt| rtt.is_finite() && *rtt >= 0.0));
         }

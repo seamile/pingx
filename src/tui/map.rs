@@ -251,10 +251,9 @@ fn fit(mut view: View, size: Rect, cell_ratio: f64) -> View {
     let center_x = (view.x[0] + view.x[1]) / 2.0;
     let center_y = (view.y[0] + view.y[1]) / 2.0;
     let mut width = view.x[1] - view.x[0];
-    let max_width = width.max(360.0);
     let mut height = view.y[1] - view.y[0];
     if width / height < ratio {
-        width = (height * ratio).min(max_width);
+        width = height * ratio;
     } else {
         height = width / ratio;
     }
@@ -379,6 +378,23 @@ mod tests {
         let world = super::view(&[], Rect::new(0, 0, 120, 30), 0.5);
         assert_eq!(world.x[1] - world.x[0], 360.0);
         assert_eq!(world.y, [-90.0, 90.0]);
+    }
+
+    #[test]
+    fn very_wide_map_preserves_projection_ratio_and_route_coverage() {
+        let locations = [(110.0, 20.0, None), (125.0, 42.0, None)];
+        let route = [(108.0, 18.0), (127.0, 44.0)];
+        let area = Rect::new(0, 0, 1000, 12);
+        let view = route_view(&route, &locations, area, 0.5);
+        let geographic_ratio = (view.x[1] - view.x[0]) / (view.y[1] - view.y[0]);
+        let cell_ratio = f64::from(area.width) / f64::from(area.height) * 0.5;
+        assert!((geographic_ratio - cell_ratio).abs() < 0.01);
+        assert!(route.iter().all(|(longitude, latitude)| {
+            *longitude >= view.x[0]
+                && *longitude <= view.x[1]
+                && *latitude >= view.y[0]
+                && *latitude <= view.y[1]
+        }));
     }
 
     #[test]

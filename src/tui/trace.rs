@@ -2321,8 +2321,17 @@ mod tests {
             assert!(view.x[1] - view.x[0] < 120.0, "{view:?}");
         }
         update_trace(&mut state, TuiEvent::Finished(None));
-        let wide = project_nodes(&state, Rect::new(0, 0, 180, 10), 0.5).view;
-        assert!(wide.x[1] - wide.x[0] <= 360.0);
+        let wide_area = Rect::new(0, 0, 180, 10);
+        let projection = project_nodes(&state, wide_area, 0.5);
+        let geographic_ratio = (projection.view.x[1] - projection.view.x[0])
+            / (projection.view.y[1] - projection.view.y[0]);
+        assert!((geographic_ratio - 9.0).abs() < 0.01);
+        assert!(projection.nodes.iter().all(|(_, _, longitude, latitude)| {
+            *longitude >= projection.view.x[0]
+                && *longitude <= projection.view.x[1]
+                && *latitude >= projection.view.y[0]
+                && *latitude <= projection.view.y[1]
+        }));
         state.flow_phase = TraceFlowPhase::Flowing {
             started_at: Instant::now() - Duration::from_millis(650),
         };
