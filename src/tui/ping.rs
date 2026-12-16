@@ -10,8 +10,7 @@ type Segment = Vec<(f64, f64)>;
 type Series = Vec<(usize, Vec<Segment>)>;
 pub(super) const STAT_PANEL_HEIGHT: u16 = 4;
 const BASE_SAMPLE_COUNT: u64 = 30;
-const BASE_PLOT_WIDTH: u16 = 81;
-const BASE_PLOT_HEIGHT: u16 = 16;
+const BASE_PLOT_WIDTH: u16 = 79;
 pub(super) const MAX_STORED_SAMPLES: u64 = 1024;
 const STAT_MIN_PANEL_WIDTH: u16 = 16;
 
@@ -24,12 +23,13 @@ struct StatPanel {
 
 struct PingLayout {
     header: Rect,
-    content: Rect,
+    chart: Rect,
     targets: Rect,
+    statistics: Rect,
     footer: Rect,
 }
 
-fn ping_layout(area: Rect) -> PingLayout {
+fn ping_layout(area: Rect, show_all: bool, target_count: usize) -> PingLayout {
     let area = viewport(area);
     let sections = Layout::vertical([
         Constraint::Length(3),
@@ -37,15 +37,32 @@ fn ping_layout(area: Rect) -> PingLayout {
         Constraint::Length(3),
     ])
     .split(area);
-    let body = Layout::horizontal([
-        Constraint::Min(0),
-        Constraint::Percentage(super::LIST_PANEL_WIDTH),
-    ])
-    .split(sections[1]);
+    let (chart, targets, statistics) = if area.width < area.height {
+        let rows = if show_all { 1 } else { 2 };
+        let [chart, targets, statistics] = Layout::vertical([
+            Constraint::Min(0),
+            Constraint::Length(targets::height(target_count)),
+            Constraint::Length(STAT_PANEL_HEIGHT * rows),
+        ])
+        .areas(sections[1]);
+        (chart, targets, statistics)
+    } else {
+        let [content, targets] =
+            Layout::horizontal([Constraint::Min(0), Constraint::Percentage(LIST_PANEL_WIDTH)])
+                .areas(sections[1]);
+        let rows = statistics_rows(content.width, show_all);
+        let [chart, statistics] = Layout::vertical([
+            Constraint::Min(0),
+            Constraint::Length(STAT_PANEL_HEIGHT * rows),
+        ])
+        .areas(content);
+        (chart, targets, statistics)
+    };
     PingLayout {
         header: sections[0],
-        content: body[0],
-        targets: body[1],
+        chart,
+        targets,
+        statistics,
         footer: sections[2],
     }
 }
@@ -84,7 +101,7 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
     if draw_minimum_size_notice(frame) {
         return;
     }
-    let layout = ping_layout(frame.area());
+    let layout = ping_layout(frame.area(), state.show_all, state.display_order.len());
     let elapsed = state
         .started_at
         .filter(|_| state.status == "Probing")
@@ -100,47 +117,20 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
         &state.status,
         Some(format!("time {:.3} s", elapsed / 1000.0)),
     );
-    let items = state
-        .display_order
-        .iter()
-        .map(|&index| {
-            ListItem::new(truncate(
-                &state.addresses[index],
-                layout.targets.width.saturating_sub(4),
-            ))
-            .style(Style::default().fg(color(index)))
-        })
-        .collect::<Vec<_>>();
-    let selected = if state.show_all {
-        None
-    } else {
-        selected_position(state)
-    };
-    let mut selection = ListState::default().with_selected(selected);
-    let target_title = target_title(layout.targets.width, state.sort_mode);
-    frame.render_stateful_widget(
-        List::new(items).block(panel(target_title)).highlight_style(
-            Style::default()
-                .add_modifier(Modifier::REVERSED)
-                .add_modifier(Modifier::BOLD),
-        ),
+    draw_targets(
+        frame,
+        state,
         layout.targets,
-        &mut selection,
+        frame.area().width < frame.area().height,
     );
-    let stats_rows = statistics_rows(layout.content.width, state.show_all);
-    let content = Layout::vertical([
-        Constraint::Min(0),
-        Constraint::Length(STAT_PANEL_HEIGHT * stats_rows),
-    ])
-    .split(layout.content);
-    draw_chart(frame, state, content[0]);
+    draw_chart(frame, state, layout.chart);
     let stats = if state.show_all {
         all_statistics(&state.stats)
     } else {
         state.stats.get(state.selected).copied().unwrap_or_default()
     };
     let settled = state.settled.get(state.selected).copied().unwrap_or(0);
-    draw_statistics(frame, stats, settled, content[1], state.show_all);
+    draw_statistics(frame, stats, settled, layout.statistics, state.show_all);
     let mut shortcuts = vec![("↑/↓", "select target")];
     if state.addresses.len() > 1 {
         shortcuts.push(("a", "toggle all"));
@@ -155,13 +145,55 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
     state.notifications.draw(frame);
 }
 
+fn draw_targets(frame: &mut Frame, state: &PingState, area: Rect, grid: bool) {
+    let selected = if state.show_all {
+        None
+    } else {
+        selected_position(state)
+    };
+    let title = target_title(area.width, state.sort_mode);
+    if grid {
+        targets::Grid::new(area, selected).draw(frame, title, |position| {
+            let &index = state.display_order.get(position)?;
+            Some((
+                state.addresses[index].as_str(),
+                Style::default().fg(color(index)),
+            ))
+        });
+        return;
+    }
+    let width = panel("").inner(area).width;
+    let items = state.display_order.iter().map(|&index| {
+        ListItem::new(truncate(&state.addresses[index], width))
+            .style(Style::default().fg(color(index)))
+    });
+    let mut selection = ListState::default().with_selected(selected);
+    frame.render_stateful_widget(
+        List::new(items).block(panel(title)).highlight_style(
+            Style::default()
+                .add_modifier(Modifier::REVERSED)
+                .add_modifier(Modifier::BOLD),
+        ),
+        area,
+        &mut selection,
+    );
+}
+
 pub(super) fn hit_test_target(
     state: &PingState,
     area: Rect,
     column: u16,
     row: u16,
 ) -> Option<usize> {
-    let inner = panel("Targets").inner(ping_layout(area).targets);
+    let targets = ping_layout(area, state.show_all, state.display_order.len()).targets;
+    let selected = (!state.show_all)
+        .then(|| selected_position(state))
+        .flatten();
+    if area.width < area.height {
+        let position = targets::Grid::new(targets, selected).hit_test(column, row)?;
+        return state.display_order.get(position).copied();
+    }
+    let inner = panel("Targets").inner(targets);
     if column < inner.x || column >= inner.right() || row < inner.y || row >= inner.bottom() {
         return None;
     }
@@ -169,25 +201,19 @@ pub(super) fn hit_test_target(
     if visible_height == 0 || state.addresses.is_empty() {
         return None;
     }
-    let first_visible = if state.show_all {
-        0
-    } else {
-        selected_position(state)
-            .unwrap_or(0)
-            .saturating_add(1)
-            .saturating_sub(visible_height)
-    };
+    let first_visible = selected.map_or(0, |index| (index + 1).saturating_sub(visible_height));
     let order_index = first_visible + usize::from(row - inner.y);
     state.display_order.get(order_index).copied()
 }
 
-pub(super) fn contains_targets(area: Rect, column: u16, row: u16) -> bool {
-    let targets = ping_layout(area).targets;
+pub(super) fn contains_targets(state: &PingState, area: Rect, column: u16, row: u16) -> bool {
+    let targets = ping_layout(area, state.show_all, state.display_order.len()).targets;
     targets.contains((column, row).into())
 }
 
 fn sample_count(plot_width: u16) -> u64 {
-    (u64::from(plot_width) * BASE_SAMPLE_COUNT / u64::from(BASE_PLOT_WIDTH)).max(6)
+    (u64::from(plot_width) * BASE_SAMPLE_COUNT / u64::from(BASE_PLOT_WIDTH))
+        .clamp(6, MAX_STORED_SAMPLES)
 }
 
 fn window(state: &PingState, count: u64) -> (u64, u64) {
@@ -252,28 +278,12 @@ fn x_ticks(first: u64, count: u64) -> impl Iterator<Item = u64> {
     (0..6).map(move |index| first + index * stride)
 }
 
-fn chart_plot(inner: Rect, label_width: u16) -> Rect {
-    let available_width = inner.width.saturating_sub(label_width + 1);
-    let max_height = inner.height.saturating_sub(2);
-    let height_for_width = ((u32::from(available_width) * u32::from(BASE_PLOT_HEIGHT)
-        + u32::from(BASE_PLOT_WIDTH) / 2)
-        / u32::from(BASE_PLOT_WIDTH))
-    .max(1)
-    .min(u32::from(max_height)) as u16;
-    let width_for_height = ((u32::from(height_for_width) * u32::from(BASE_PLOT_WIDTH)
-        + u32::from(BASE_PLOT_HEIGHT) / 2)
-        / u32::from(BASE_PLOT_HEIGHT)) as u16;
-    let plot_width = available_width.min(width_for_height);
-    let plot_height = ((u32::from(plot_width) * u32::from(BASE_PLOT_HEIGHT)
-        + u32::from(BASE_PLOT_WIDTH) / 2)
-        / u32::from(BASE_PLOT_WIDTH))
-    .max(1) as u16;
-    let content_height = plot_height + 2;
+fn chart_plot(inner: Rect, label_width: u16, location_rows: u16) -> Rect {
     Rect::new(
-        inner.x + label_width + available_width.saturating_sub(plot_width) / 2,
-        inner.y + inner.height.saturating_sub(content_height) / 2,
-        plot_width,
-        plot_height,
+        inner.x + label_width,
+        inner.y + location_rows,
+        inner.width.saturating_sub(label_width + 1),
+        inner.height.saturating_sub(location_rows + 2),
     )
 }
 
@@ -303,13 +313,15 @@ fn draw_chart(frame: &mut Frame, state: &PingState, area: Rect) {
     let label_width =
         (format!("{:.0}", y_bounds(&visible_series(state, initial_count))[1]).len() as u16 + 1)
             .max(4);
-    let plot = chart_plot(inner, label_width);
+    let location = selected_location(state);
+    let location_rows = if location.is_some() { 2 } else { 0 };
+    let plot = chart_plot(inner, label_width, location_rows);
+    if plot.width < 4 || plot.height < 2 {
+        return;
+    }
     let count = sample_count(plot.width);
     let series = visible_series(state, count);
     let bounds = y_bounds(&series);
-    if inner.width < label_width + 5 || inner.height < 4 {
-        return;
-    }
     let (first, last) = window(state, count);
     frame.render_widget(
         Canvas::default()
@@ -381,7 +393,7 @@ fn draw_chart(frame: &mut Frame, state: &PingState, area: Rect) {
             occupied_until = column + label.len() as u16 + 1;
         }
     }
-    if let Some(location) = selected_location(state) {
+    if let Some(location) = location {
         location::draw(frame, location, area);
     }
 }
@@ -558,7 +570,11 @@ pub(super) fn draw_statistics(
         },
     ];
     let panels = if show_all { &panels[..2] } else { &panels[..] };
-    let rows = statistics_rows(area.width, show_all).min((area.height / STAT_PANEL_HEIGHT).max(1));
+    let rows = if show_all {
+        1
+    } else {
+        (area.height / STAT_PANEL_HEIGHT).clamp(1, 2)
+    };
     let row_areas = if rows == 1 {
         vec![area]
     } else {
@@ -676,10 +692,6 @@ mod tests {
         state
     }
 
-    fn target_area(area: Rect) -> Rect {
-        panel("Targets").inner(ping_layout(area).targets)
-    }
-
     #[test]
     fn rolling_window_out_of_order_and_shared_axes() {
         let mut state = state();
@@ -713,22 +725,95 @@ mod tests {
     }
 
     #[test]
-    fn tall_plot_caps_and_centers_the_waveform_height() {
-        let inner = panel("Latency (ms)").inner(Rect::new(0, 0, 92, 90));
-        let plot = chart_plot(inner, 4);
-        assert_eq!(plot.height, BASE_PLOT_HEIGHT);
-        assert_eq!(plot.y, inner.y + (inner.height - BASE_PLOT_HEIGHT - 2) / 2);
+    fn plot_fills_available_space_and_history_depends_on_width() {
+        let standard = ping_layout(Rect::new(0, 0, 120, 30), true, 2);
+        let inner = panel("Latency (ms)").inner(standard.chart);
+        assert_eq!(sample_count(chart_plot(inner, 4, 0).width), 30);
+        for location_rows in [0, 2] {
+            let short = chart_plot(Rect::new(2, 4, 76, 18), 4, location_rows);
+            let tall = chart_plot(Rect::new(2, 4, 76, 90), 4, location_rows);
+            assert_eq!(short.width, tall.width);
+            assert_eq!(sample_count(short.width), sample_count(tall.width));
+            assert_eq!((tall.x, tall.y), (6, 4 + location_rows));
+            assert_eq!(tall.right(), 77);
+            assert_eq!(tall.bottom(), 92);
+        }
+        assert_eq!(sample_count(u16::MAX), MAX_STORED_SAMPLES);
     }
 
     #[test]
-    fn short_wide_plot_is_letterboxed_without_distorting_the_waveform() {
-        let inner = panel("Latency (ms)").inner(Rect::new(0, 0, 180, 12));
-        let plot = chart_plot(inner, 4);
-        let ratio = f64::from(plot.width) / f64::from(plot.height);
-        let base_ratio = f64::from(BASE_PLOT_WIDTH) / f64::from(BASE_PLOT_HEIGHT);
-        assert!((ratio - base_ratio).abs() < 0.1);
-        assert!(plot.x > inner.x + 4);
-        assert!(plot.right() < inner.right());
+    fn portrait_targets_align_with_statistics_and_follow_selection() {
+        let mut state = state();
+        state.addresses = (0..6).map(|index| format!("host-{index}")).collect();
+        state.display_order = vec![5, 4, 3, 2, 1, 0];
+        let area = Rect::new(0, 0, 81, 100);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(81, 100)).unwrap();
+        for show_all in [true, false] {
+            state.show_all = show_all;
+            state.selected = 0;
+            terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
+            let layout = ping_layout(area, show_all, state.addresses.len());
+            let buffer = terminal.backend().buffer();
+            let titles = ["Packets", "Rtt"].map(|title| find_text(buffer, title).unwrap());
+            let first = if show_all { "host-5" } else { "host-3" };
+            let second = if show_all { "host-4" } else { "host-2" };
+            for (label, (stat_x, stat_y)) in [first, second].into_iter().zip(titles) {
+                let (x, y) = find_text(buffer, label).unwrap();
+                assert_eq!(x, stat_x);
+                assert_eq!(y, layout.targets.y + 1);
+                assert_eq!(stat_y, layout.targets.bottom());
+            }
+            assert_eq!(layout.chart.width, area.width);
+            assert_eq!(layout.chart.bottom(), layout.targets.y);
+            assert_eq!(layout.statistics.bottom(), layout.footer.y);
+            assert_eq!(layout.targets.height, 4);
+            let selected = if show_all { "host-2" } else { "host-0" };
+            let (x, y) = find_text(buffer, selected).unwrap();
+            assert_eq!(
+                hit_test_target(&state, area, x, y),
+                Some(if show_all { 2 } else { 0 })
+            );
+            assert_eq!(
+                buffer[(x, y)].modifier.contains(Modifier::REVERSED),
+                !show_all
+            );
+            assert_eq!(find_text(buffer, "Stat").is_some(), !show_all);
+            if !show_all {
+                assert_eq!(
+                    find_text(buffer, "Wave").unwrap().1,
+                    titles[1].1 + STAT_PANEL_HEIGHT
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn latency_spike_is_drawn_and_axis_follows_the_history_window() {
+        let mut state = state();
+        for sequence in 1..=29 {
+            record_sample(&mut state, 0, sequence, Some(30.0));
+        }
+        record_sample(&mut state, 0, 30, Some(500.0));
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 100)).unwrap();
+        terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
+        let layout = ping_layout(Rect::new(0, 0, 80, 100), true, state.addresses.len());
+        let plot = chart_plot(panel("Latency (ms)").inner(layout.chart), 4, 0);
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(plot.x - 1, plot.bottom())].symbol(), "└");
+        let (x, y) = find_text(buffer, "510").unwrap();
+        assert_eq!((x, y), (plot.x - 4, plot.y));
+        assert!((plot.y..plot.y + 4).any(|row| {
+            (plot.x..plot.right())
+                .any(|x| buffer[(x, row)].fg == color(0) && buffer[(x, row)].symbol() != " ")
+        }));
+
+        for sequence in 31..=60 {
+            record_sample(&mut state, 0, sequence, Some(30.0));
+        }
+        terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert!(find_text(buffer, "510").is_none());
+        assert_eq!(find_text(buffer, "40").unwrap().1, plot.y);
     }
 
     #[test]
@@ -1021,7 +1106,7 @@ mod tests {
     fn mouse_target_hit_test_and_selection_work() {
         let mut state = state();
         let area = Rect::new(0, 0, 120, 30);
-        let inner = target_area(area);
+        let inner = panel("Targets").inner(ping_layout(area, true, 2).targets);
         assert_eq!(hit_test_target(&state, area, inner.x, inner.y), Some(0));
         assert_eq!(hit_test_target(&state, area, inner.x, inner.y + 1), Some(1));
         update_ping(
@@ -1041,7 +1126,7 @@ mod tests {
     fn wheel_navigates_only_while_over_the_targets_panel() {
         let mut state = state();
         let area = Rect::new(0, 0, 120, 30);
-        let targets = ping_layout(area).targets;
+        let targets = ping_layout(area, true, 2).targets;
         update_ping(
             &mut state,
             TuiEvent::Scroll {
@@ -1150,10 +1235,7 @@ mod tests {
         state.show_all = false;
         state.selected = 0;
         let area = Rect::new(0, 0, 120, 30);
-        let layout = ping_layout(area);
-        let chart_area =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(STAT_PANEL_HEIGHT)])
-                .split(layout.content)[0];
+        let chart_area = ping_layout(area, false, 2).chart;
         let mut terminal =
             Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
 

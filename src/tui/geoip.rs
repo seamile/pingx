@@ -26,7 +26,7 @@ struct GeoIpLayout {
     footer: Rect,
 }
 
-fn geoip_layout(area: Rect) -> GeoIpLayout {
+fn geoip_layout(area: Rect, target_count: usize) -> GeoIpLayout {
     let area = viewport(area);
     let sections = Layout::vertical([
         Constraint::Length(3),
@@ -34,15 +34,20 @@ fn geoip_layout(area: Rect) -> GeoIpLayout {
         Constraint::Length(3),
     ])
     .split(area);
-    let body = Layout::horizontal([
-        Constraint::Min(0),
-        Constraint::Percentage(super::LIST_PANEL_WIDTH),
-    ])
-    .split(sections[1]);
+    let [map, targets] = if area.width < area.height {
+        Layout::vertical([
+            Constraint::Min(0),
+            Constraint::Length(targets::height(target_count)),
+        ])
+        .areas(sections[1])
+    } else {
+        Layout::horizontal([Constraint::Min(0), Constraint::Percentage(LIST_PANEL_WIDTH)])
+            .areas(sections[1])
+    };
     GeoIpLayout {
         header: sections[0],
-        map: body[0],
-        targets: body[1],
+        map,
+        targets,
         footer: sections[2],
     }
 }
@@ -51,8 +56,9 @@ pub(super) fn draw_geoip(frame: &mut Frame, state: &GeoIpState) {
     if draw_minimum_size_notice(frame) {
         return;
     }
-    let layout = geoip_layout(frame.area());
     let target_count = state.targets.len();
+    let area = frame.area();
+    let layout = geoip_layout(area, target_count);
     draw_header(
         frame,
         layout.header,
@@ -69,7 +75,7 @@ pub(super) fn draw_geoip(frame: &mut Frame, state: &GeoIpState) {
         None,
     );
     draw_map(frame, state, layout.map);
-    draw_targets(frame, state, layout.targets);
+    draw_targets(frame, state, layout.targets, area.width < area.height);
     let mut shortcuts = vec![("↑/↓", "select target")];
     if target_count > 1 {
         shortcuts.push(("a", "toggle all"));
@@ -83,22 +89,28 @@ pub(super) fn draw_geoip(frame: &mut Frame, state: &GeoIpState) {
     state.notifications.draw(frame);
 }
 
-fn draw_targets(frame: &mut Frame, state: &GeoIpState, area: Rect) {
+fn draw_targets(frame: &mut Frame, state: &GeoIpState, area: Rect, grid: bool) {
+    let selected = (!state.show_all).then_some(state.selected);
+    let title = format!("Targets · {}", state.targets.len());
+    if grid {
+        targets::Grid::new(area, selected).draw(frame, title, |index| {
+            let target = state.targets.get(index)?;
+            Some((target.label.as_str(), Style::default()))
+        });
+        return;
+    }
     let items = state
         .targets
         .iter()
         .map(|target| ListItem::new(truncate(&target.label, area.width.saturating_sub(6))))
         .collect::<Vec<_>>();
-    let selected = (!state.show_all).then_some(state.selected);
     let mut selection = ListState::default().with_selected(selected);
     frame.render_stateful_widget(
-        List::new(items)
-            .block(panel(format!("Targets · {}", state.targets.len())))
-            .highlight_style(
-                Style::default()
-                    .add_modifier(Modifier::REVERSED)
-                    .add_modifier(Modifier::BOLD),
-            ),
+        List::new(items).block(panel(title)).highlight_style(
+            Style::default()
+                .add_modifier(Modifier::REVERSED)
+                .add_modifier(Modifier::BOLD),
+        ),
         area,
         &mut selection,
     );
@@ -256,9 +268,14 @@ fn local_target(state: &GeoIpState) -> Option<&TuiGeoIpTarget> {
 }
 
 pub(super) fn hit_test(state: &GeoIpState, area: Rect, column: u16, row: u16) -> Option<usize> {
-    let layout = geoip_layout(area);
+    let layout = geoip_layout(area, state.targets.len());
     let targets = panel("Targets").inner(layout.targets);
     if targets.contains((column, row).into()) {
+        if area.width < area.height {
+            let selected = (!state.show_all).then_some(state.selected);
+            let index = targets::Grid::new(layout.targets, selected).hit_test(column, row)?;
+            return (index < state.targets.len()).then_some(index);
+        }
         let visible_height = usize::from(targets.height);
         if visible_height == 0 || state.targets.is_empty() {
             return None;
@@ -290,8 +307,8 @@ pub(super) fn hit_test(state: &GeoIpState, area: Rect, column: u16, row: u16) ->
         })
 }
 
-pub(super) fn contains_targets(area: Rect, column: u16, row: u16) -> bool {
-    let targets = geoip_layout(area).targets;
+pub(super) fn contains_targets(state: &GeoIpState, area: Rect, column: u16, row: u16) -> bool {
+    let targets = geoip_layout(area, state.targets.len()).targets;
     targets.contains((column, row).into())
 }
 
@@ -327,19 +344,22 @@ mod tests {
 
     fn find_text(buffer: &ratatui::buffer::Buffer, text: &str) -> Option<(u16, u16)> {
         let width = text.chars().count();
-        (0..buffer.area.height)
-            .find_map(|row| {
-                let row_text: Vec<_> = (0..buffer.area.width)
-                    .map(|column| buffer[(column, row)].symbol())
-                    .collect();
-                let row_text = row_text.join("");
-                row_text.find(text).map(|column| (column as u16, row))
-            })
-            .filter(|_| width > 0)
+        if width == 0 || width > usize::from(buffer.area.width) {
+            return None;
+        }
+        (0..buffer.area.height).find_map(|row| {
+            let row_text: Vec<_> = (0..buffer.area.width)
+                .map(|column| buffer[(column, row)].symbol())
+                .collect();
+            row_text
+                .windows(width)
+                .position(|window| window.concat() == text)
+                .map(|column| (column as u16, row))
+        })
     }
 
     fn marker_position(state: &GeoIpState, index: usize) -> ((u16, u16), map::View, Rect) {
-        let layout = geoip_layout(Rect::new(0, 0, 120, 30));
+        let layout = geoip_layout(Rect::new(0, 0, 120, 30), state.targets.len());
         let map = panel("Map").inner(layout.map);
         let cell = cell_dimensions();
         let view = geoip_view(state, map, cell.0 / cell.1);
@@ -405,7 +425,7 @@ mod tests {
         assert!(find_text(buffer, "Map · All").is_some());
         assert!(find_text(buffer, "toggle all").is_some());
         assert!(find_text(buffer, "Sydney, New South Wales, Australia").is_none());
-        let layout = geoip_layout(Rect::new(0, 0, 120, 30));
+        let layout = geoip_layout(Rect::new(0, 0, 120, 30), state.targets.len());
         let map = panel("Map").inner(layout.map);
         let cell = cell_dimensions();
         let view = geoip_view(&state, map, cell.0 / cell.1);
@@ -433,7 +453,7 @@ mod tests {
         assert!(find_text(buffer, "Map · Local").is_some());
         assert!(find_text(buffer, "Guangzhou, Guangdong, China").is_some());
         assert!(find_text(buffer, "toggle all").is_none());
-        let layout = geoip_layout(Rect::new(0, 0, 120, 30));
+        let layout = geoip_layout(Rect::new(0, 0, 120, 30), state.targets.len());
         let map = panel("Map").inner(layout.map);
         let cell = cell_dimensions();
         let view = geoip_view(&state, map, cell.0 / cell.1);
@@ -470,7 +490,7 @@ mod tests {
             target("8.8.8.8", None, Some("US"), Some((-122.1, 37.4))),
         ]);
         let area = Rect::new(0, 0, 120, 30);
-        let targets = geoip_layout(area).targets;
+        let targets = geoip_layout(area, state.targets.len()).targets;
         update_geoip(
             &mut state,
             TuiEvent::Scroll {
@@ -513,7 +533,7 @@ mod tests {
             target("2.2.2.2", None, None, Some((10.0, 20.0))),
         ]);
         let area = Rect::new(0, 0, 120, 30);
-        let layout = geoip_layout(area);
+        let layout = geoip_layout(area, state.targets.len());
 
         let targets = panel("Targets").inner(layout.targets);
         assert_eq!(hit_test(&state, area, targets.x, targets.y + 1), Some(1));
@@ -539,6 +559,44 @@ mod tests {
             hit_test(&state, area, map.x + marker.0, map.y + marker.1),
             Some(0)
         );
+    }
+
+    #[test]
+    fn portrait_targets_draw_below_the_map_and_use_the_same_cells_for_clicks() {
+        let mut state = geoip_state(vec![
+            target("first", None, None, Some((151.2, -33.9))),
+            target("second", None, None, Some((-122.1, 37.4))),
+            target("third", None, None, None),
+        ]);
+        let area = Rect::new(0, 0, 80, 100);
+        let layout = geoip_layout(area, state.targets.len());
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 100)).unwrap();
+        terminal.draw(|frame| draw_geoip(frame, &state)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let (x, y) = find_text(buffer, "second").unwrap();
+        assert_eq!((x, y), (42, layout.targets.y + 1));
+        assert_eq!(layout.map.width, area.width);
+        assert_eq!(layout.map.bottom(), layout.targets.y);
+        assert_eq!(layout.targets.bottom(), layout.footer.y);
+        assert_eq!(hit_test(&state, area, x, y + 1), None);
+        assert_eq!(hit_test(&state, area, x, y), Some(1));
+
+        let map = panel("Map").inner(layout.map);
+        let cell = cell_dimensions();
+        let view = geoip_view(&state, map, cell.0 / cell.1);
+        let (x, y) = marker_cell(view.longitude(151.2), -33.9, view, map);
+        let (x, y) = (map.x + x, map.y + y);
+        assert_eq!(buffer[(x, y)].symbol(), "●");
+        assert_eq!(hit_test(&state, area, x, y), Some(0));
+
+        update_geoip(&mut state, TuiEvent::Navigate(1));
+        assert_eq!(state.selected, 0);
+        update_geoip(&mut state, TuiEvent::Navigate(1));
+        assert_eq!(state.selected, 1);
+        terminal.draw(|frame| draw_geoip(frame, &state)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let (x, y) = find_text(buffer, "second").unwrap();
+        assert!(buffer[(x, y)].modifier.contains(Modifier::REVERSED));
     }
 
     #[test]

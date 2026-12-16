@@ -23,6 +23,7 @@ mod map;
 mod map_effect;
 mod notification;
 mod ping;
+mod targets;
 pub(crate) mod theme;
 mod trace;
 
@@ -281,8 +282,13 @@ mod tests {
                 assert_eq!(buffer[(0, height - 1)].symbol(), "╰");
                 assert_eq!(buffer[(width - 1, height - 1)].symbol(), "╯");
                 assert_eq!(buffer[(0, 3)].symbol(), "╭");
-                assert_eq!(buffer[(list.x, 3)].symbol(), "╭");
+                if width >= height || matches!(mode, AppMode::Trace) {
+                    assert_eq!(buffer[(list.x, 3)].symbol(), "╭");
+                } else {
+                    assert_eq!(buffer[(list.x, 3)].symbol(), "─");
+                }
                 assert_eq!(buffer[(width - 1, 3)].symbol(), "╮");
+                assert_eq!(buffer[(0, height - 3)].symbol(), "╭");
             }
         }
     }
@@ -2381,7 +2387,7 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
             delta,
         } if width >= MIN_TERMINAL_WIDTH
             && height >= MIN_TERMINAL_HEIGHT
-            && ping::contains_targets(Rect::new(0, 0, width, height), column, row) =>
+            && ping::contains_targets(state, Rect::new(0, 0, width, height), column, row) =>
         {
             update_ping(state, TuiEvent::Navigate(delta));
         }
@@ -2702,7 +2708,7 @@ fn update_geoip(state: &mut GeoIpState, event: TuiEvent) {
             delta,
         } if width >= MIN_TERMINAL_WIDTH
             && height >= MIN_TERMINAL_HEIGHT
-            && geoip::contains_targets(Rect::new(0, 0, width, height), column, row) =>
+            && geoip::contains_targets(state, Rect::new(0, 0, width, height), column, row) =>
         {
             update_geoip(state, TuiEvent::Navigate(delta));
         }
