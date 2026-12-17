@@ -9,8 +9,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::canvas::{Canvas, Line as CanvasLine, Points};
 use ratatui::widgets::{Cell, Row, Table, TableState};
 
-const FLOW_ROWS_PER_SEC: f64 = 12.0;
-const FLOW_SPAWN_INTERVAL_SECS: f64 = 1.0;
+const FLOW_ROWS_PER_SEC: f64 = 18.0;
+const FLOW_SPAWN_INTERVAL_SECS: f64 = 0.6;
 const DRAW_MIN_SECS: f64 = 0.1;
 const DRAW_MAX_SECS: f64 = 0.3;
 const DRAW_DISTANCE_CAP_KM: f64 = 18_000.0;
@@ -2473,26 +2473,28 @@ mod tests {
         let first = flow_dashes(&route, Some(started_at), started_at, view, area, (1.0, 2.0));
         assert_eq!(first.len(), 1);
         assert!(first[0].0 < 1.0 && first[0].2 < 1.0);
+        let before_next_spawn = Duration::from_secs_f64(FLOW_SPAWN_INTERVAL_SECS / 2.0);
         let later = flow_dashes(
             &route,
             Some(started_at),
-            started_at + Duration::from_millis(800),
+            started_at + before_next_spawn,
             view,
             area,
             (1.0, 2.0),
         );
         assert_eq!(later.len(), 1);
         assert_ne!(first[0], later[0]);
-        let one_second = flow_dashes(
+        let at_next_spawn = Duration::from_secs_f64(FLOW_SPAWN_INTERVAL_SECS);
+        let next_spawn = flow_dashes(
             &route,
             Some(started_at),
-            started_at + Duration::from_secs(1),
+            started_at + at_next_spawn,
             view,
             area,
             (1.0, 2.0),
         );
-        assert_eq!(one_second.len(), 2);
-        assert!(one_second[1].0 < 1.0 && one_second[1].2 < 1.0);
+        assert_eq!(next_spawn.len(), 2);
+        assert!(next_spawn[1].0 < 1.0 && next_spawn[1].2 < 1.0);
         assert!(
             flow_dashes(
                 &route[..1],
@@ -2509,8 +2511,8 @@ mod tests {
 
     #[test]
     fn flow_speed_is_independent_of_route_length() {
-        assert!((flow_pixels_per_second((1.0, 2.0)) - 24.0).abs() < 1e-9);
-        assert!((flow_pixels_per_second((1.0, 4.0)) - 48.0).abs() < 1e-9);
+        assert_eq!(flow_pixels_per_second((1.0, 2.0)), FLOW_ROWS_PER_SEC * 2.0);
+        assert_eq!(flow_pixels_per_second((1.0, 4.0)), FLOW_ROWS_PER_SEC * 4.0);
     }
 
     #[test]
