@@ -20,6 +20,12 @@ Options:
                               nord
                               solarized-dark, solarized-light
                               tango
+                              ayu-dark, ayu-light, ayu-mirage
+                              bluloco-dark, bluloco-light, cobalt2
+                              dayfox, kanagawa-lotus, kanagawa-wave
+                              nightfox, oxocarbon-dark, oxocarbon-light
+                              poimandres, sonokai, synthwave-84
+                              tokyo-night-day, tokyo-night-night
 
 Ping Options:
   -c <COUNT>                Send COUNT probes per resolved address

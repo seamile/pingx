@@ -74,6 +74,25 @@ pub enum ThemeName {
     SolarizedDark,
     SolarizedLight,
     Tango,
+    AyuDark,
+    AyuLight,
+    AyuMirage,
+    BlulocoDark,
+    BlulocoLight,
+    Cobalt2,
+    KanagawaLotus,
+    KanagawaWave,
+    Nightfox,
+    Dayfox,
+    OxocarbonDark,
+    OxocarbonLight,
+    Poimandres,
+    Sonokai,
+    #[value(name = "synthwave-84")]
+    #[serde(rename = "synthwave-84")]
+    Synthwave84,
+    TokyoNightDay,
+    TokyoNightNight,
 }
 
 #[derive(Parser, Debug, Clone)]

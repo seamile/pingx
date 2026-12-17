@@ -4,6 +4,16 @@
 //! - Nord: https://www.nordtheme.com/docs/colors-and-palettes
 //! - Solarized: https://ethanschoonover.com/solarized/
 //! - Tango: https://sobac.com/sobac/tangocolors.htm
+//! - Ayu: https://github.com/ayu-theme/ayu-vim/blob/master/colors/ayu.vim
+//! - Bluloco: https://github.com/uloco/bluloco
+//! - Cobalt2: https://github.com/wesbos/cobalt2-vscode
+//! - Kanagawa: https://github.com/rebelot/kanagawa.nvim/blob/master/lua/kanagawa/colors.lua
+//! - Nightfox: https://github.com/EdenEast/nightfox.nvim/tree/main/lua/nightfox/palette
+//! - Oxocarbon: https://github.com/nyoom-engineering/oxocarbon.nvim
+//! - Poimandres: https://github.com/olivercederborg/poimandres.nvim
+//! - Sonokai: https://github.com/sainnhe/sonokai
+//! - SynthWave '84: https://github.com/robb0wen/synthwave-vscode
+//! - Tokyo Night: https://github.com/folke/tokyonight.nvim/tree/main/extras/lua
 
 use crate::cli::ThemeName;
 use ratatui::style::Color;
@@ -12,6 +22,7 @@ use std::cell::Cell;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Theme {
     pub background: Option<Color>,
+    pub terminal_background: Option<Color>,
     pub primary: Color,
     pub panel_title: Color,
     pub border: Color,
@@ -32,6 +43,12 @@ pub(super) struct Theme {
 
 fn rgb(value: u32) -> Color {
     Color::Rgb((value >> 16) as u8, (value >> 8) as u8, value as u8)
+}
+
+macro_rules! palette {
+    ($bg:expr, $text:expr, $secondary:expr, $border:expr, $primary:expr, $red:expr, $green:expr, $yellow:expr, $blue:expr, $purple:expr, $aqua:expr, $orange:expr, [$($chart:expr),* $(,)?]) => {
+        (Some(rgb($bg)), rgb($text), rgb($secondary), rgb($border), rgb($primary), rgb($red), rgb($green), rgb($yellow), rgb($blue), rgb($purple), rgb($aqua), rgb($orange), [$(rgb($chart)),*])
+    };
 }
 
 const DEFAULT_CHART: [Color; 8] = [
@@ -319,6 +336,295 @@ impl Theme {
                     rgb(0xe9b96e),
                 ],
             ),
+            ThemeName::AyuDark => palette!(
+                0x0f1419,
+                0xe6e1cf,
+                0x5c6773,
+                0x2d3640,
+                0xf29718,
+                0xff3333,
+                0xb8cc52,
+                0xe7c547,
+                0x36a3d9,
+                0xa37acc,
+                0x95e6cb,
+                0xffb454,
+                [
+                    0x36a3d9, 0xb8cc52, 0xe7c547, 0xff3333, 0xa37acc, 0x95e6cb, 0xffb454, 0xe6b673
+                ]
+            ),
+            ThemeName::AyuLight => palette!(
+                0xfafafa,
+                0x5c6773,
+                0x828c99,
+                0xd9d8d7,
+                0xff6a00,
+                0xff3333,
+                0x86b300,
+                0xe7c547,
+                0x36a3d9,
+                0xa37acc,
+                0x4cbf99,
+                0xf29718,
+                [
+                    0x36a3d9, 0x86b300, 0xe7c547, 0xff3333, 0xa37acc, 0x4cbf99, 0xf29718, 0xabb0b6
+                ]
+            ),
+            ThemeName::AyuMirage => palette!(
+                0x212733,
+                0xd9d7ce,
+                0x607080,
+                0x3d4751,
+                0xffcc66,
+                0xff3333,
+                0xbbe67e,
+                0xffae57,
+                0x5ccfe6,
+                0xd4bfff,
+                0x95e6cb,
+                0xffd57f,
+                [
+                    0xffcc66, 0xbbe67e, 0xffae57, 0xf07178, 0xd4bfff, 0x5ccfe6, 0xffd57f, 0x95e6cb
+                ]
+            ),
+            ThemeName::BlulocoDark => palette!(
+                0x282c34,
+                0xabb2bf,
+                0x636d83,
+                0x3d434f,
+                0x3691ff,
+                0xff6480,
+                0x3fc56b,
+                0xf6be48,
+                0x285bff,
+                0x8c62fd,
+                0x10b1fe,
+                0xfd7e57,
+                [
+                    0x285bff, 0x3fc56b, 0xf6be48, 0xfc4a6d, 0x8c62fd, 0x10b1fe, 0xfd7e57, 0xff6480
+                ]
+            ),
+            ThemeName::BlulocoLight => palette!(
+                0xf9f9f9,
+                0x383a42,
+                0xa0a1a7,
+                0xd5d7d8,
+                0x0099e1,
+                0xd52753,
+                0x23974a,
+                0xc5a332,
+                0x275fe4,
+                0x823ff1,
+                0x0098dd,
+                0xdf631c,
+                [
+                    0x275fe4, 0x23974a, 0xc5a332, 0xd52753, 0x823ff1, 0x0098dd, 0xdf631c, 0xe45649
+                ]
+            ),
+            ThemeName::Cobalt2 => palette!(
+                0x193549,
+                0xffffff,
+                0x9effff,
+                0x0d3a58,
+                0x0088ff,
+                0xff628c,
+                0x3ad900,
+                0xffc600,
+                0x0088ff,
+                0xfb94ff,
+                0x80fcff,
+                0xff9d00,
+                [
+                    0x0088ff, 0x3ad900, 0xffc600, 0xff628c, 0xfb94ff, 0x80fcff, 0xff9d00, 0x9effff
+                ]
+            ),
+            ThemeName::KanagawaWave => palette!(
+                0x1f1f28,
+                0xdcd7ba,
+                0x727169,
+                0x54546d,
+                0x7e9cd8,
+                0xe46876,
+                0x98bb6c,
+                0xe6c384,
+                0x7fb4ca,
+                0x957fb8,
+                0x7aa89f,
+                0xffa066,
+                [
+                    0x7e9cd8, 0x98bb6c, 0xe6c384, 0xe46876, 0x957fb8, 0x7aa89f, 0xffa066, 0xd27e99
+                ]
+            ),
+            ThemeName::KanagawaLotus => palette!(
+                0xf2ecbc,
+                0x545464,
+                0x716e61,
+                0xa09cac,
+                0x4d699b,
+                0xc84053,
+                0x6f894e,
+                0xde9800,
+                0x4e8ca2,
+                0x766b90,
+                0x597b75,
+                0xcc6d00,
+                [
+                    0x4d699b, 0x6f894e, 0xde9800, 0xc84053, 0x766b90, 0x597b75, 0xcc6d00, 0xb35b79
+                ]
+            ),
+            ThemeName::Nightfox => palette!(
+                0x192330,
+                0xcdcecf,
+                0x71839b,
+                0x39506d,
+                0x719cd6,
+                0xc94f6d,
+                0x81b29a,
+                0xdbc074,
+                0x63cdcf,
+                0x9d79d6,
+                0x63cdcf,
+                0xf4a261,
+                [
+                    0x719cd6, 0x81b29a, 0xdbc074, 0xc94f6d, 0x9d79d6, 0x63cdcf, 0xf4a261, 0xd67ad2
+                ]
+            ),
+            ThemeName::Dayfox => palette!(
+                0xf6f2ee,
+                0x3d2b5a,
+                0x766b81,
+                0xc8b8d0,
+                0x2848a9,
+                0xb4637a,
+                0x396847,
+                0x8f6b2e,
+                0x287980,
+                0x6e33ce,
+                0x287980,
+                0xac5402,
+                [
+                    0x2848a9, 0x396847, 0x8f6b2e, 0xb4637a, 0x6e33ce, 0x287980, 0xac5402, 0xd82b66
+                ]
+            ),
+            ThemeName::OxocarbonDark => palette!(
+                0x161616,
+                0xf2f4f8,
+                0xadaeb1,
+                0x393939,
+                0x78a9ff,
+                0xee5396,
+                0x42be65,
+                0x08bdba,
+                0x78a9ff,
+                0xbe95ff,
+                0x33b1ff,
+                0x3ddbd9,
+                [
+                    0x78a9ff, 0x42be65, 0x08bdba, 0xee5396, 0xbe95ff, 0x33b1ff, 0x3ddbd9, 0x82cfff
+                ]
+            ),
+            ThemeName::OxocarbonLight => palette!(
+                0xf2f4f8,
+                0x161616,
+                0x525252,
+                0xc6c6c6,
+                0x0f62fe,
+                0xa2191f,
+                0x198038,
+                0x08bdba,
+                0x0f62fe,
+                0x8a3ffc,
+                0x1192e8,
+                0x009d9a,
+                [
+                    0x0f62fe, 0x198038, 0x08bdba, 0xa2191f, 0x8a3ffc, 0x1192e8, 0x009d9a, 0x570408
+                ]
+            ),
+            ThemeName::Poimandres => palette!(
+                0x1b1e28,
+                0xe4f0fb,
+                0x767c9d,
+                0x303340,
+                0x5de4c7,
+                0xd0679d,
+                0x5de4c7,
+                0xfffac2,
+                0x89ddff,
+                0xadd7ff,
+                0x5de4c7,
+                0xfffac2,
+                [
+                    0xadd7ff, 0x5de4c7, 0xfffac2, 0xd0679d, 0xa6accd, 0x89ddff, 0xfffac2, 0xe4f0fb
+                ]
+            ),
+            ThemeName::Sonokai => palette!(
+                0x2c2e34,
+                0xe2e2e3,
+                0x7f8490,
+                0x4b4f59,
+                0x76cce0,
+                0xfc5d7c,
+                0x9ed072,
+                0xe7c664,
+                0x76cce0,
+                0xb39df3,
+                0x9ed072,
+                0xf39660,
+                [
+                    0x76cce0, 0x9ed072, 0xe7c664, 0xfc5d7c, 0xb39df3, 0x76cce0, 0xf39660, 0xe2e2e3
+                ]
+            ),
+            ThemeName::Synthwave84 => palette!(
+                0x262335,
+                0xffffff,
+                0x848bbd,
+                0x495495,
+                0xff7edb,
+                0xfe4450,
+                0x72f1b8,
+                0xfede5d,
+                0x36f9f6,
+                0xff7edb,
+                0x36f9f6,
+                0xf97e72,
+                [
+                    0xff7edb, 0x72f1b8, 0xfede5d, 0xfe4450, 0x36f9f6, 0x36f9f6, 0xf97e72, 0xffffff
+                ]
+            ),
+            ThemeName::TokyoNightDay => palette!(
+                0xe1e2e7,
+                0x3760bf,
+                0x6172b0,
+                0xa8aecb,
+                0x2e7de9,
+                0xf52a65,
+                0x587539,
+                0x8c6c3e,
+                0x007197,
+                0x9854f1,
+                0x007197,
+                0xb15c00,
+                [
+                    0x2e7de9, 0x587539, 0x8c6c3e, 0xf52a65, 0x9854f1, 0x007197, 0xb15c00, 0x188092
+                ]
+            ),
+            ThemeName::TokyoNightNight => palette!(
+                0x1a1b26,
+                0xc0caf5,
+                0xa9b1d6,
+                0x414868,
+                0x7aa2f7,
+                0xf7768e,
+                0x9ece6a,
+                0xe0af68,
+                0x7dcfff,
+                0xbb9af7,
+                0x7dcfff,
+                0xff9e64,
+                [
+                    0x7aa2f7, 0x9ece6a, 0xe0af68, 0xf7768e, 0xbb9af7, 0x7dcfff, 0xff9e64, 0x73daca
+                ]
+            ),
         };
         let (panel_title, success, warning) = if name == ThemeName::Default {
             (rgb(0xb9d7ee), rgb(0x69c6a0), rgb(0xe5bc70))
@@ -336,6 +642,7 @@ impl Theme {
         };
         Self {
             background,
+            terminal_background: terminal_background(name, background),
             primary,
             panel_title,
             border,
@@ -354,6 +661,29 @@ impl Theme {
             chart_count,
         }
     }
+}
+
+fn terminal_background(name: ThemeName, background: Option<Color>) -> Option<Color> {
+    match name {
+        ThemeName::TokyoNightNight => Some(rgb(0x16161e)),
+        ThemeName::Nightfox => Some(rgb(0x131a24)),
+        ThemeName::AyuMirage => Some(rgb(0x1b222c)),
+        ThemeName::KanagawaWave => Some(rgb(0x16161d)),
+        ThemeName::OxocarbonDark => Some(rgb(0x0f0f0f)),
+        ThemeName::Poimandres => Some(rgb(0x161821)),
+        ThemeName::Synthwave84 => Some(rgb(0x211e2f)),
+        ThemeName::Cobalt2 => Some(rgb(0x15232d)),
+        _ => background.map(darken),
+    }
+}
+
+fn darken(color: Color) -> Color {
+    let Color::Rgb(red, green, blue) = color else {
+        return color;
+    };
+    rgb((u32::from(red.saturating_sub(12)) << 16)
+        | (u32::from(green.saturating_sub(12)) << 8)
+        | u32::from(blue.saturating_sub(12)))
 }
 
 thread_local! {
@@ -378,6 +708,19 @@ mod tests {
         assert!(Theme::from_name(ThemeName::Default).background.is_none());
         for &name in ThemeName::value_variants().iter().skip(1) {
             assert!(Theme::from_name(name).background.is_some());
+        }
+    }
+
+    #[test]
+    fn all_themes_have_a_distinct_terminal_background() {
+        assert_eq!(
+            Theme::from_name(ThemeName::Default).terminal_background,
+            None
+        );
+        for &name in ThemeName::value_variants().iter().skip(1) {
+            let theme = Theme::from_name(name);
+            assert!(theme.terminal_background.is_some());
+            assert_ne!(theme.terminal_background, theme.background);
         }
     }
 

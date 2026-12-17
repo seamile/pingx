@@ -51,6 +51,12 @@ impl ConfigManager {
         Ok(())
     }
 
+    pub fn save_theme(theme: ThemeName) -> Result<()> {
+        let mut manager = Self::new()?;
+        manager.config.theme = theme;
+        manager.save()
+    }
+
     pub fn get_config_dir(&self) -> PathBuf {
         self.config_path.parent().unwrap().to_path_buf()
     }

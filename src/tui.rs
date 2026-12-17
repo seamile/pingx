@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use clap::ValueEnum;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
     MouseButton, MouseEventKind,
@@ -87,7 +88,7 @@ fn draw_minimum_size_notice(frame: &mut Frame) -> bool {
         height,
     );
     frame.render_widget(Clear, area);
-    if let Some(background) = theme().background {
+    if let Some(background) = theme().terminal_background {
         frame.render_widget(
             Block::default().style(Style::default().bg(background)),
             area,
@@ -385,20 +386,17 @@ mod tests {
         let mut app = switching_app();
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
         for &theme_name in crate::cli::ThemeName::value_variants() {
-            let background = theme::Theme::from_name(theme_name)
-                .background
-                .unwrap_or(Color::Reset);
+            let preset = theme::Theme::from_name(theme_name);
+            let panel_background = preset.background.unwrap_or(Color::Reset);
+            let terminal_background = preset.terminal_background.unwrap_or(panel_background);
             app.base.theme = theme_name;
             for mode in [AppMode::Ping, AppMode::Trace, AppMode::GeoIp] {
                 app.mode = mode;
                 terminal.draw(|frame| draw_app(frame, &app)).unwrap();
                 assert!(
-                    terminal
-                        .backend()
-                        .buffer()
-                        .content()
-                        .iter()
-                        .all(|cell| cell.bg == background),
+                    terminal.backend().buffer().content().iter().all(|cell| {
+                        cell.bg == panel_background || cell.bg == terminal_background
+                    }),
                     "{theme_name:?} background changed while drawing {mode:?}"
                 );
             }
@@ -416,6 +414,17 @@ mod tests {
             KeyCode::Char('c'),
             KeyModifiers::CONTROL
         )));
+    }
+
+    #[test]
+    fn theme_names_are_sorted_by_cli_name() {
+        let names: Vec<_> = theme_names()
+            .iter()
+            .map(|name| name.to_possible_value().unwrap().get_name().to_owned())
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
     }
 
     #[test]
@@ -583,6 +592,7 @@ mod tests {
             trace_origin: None,
             geoip_loader: Default::default(),
             prompt: None,
+            theme_picker: None,
         }
     }
 
@@ -1427,6 +1437,13 @@ struct PingGeoIpApp {
     trace_origin: Option<TraceOrigin>,
     geoip_loader: tokio::task::JoinSet<GeoLookup>,
     prompt: Option<StartPrompt>,
+    theme_picker: Option<ThemePicker>,
+}
+
+struct ThemePicker {
+    selected: usize,
+    original: crate::cli::ThemeName,
+    error: Option<String>,
 }
 
 impl PingGeoIpApp {
@@ -1480,6 +1497,7 @@ async fn run_ping_selected(
         trace_origin: None,
         geoip_loader: Default::default(),
         prompt: None,
+        theme_picker: None,
     };
     run_app_loop(&mut terminal, &mut app).await
 }
@@ -1499,6 +1517,7 @@ pub async fn run_geoip(cli: crate::cli::Cli, targets: Vec<TuiGeoIpTarget>) -> Re
         trace_origin: None,
         geoip_loader: Default::default(),
         prompt: None,
+        theme_picker: None,
     };
     run_app_loop(&mut terminal, &mut app).await
 }
@@ -1529,6 +1548,7 @@ async fn run_trace_selected(
         trace_origin: origin,
         geoip_loader: Default::default(),
         prompt: None,
+        theme_picker: None,
     };
     run_app_loop(&mut terminal, &mut app).await
 }
@@ -1599,7 +1619,7 @@ fn mode_frame_interval(mode: AppMode) -> Duration {
 
 fn draw_app(frame: &mut Frame, app: &PingGeoIpApp) {
     theme::set_active(app.base.theme);
-    if let Some(background) = theme().background {
+    if let Some(background) = theme().terminal_background {
         frame.render_widget(
             Block::default().style(Style::default().bg(background)),
             frame.area(),
@@ -1612,6 +1632,122 @@ fn draw_app(frame: &mut Frame, app: &PingGeoIpApp) {
     }
     if let Some(prompt) = &app.prompt {
         draw_authorization_prompt(frame, &prompt.reason);
+    }
+    if let Some(picker) = &app.theme_picker {
+        draw_theme_picker(frame, picker);
+    }
+}
+
+fn theme_names() -> Vec<crate::cli::ThemeName> {
+    use clap::ValueEnum;
+    let mut names = crate::cli::ThemeName::value_variants().to_vec();
+    names.sort_by_key(|name| name.to_possible_value().unwrap().get_name().to_owned());
+    names
+}
+
+fn draw_theme_picker(frame: &mut Frame, picker: &ThemePicker) {
+    let area = viewport(frame.area());
+    let names = theme_names();
+    let height = u16::try_from(names.len())
+        .unwrap_or(u16::MAX)
+        .saturating_add(4)
+        .min(area.height.saturating_sub(2));
+    let width = area.width.saturating_sub(8).clamp(30, 52);
+    if area.width < width || area.height < 7 {
+        return;
+    }
+    let rect = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, rect);
+    let visible = usize::from(height.saturating_sub(4));
+    let first = picker.selected.saturating_sub(visible.saturating_sub(1));
+    let mut lines: Vec<Line> = names
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(visible)
+        .map(|(index, name)| {
+            let label = name
+                .to_possible_value()
+                .unwrap()
+                .get_name()
+                .replace('-', " ");
+            let marker = if index == picker.selected {
+                "› "
+            } else {
+                "  "
+            };
+            let mut style = Style::default().fg(theme().text);
+            if index == picker.selected {
+                style = style.fg(theme().primary).add_modifier(Modifier::BOLD);
+            }
+            Line::from(Span::styled(format!("{marker}{label}"), style))
+        })
+        .collect();
+    if let Some(error) = &picker.error {
+        lines.push(Line::from(Span::styled(
+            error.clone(),
+            Style::default().fg(theme().destination),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        "↑/↓ select   Enter save   Esc cancel",
+        Style::default().fg(theme().secondary),
+    )));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(panel("Theme"))
+            .wrap(Wrap { trim: true }),
+        rect,
+    );
+}
+
+fn open_theme_picker(app: &mut PingGeoIpApp) {
+    let names = theme_names();
+    let current = app.base.theme;
+    let selected = names.iter().position(|name| *name == current).unwrap_or(0);
+    app.theme_picker = Some(ThemePicker {
+        selected,
+        original: current,
+        error: None,
+    });
+}
+
+fn move_theme_picker(app: &mut PingGeoIpApp, delta: isize) {
+    let names = theme_names();
+    let Some(picker) = app.theme_picker.as_mut() else {
+        return;
+    };
+    picker.selected = picker
+        .selected
+        .saturating_add_signed(delta)
+        .min(names.len().saturating_sub(1));
+    app.base.theme = names[picker.selected];
+    picker.error = None;
+}
+
+fn confirm_theme_picker(app: &mut PingGeoIpApp) {
+    let Some(picker) = app.theme_picker.as_ref() else {
+        return;
+    };
+    let theme = theme_names()[picker.selected];
+    match crate::config::ConfigManager::save_theme(theme) {
+        Ok(()) => app.theme_picker = None,
+        Err(error) => {
+            if let Some(picker) = app.theme_picker.as_mut() {
+                picker.error = Some(format!("Save failed: {error}"));
+            }
+        }
+    }
+}
+
+fn cancel_theme_picker(app: &mut PingGeoIpApp) {
+    if let Some(picker) = app.theme_picker.take() {
+        app.base.theme = picker.original;
     }
 }
 
@@ -1721,6 +1857,7 @@ async fn run_app_loop(terminal: &mut TuiTerminal, app: &mut PingGeoIpApp) -> Res
             while event::poll(Duration::ZERO).context("poll terminal input")? {
                 let input = event::read().context("read terminal input")?;
                 if app.prompt.is_none()
+                    && app.theme_picker.is_none()
                     && let Some(event) = common_input(terminal, &input)?
                 {
                     apply_event(app, event);
@@ -1729,6 +1866,16 @@ async fn run_app_loop(terminal: &mut TuiTerminal, app: &mut PingGeoIpApp) -> Res
                 if let Event::Key(key) = input
                     && key.kind == KeyEventKind::Press
                 {
+                    if app.theme_picker.is_some() {
+                        match key.code {
+                            KeyCode::Up => move_theme_picker(app, -1),
+                            KeyCode::Down => move_theme_picker(app, 1),
+                            KeyCode::Enter => confirm_theme_picker(app),
+                            KeyCode::Esc => cancel_theme_picker(app),
+                            _ => {}
+                        }
+                        continue;
+                    }
                     if app.prompt.is_some() {
                         match key.code {
                             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
@@ -1757,6 +1904,7 @@ async fn run_app_loop(terminal: &mut TuiTerminal, app: &mut PingGeoIpApp) -> Res
                         break;
                     }
                     match key.code {
+                        KeyCode::Char('t') => open_theme_picker(app),
                         KeyCode::Char('p') if app.mode != AppMode::Ping => {
                             if let Some(interrupted) = request_ping(app).await? {
                                 return Ok(interrupted);
