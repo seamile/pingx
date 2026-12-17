@@ -1,4 +1,26 @@
 use super::*;
+use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
+
+pub(super) fn draw_scrollbar(frame: &mut Frame, area: Rect, count: usize, offset: usize) {
+    let visible = usize::from(area.height);
+    if area.width == 0 || visible == 0 || count <= visible {
+        return;
+    }
+    let mut state = ScrollbarState::new(count - visible + 1)
+        .position(offset.min(count - visible))
+        .viewport_content_length(visible);
+    frame.render_stateful_widget(
+        Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .thumb_symbol("┃")
+            .track_symbol(Some("│"))
+            .track_style(Style::default().fg(theme().border))
+            .thumb_style(Style::default().fg(theme().secondary)),
+        area,
+        &mut state,
+    );
+}
 
 pub(super) const COLUMNS: usize = 2;
 const MAX_ROWS: usize = 6;
@@ -129,6 +151,17 @@ impl Grid {
                     ),
                 );
             }
+            draw_scrollbar(
+                frame,
+                Rect::new(
+                    self.columns[pane].right().saturating_sub(2),
+                    self.inner.y,
+                    1,
+                    self.inner.height,
+                ),
+                self.rows[pane],
+                self.offsets[pane],
+            );
         }
     }
 
@@ -139,5 +172,66 @@ impl Grid {
         let pane = usize::from(column >= self.columns[1].x);
         let local = self.offsets[pane] + usize::from(row - self.inner.y);
         (local < self.rows[pane]).then_some((pane, local))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrollbar_only_appears_when_content_overflows_and_reaches_both_ends() {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(6, 4)).unwrap();
+        for count in [0, 3, 4] {
+            terminal
+                .draw(|frame| draw_scrollbar(frame, frame.area(), count, 0))
+                .unwrap();
+            assert!(
+                terminal
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .all(|cell| cell.symbol() == " ")
+            );
+        }
+        terminal
+            .draw(|frame| draw_scrollbar(frame, frame.area(), 12, 0))
+            .unwrap();
+        assert_eq!(terminal.backend().buffer()[(5, 0)].symbol(), "┃");
+        terminal
+            .draw(|frame| draw_scrollbar(frame, frame.area(), 12, 8))
+            .unwrap();
+        assert_eq!(terminal.backend().buffer()[(5, 3)].symbol(), "┃");
+        assert_eq!(terminal.backend().buffer()[(5, 0)].symbol(), "│");
+    }
+
+    #[test]
+    fn grid_scrollbars_follow_each_pane_independently() {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(40, 6)).unwrap();
+        terminal
+            .draw(|frame| {
+                let grid = Grid::new(frame.area(), [12, 4], Some((0, 11)), &Scroll::default());
+                grid.draw(frame, "Targets", |_, _, _| Some(Line::from("target")));
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(18, 4)].symbol(), "┃");
+        assert_eq!(buffer[(18, 1)].symbol(), "│");
+        assert_eq!(buffer[(38, 1)].symbol(), " ");
+        terminal
+            .draw(|frame| {
+                let mut scroll = Scroll::default();
+                scroll.select(0, 11);
+                Grid::new(frame.area(), [12, 12], Some((1, 0)), &scroll).draw(
+                    frame,
+                    "Targets",
+                    |_, _, _| Some(Line::from("target")),
+                );
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(18, 4)].symbol(), "┃");
+        assert_eq!(buffer[(38, 1)].symbol(), "┃");
     }
 }

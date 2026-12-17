@@ -39,6 +39,7 @@ pub(super) struct Theme {
     pub error_background: Color,
     pub chart: [Color; 8],
     pub chart_count: usize,
+    pub indexed_chart: bool,
 }
 
 fn rgb(value: u32) -> Color {
@@ -631,10 +632,18 @@ impl Theme {
         } else {
             (text, green, yellow)
         };
-        let flow = if name == ThemeName::Default {
-            rgb(0xffd666)
-        } else {
-            yellow
+        let flow = match name {
+            ThemeName::Default => rgb(0xffd666),
+            ThemeName::AyuLight => text,
+            ThemeName::CatppuccinLatte
+            | ThemeName::GruvboxLight
+            | ThemeName::SolarizedLight
+            | ThemeName::BlulocoLight
+            | ThemeName::KanagawaLotus
+            | ThemeName::Dayfox
+            | ThemeName::OxocarbonLight
+            | ThemeName::TokyoNightDay => primary,
+            _ => yellow,
         };
         let chart_count = match name {
             ThemeName::GruvboxLight => 7,
@@ -659,6 +668,7 @@ impl Theme {
             error_background: background.unwrap_or(rgb(0x401818)),
             chart,
             chart_count,
+            indexed_chart: name == ThemeName::Default,
         }
     }
 
@@ -760,5 +770,43 @@ mod tests {
         assert!(!default.background_enabled);
         assert_eq!(default.background, None);
         assert_eq!(default.error_background, Color::Reset);
+    }
+
+    #[test]
+    fn light_theme_flow_has_contrast_against_its_background() {
+        fn luminance(color: Color) -> f64 {
+            let Color::Rgb(red, green, blue) = color else {
+                panic!("expected an RGB theme color");
+            };
+            let linear = |channel: u8| {
+                let channel = f64::from(channel) / 255.0;
+                if channel <= 0.04045 {
+                    channel / 12.92
+                } else {
+                    ((channel + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
+        }
+
+        for name in [
+            ThemeName::CatppuccinLatte,
+            ThemeName::GruvboxLight,
+            ThemeName::SolarizedLight,
+            ThemeName::AyuLight,
+            ThemeName::BlulocoLight,
+            ThemeName::KanagawaLotus,
+            ThemeName::Dayfox,
+            ThemeName::OxocarbonLight,
+            ThemeName::TokyoNightDay,
+        ] {
+            let theme = Theme::from_name(name);
+            let contrast =
+                (luminance(theme.background.unwrap()) + 0.05) / (luminance(theme.flow) + 0.05);
+            assert!(contrast >= 3.0, "{name:?} flow contrast was {contrast}");
+            assert_ne!(theme.flow, theme.route);
+        }
+        assert_eq!(Theme::from_name(ThemeName::Default).flow, rgb(0xffd666));
+        assert_eq!(Theme::from_name(ThemeName::Cobalt2).flow, rgb(0xffc600));
     }
 }

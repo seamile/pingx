@@ -177,7 +177,7 @@ mod tests {
         assert_eq!(fade_color(source, 0.5), Color::Rgb(227, 173, 139));
 
         super::super::theme::set_active(crate::cli::ThemeName::Default, true);
-        assert_eq!(fade_color(source, 0.0), Color::Rgb(0, 0, 0));
+        assert_eq!(fade_color(source, 0.0), Color::Rgb(17, 17, 17));
         assert_eq!(fade_color(source, 1.0), source);
     }
 

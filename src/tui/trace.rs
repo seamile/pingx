@@ -6,11 +6,12 @@ use map_effect::{
 use ratatui::layout::{Alignment, Constraint, Layout};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::canvas::{Canvas, Line as CanvasLine, Points};
+use ratatui::widgets::canvas::{Canvas, Line as CanvasLine, Painter, Points, Shape};
 use ratatui::widgets::{Cell, Row, Table, TableState};
 
-const FLOW_ROWS_PER_SEC: f64 = 18.0;
+const FLOW_ROWS_PER_SEC: f64 = 21.0;
 const FLOW_SPAWN_INTERVAL_SECS: f64 = 0.6;
+const FLOW_LENGTH_MULTIPLIER: f64 = 4.0;
 const DRAW_MIN_SECS: f64 = 0.1;
 const DRAW_MAX_SECS: f64 = 0.3;
 const DRAW_DISTANCE_CAP_KM: f64 = 18_000.0;
@@ -26,12 +27,18 @@ struct MapMarker {
     selected: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct FlowSegment {
-    x1: f64,
-    y1: f64,
-    x2: f64,
-    y2: f64,
+    from: (f64, f64),
+    to: (f64, f64),
     length: f64,
+}
+
+#[derive(Debug, PartialEq)]
+struct FlowDash {
+    segment: FlowSegment,
+    start: f64,
+    end: f64,
 }
 
 struct TraceLayout {
@@ -450,14 +457,8 @@ fn draw_map_at(frame: &mut Frame, state: &TraceState, area: Rect, now: Instant) 
                         color: theme().route,
                     });
                 }
-                for (x1, y1, x2, y2) in &moving_dashes {
-                    context.draw(&CanvasLine {
-                        x1: *x1,
-                        y1: *y1,
-                        x2: *x2,
-                        y2: *y2,
-                        color: theme().flow,
-                    });
+                for dash in &moving_dashes {
+                    context.draw(dash);
                 }
                 for (points, color) in &ripples {
                     context.draw(&Points::new(points, *color));
@@ -491,7 +492,7 @@ fn flow_dashes(
     view: map::View,
     area: Rect,
     cell: (f64, f64),
-) -> Vec<(f64, f64, f64, f64)> {
+) -> Vec<FlowDash> {
     let Some(started_at) = started_at else {
         return Vec::new();
     };
@@ -502,26 +503,18 @@ fn flow_dashes(
     let mut segments = Vec::with_capacity(route.len() - 1);
     let mut total_length = 0.0;
     for pair in route.windows(2) {
-        let x1 = pair[0].0;
-        let x2 = pair[1].0;
-        let y1 = pair[0].1;
-        let y2 = pair[1].1;
-        let length = ((x2 - x1) / x_units_per_pixel).hypot((y2 - y1) / y_units_per_pixel);
+        let (from, to) = (pair[0], pair[1]);
+        let length =
+            ((to.0 - from.0) / x_units_per_pixel).hypot((to.1 - from.1) / y_units_per_pixel);
         if length.is_finite() && length > 0.0 {
-            segments.push(FlowSegment {
-                x1,
-                y1,
-                x2,
-                y2,
-                length,
-            });
+            segments.push(FlowSegment { from, to, length });
             total_length += length;
         }
     }
     if total_length <= 0.0 {
         return Vec::new();
     }
-    let dash_pixels = (cell.1 * 0.35).clamp(2.0, 6.0).min(total_length / 12.0);
+    let dash_pixels = flow_dash_length(cell, total_length);
     let elapsed = now.saturating_duration_since(started_at).as_secs_f64();
     let speed = flow_pixels_per_second(cell);
     if speed <= 0.0 {
@@ -539,23 +532,72 @@ fn flow_dashes(
         }
         for segment in &segments {
             if remaining <= segment.length {
-                let local = remaining.min(segment.length);
-                let start = (local - dash_pixels / 2.0).max(0.0);
-                let end = (local + dash_pixels / 2.0).min(segment.length);
-                let start_fraction = start / segment.length;
-                let end_fraction = end / segment.length;
-                dashes.push((
-                    segment.x1 + (segment.x2 - segment.x1) * start_fraction,
-                    segment.y1 + (segment.y2 - segment.y1) * start_fraction,
-                    segment.x1 + (segment.x2 - segment.x1) * end_fraction,
-                    segment.y1 + (segment.y2 - segment.y1) * end_fraction,
-                ));
+                dashes.push(FlowDash {
+                    segment: *segment,
+                    start: (remaining - dash_pixels / 2.0).max(0.0) / segment.length,
+                    end: (remaining + dash_pixels / 2.0).min(segment.length) / segment.length,
+                });
                 break;
             }
             remaining -= segment.length;
         }
     }
     dashes
+}
+
+fn flow_dash_length(cell: (f64, f64), total_length: f64) -> f64 {
+    (cell.1 * 0.35).clamp(2.0, 6.0).min(total_length / 12.0) * FLOW_LENGTH_MULTIPLIER
+}
+
+impl Shape for FlowDash {
+    fn draw(&self, painter: &mut Painter) {
+        let FlowSegment { from, to, .. } = self.segment;
+        let (x_bounds, y_bounds) = painter.bounds();
+        let (Some((x1, y1)), Some((x2, y2)), Some((max_x, max_y))) = (
+            painter.get_point(from.0, from.1),
+            painter.get_point(to.0, to.1),
+            painter.get_point(x_bounds[1], y_bounds[0]),
+        ) else {
+            return;
+        };
+
+        // Follow the full CanvasLine's Bresenham grid so a moving dash never
+        // rounds its own endpoints onto a different row or column.
+        let horizontal = x1.abs_diff(x2) > y1.abs_diff(y2);
+        let (mut origin, mut target, limit) = if horizontal {
+            ((x1, y1), (x2, y2), max_y)
+        } else {
+            ((y1, x1), (y2, x2), max_x)
+        };
+        let steps = origin.0.abs_diff(target.0);
+        if steps == 0 {
+            return;
+        }
+        let mut first = (self.start * steps as f64).round() as usize;
+        let mut last = (self.end * steps as f64).round() as usize;
+        if origin.0 > target.0 {
+            std::mem::swap(&mut origin, &mut target);
+            (first, last) = (steps - last, steps - first);
+        }
+        let rise = origin.1.abs_diff(target.1) as u64;
+        let color = theme().flow;
+        for step in first..=last {
+            // CanvasLine breaks half-dot ties toward the first point.
+            let offset = ((step as u64 * rise + (steps as u64 - 1) / 2) / steps as u64) as usize;
+            let center = if origin.1 <= target.1 {
+                origin.1 + offset
+            } else {
+                origin.1 - offset
+            };
+            for across in center..=(center + 1).min(limit) {
+                if horizontal {
+                    painter.paint(origin.0 + step, across, color);
+                } else {
+                    painter.paint(across, origin.0 + step, color);
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn drawing_duration(route: &[(f64, f64)]) -> Duration {
@@ -992,6 +1034,17 @@ fn draw_hops(frame: &mut Frame, state: &TraceState, area: ratatui::layout::Rect)
             ),
         inner,
         &mut selection,
+    );
+    targets::draw_scrollbar(
+        frame,
+        Rect::new(
+            area.right().saturating_sub(2),
+            inner.y.saturating_add(1),
+            1,
+            inner.height.saturating_sub(1),
+        ),
+        rows.len(),
+        selection.offset(),
     );
 }
 
@@ -2446,9 +2499,9 @@ mod tests {
                 return false;
             };
             let ratios = [
-                f64::from(red) / 52.0,
-                f64::from(green) / 211.0,
-                f64::from(blue) / 153.0,
+                (f64::from(red) - 17.0) / (52.0 - 17.0),
+                (f64::from(green) - 17.0) / (211.0 - 17.0),
+                (f64::from(blue) - 17.0) / (153.0 - 17.0),
             ];
             let brightest = ratios.into_iter().fold(f64::MIN, f64::max);
             let darkest = ratios.into_iter().fold(f64::MAX, f64::min);
@@ -2472,7 +2525,9 @@ mod tests {
         let started_at = Instant::now();
         let first = flow_dashes(&route, Some(started_at), started_at, view, area, (1.0, 2.0));
         assert_eq!(first.len(), 1);
-        assert!(first[0].0 < 1.0 && first[0].2 < 1.0);
+        assert_eq!(first[0].segment.from, route[0]);
+        assert_eq!(first[0].start, 0.0);
+        assert!(first[0].end > 0.0 && first[0].end < 0.1);
         let before_next_spawn = Duration::from_secs_f64(FLOW_SPAWN_INTERVAL_SECS / 2.0);
         let later = flow_dashes(
             &route,
@@ -2494,7 +2549,7 @@ mod tests {
             (1.0, 2.0),
         );
         assert_eq!(next_spawn.len(), 2);
-        assert!(next_spawn[1].0 < 1.0 && next_spawn[1].2 < 1.0);
+        assert_eq!(next_spawn[1], first[0]);
         assert!(
             flow_dashes(
                 &route[..1],
@@ -2513,6 +2568,82 @@ mod tests {
     fn flow_speed_is_independent_of_route_length() {
         assert_eq!(flow_pixels_per_second((1.0, 2.0)), FLOW_ROWS_PER_SEC * 2.0);
         assert_eq!(flow_pixels_per_second((1.0, 4.0)), FLOW_ROWS_PER_SEC * 4.0);
+    }
+
+    #[test]
+    fn flow_dash_length_is_four_times_the_original_length() {
+        assert_eq!(flow_dash_length((1.0, 2.0), 100.0), 8.0);
+        assert_eq!(flow_dash_length((1.0, 40.0), 100.0), 24.0);
+        assert_eq!(flow_dash_length((1.0, 2.0), 24.0), 8.0);
+        assert_eq!(flow_dash_length((1.0, 2.0), 12.0), 4.0);
+    }
+
+    #[test]
+    fn flow_dash_is_two_braille_dots_wide_on_the_route() {
+        use std::collections::BTreeSet;
+
+        fn dots(shape: &impl Shape) -> BTreeSet<(usize, usize)> {
+            let area = Rect::new(0, 0, 20, 10);
+            let mut buffer = ratatui::buffer::Buffer::empty(area);
+            let canvas = Canvas::default()
+                .x_bounds([0.0, 39.0])
+                .y_bounds([0.0, 39.0])
+                .paint(|context| context.draw(shape));
+            ratatui::widgets::Widget::render(&canvas, area, &mut buffer);
+            let mut dots = BTreeSet::new();
+            for (index, cell) in buffer.content().iter().enumerate() {
+                let symbol = cell.symbol().chars().next().unwrap();
+                let Some(bits) = ratatui::symbols::braille::BRAILLE
+                    .iter()
+                    .position(|&c| c == symbol)
+                else {
+                    continue;
+                };
+                let x = index % usize::from(area.width) * 2;
+                let y = index / usize::from(area.width) * 4;
+                for bit in 0..8 {
+                    if bits & (1 << bit) != 0 {
+                        dots.insert((x + bit % 2, y + bit / 2));
+                    }
+                }
+            }
+            dots
+        }
+
+        // Moving from 1/12 to 3/4 of a 36-step line covers steps 3..=27.
+        for (from, to, horizontal) in [
+            ((0.0, 20.0), (36.0, 20.0), true),
+            ((20.0, 36.0), (20.0, 0.0), false),
+            ((36.5, 8.5), (0.5, 17.5), true),
+            ((4.5, 0.5), (29.5, 36.5), false),
+            ((0.0, 39.0), (36.0, 39.0), true),
+            ((39.0, 0.0), (39.0, 36.0), false),
+        ] {
+            let route = CanvasLine::new(from.0, from.1, to.0, to.1, theme().route);
+            let mut line: Vec<_> = dots(&route).into_iter().collect();
+            line.sort_by_key(|&(x, y)| if horizontal { x } else { y });
+            if (horizontal && from.0 > to.0) || (!horizontal && from.1 < to.1) {
+                line.reverse();
+            }
+            assert_eq!(line.len(), 37);
+            let mut expected: BTreeSet<_> = line[3..=27].iter().copied().collect();
+            for &(x, y) in &line[3..=27] {
+                let adjacent = if horizontal { (x, y + 1) } else { (x + 1, y) };
+                if adjacent.0 < 40 && adjacent.1 < 40 {
+                    expected.insert(adjacent);
+                }
+            }
+            let dash = FlowDash {
+                segment: FlowSegment {
+                    from,
+                    to,
+                    length: 36.0,
+                },
+                start: 1.0 / 12.0,
+                end: 3.0 / 4.0,
+            };
+            assert_eq!(dots(&dash), expected, "{from:?} -> {to:?}");
+        }
     }
 
     #[test]

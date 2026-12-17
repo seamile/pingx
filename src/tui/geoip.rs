@@ -133,6 +133,13 @@ fn draw_targets(frame: &mut Frame, state: &GeoIpState, area: Rect, grid: bool) {
         area,
         &mut selection,
     );
+    let inner = panel("").inner(area);
+    targets::draw_scrollbar(
+        frame,
+        Rect::new(area.right().saturating_sub(2), inner.y, 1, inner.height),
+        state.targets.len(),
+        selection.offset(),
+    );
 }
 
 fn draw_map(frame: &mut Frame, state: &GeoIpState, area: Rect) {
@@ -427,7 +434,7 @@ mod tests {
                 cell.symbol()
                     .chars()
                     .any(|character| ('\u{2800}'..='\u{28ff}').contains(&character))
-                    && cell.fg != theme().border
+                    && cell.fg != theme().secondary
                     && (column as i32 - i32::from(marker.0)).abs() <= RIPPLE_MAX_COLUMNS
                     && (row as i32 - i32::from(marker.1)).abs() <= RIPPLE_MAX_ROWS
             })

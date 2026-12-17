@@ -1912,13 +1912,18 @@ fn draw_theme_picker(frame: &mut Frame, picker: &ThemePicker) {
         });
     let mut selection =
         ListState::default().with_selected(Some(picker.selected.saturating_sub(layout.first)));
+    let mut list_area = layout.list;
+    if names.len() > layout.visible {
+        list_area.width = list_area.width.saturating_sub(1);
+    }
     frame.render_stateful_widget(
         List::new(items)
             .style(Style::default().fg(theme().text))
             .highlight_style(Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)),
-        layout.list,
+        list_area,
         &mut selection,
     );
+    targets::draw_scrollbar(frame, layout.list, names.len(), layout.first);
     if let (Some(error), Some(area)) = (&picker.error, layout.error) {
         frame.render_widget(
             Paragraph::new(error.as_str()).style(Style::default().fg(theme().destination)),

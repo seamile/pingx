@@ -72,7 +72,7 @@ fn ping_layout(area: Rect, show_all: bool, target_count: usize) -> PingLayout {
 
 fn color(index: usize) -> Color {
     let theme = theme();
-    if theme.background.is_none() && index >= theme.chart_count {
+    if (theme.indexed_chart || theme.background.is_none()) && index >= theme.chart_count {
         return Color::Indexed((index + 16) as u8);
     }
     theme.chart[index % theme.chart_count]
@@ -199,6 +199,13 @@ fn draw_targets(frame: &mut Frame, state: &PingState, area: Rect, grid: bool) {
         ),
         area,
         &mut selection,
+    );
+    let inner = panel("").inner(area);
+    targets::draw_scrollbar(
+        frame,
+        Rect::new(area.right().saturating_sub(2), inner.y, 1, inner.height),
+        state.display_order.len(),
+        selection.offset(),
     );
 }
 
