@@ -21,8 +21,8 @@ use std::cell::Cell;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Theme {
+    pub background_enabled: bool,
     pub background: Option<Color>,
-    pub terminal_background: Option<Color>,
     pub primary: Color,
     pub panel_title: Color,
     pub border: Color,
@@ -80,7 +80,7 @@ impl Theme {
             chart,
         ) = match name {
             ThemeName::Default => (
-                None,
+                Some(rgb(0x111111)),
                 rgb(0xcbd5e1),
                 rgb(0x8997a8),
                 rgb(0x526d88),
@@ -425,7 +425,7 @@ impl Theme {
                 0x193549,
                 0xffffff,
                 0x9effff,
-                0x0d3a58,
+                0x234e6d,
                 0x0088ff,
                 0xff628c,
                 0x3ad900,
@@ -641,8 +641,8 @@ impl Theme {
             _ => 8,
         };
         Self {
+            background_enabled: true,
             background,
-            terminal_background: terminal_background(name, background),
             primary,
             panel_title,
             border,
@@ -661,42 +661,28 @@ impl Theme {
             chart_count,
         }
     }
-}
 
-fn terminal_background(name: ThemeName, background: Option<Color>) -> Option<Color> {
-    match name {
-        ThemeName::TokyoNightNight => Some(rgb(0x16161e)),
-        ThemeName::Nightfox => Some(rgb(0x131a24)),
-        ThemeName::AyuMirage => Some(rgb(0x1b222c)),
-        ThemeName::KanagawaWave => Some(rgb(0x16161d)),
-        ThemeName::OxocarbonDark => Some(rgb(0x0f0f0f)),
-        ThemeName::Poimandres => Some(rgb(0x161821)),
-        ThemeName::Synthwave84 => Some(rgb(0x211e2f)),
-        ThemeName::Cobalt2 => Some(rgb(0x15232d)),
-        _ => background.map(darken),
+    fn with_background(mut self, enabled: bool) -> Self {
+        if !enabled {
+            self.background_enabled = false;
+            self.background = None;
+            self.error_background = Color::Reset;
+        }
+        self
     }
 }
 
-fn darken(color: Color) -> Color {
-    let Color::Rgb(red, green, blue) = color else {
-        return color;
-    };
-    rgb((u32::from(red.saturating_sub(12)) << 16)
-        | (u32::from(green.saturating_sub(12)) << 8)
-        | u32::from(blue.saturating_sub(12)))
-}
-
 thread_local! {
-    static ACTIVE: Cell<ThemeName> = const { Cell::new(ThemeName::Default) };
+    static ACTIVE: Cell<(ThemeName, bool)> = const { Cell::new((ThemeName::Default, true)) };
 }
 
-pub(super) fn set_active(name: ThemeName) {
-    ACTIVE.set(name);
+pub(super) fn set_active(name: ThemeName, background: bool) {
+    ACTIVE.set((name, background));
 }
 
 pub(super) fn active() -> Theme {
-    let name = ACTIVE.get();
-    Theme::from_name(name)
+    let (name, background) = ACTIVE.get();
+    Theme::from_name(name).with_background(background)
 }
 
 #[cfg(test)]
@@ -704,23 +690,9 @@ mod tests {
     use super::*;
     use clap::ValueEnum;
     #[test]
-    fn all_themes_have_background_except_default() {
-        assert!(Theme::from_name(ThemeName::Default).background.is_none());
-        for &name in ThemeName::value_variants().iter().skip(1) {
+    fn all_themes_have_background() {
+        for &name in ThemeName::value_variants() {
             assert!(Theme::from_name(name).background.is_some());
-        }
-    }
-
-    #[test]
-    fn all_themes_have_a_distinct_terminal_background() {
-        assert_eq!(
-            Theme::from_name(ThemeName::Default).terminal_background,
-            None
-        );
-        for &name in ThemeName::value_variants().iter().skip(1) {
-            let theme = Theme::from_name(name);
-            assert!(theme.terminal_background.is_some());
-            assert_ne!(theme.terminal_background, theme.background);
         }
     }
 
@@ -762,17 +734,31 @@ mod tests {
             Theme::from_name(ThemeName::CatppuccinMocha).primary,
             rgb(0x89b4fa)
         );
+        assert_eq!(Theme::from_name(ThemeName::Cobalt2).border, rgb(0x234e6d));
     }
 
     #[test]
-    fn default_theme_preserves_the_existing_terminal_palette() {
+    fn default_theme_preserves_its_colors_and_uses_its_background() {
         let theme = Theme::from_name(ThemeName::Default);
-        assert_eq!(theme.background, None);
+        assert_eq!(theme.background, Some(rgb(0x111111)));
         assert_eq!(theme.primary, rgb(0x7fa6c9));
         assert_eq!(theme.panel_title, rgb(0xb9d7ee));
         assert_eq!(theme.border, rgb(0x526d88));
         assert_eq!(theme.text, rgb(0xcbd5e1));
         assert_eq!(theme.secondary, rgb(0x8997a8));
         assert_eq!(theme.chart, DEFAULT_CHART);
+    }
+
+    #[test]
+    fn disabling_background_uses_the_terminal_background() {
+        let theme = Theme::from_name(ThemeName::Cobalt2).with_background(false);
+        assert!(!theme.background_enabled);
+        assert_eq!(theme.background, None);
+        assert_eq!(theme.error_background, Color::Reset);
+
+        let default = Theme::from_name(ThemeName::Default).with_background(false);
+        assert!(!default.background_enabled);
+        assert_eq!(default.background, None);
+        assert_eq!(default.error_background, Color::Reset);
     }
 }

@@ -517,6 +517,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 geo: false,
                 fetch_geo: false,
                 theme: None,
+                background: None,
                 output: Some(if self.json {
                     crate::cli::OutputMode::Json
                 } else if self.tui {
@@ -554,6 +555,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 geo: false,
                 fetch_geo: false,
                 theme: None,
+                background: None,
                 output: Some(if self.json {
                     crate::cli::OutputMode::Json
                 } else if self.tui {
@@ -1963,6 +1965,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 fetch_geo: false,
                 output: None,
                 theme: None,
+                background: None,
                 traceroute: false,
                 max_hops: crate::cli::DEFAULT_TRACEROUTE_MAX_HOPS,
             }

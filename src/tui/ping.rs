@@ -150,7 +150,7 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
         shortcuts.push(("r", "traceroute"));
     }
     shortcuts.push(("g", "geoip"));
-    shortcuts.push(("q/esc", "quit"));
+    shortcuts.push(("q", "quit"));
     draw_footer(frame, layout.footer, &shortcuts);
     state.notifications.draw(frame);
 }
@@ -1595,9 +1595,9 @@ mod tests {
 
     #[test]
     fn preset_chart_colors_cycle_after_their_palette() {
-        super::super::theme::set_active(crate::cli::ThemeName::GruvboxLight);
+        super::super::theme::set_active(crate::cli::ThemeName::GruvboxLight, true);
         assert_eq!(color(0), color(7));
-        super::super::theme::set_active(crate::cli::ThemeName::Default);
+        super::super::theme::set_active(crate::cli::ThemeName::Default, true);
     }
 
     #[test]

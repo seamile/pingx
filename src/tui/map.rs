@@ -303,7 +303,7 @@ pub(super) fn draw_base(
                                     y1,
                                     x2: x2 + shift,
                                     y2,
-                                    color: theme().border,
+                                    color: theme().secondary,
                                 });
                             }
                         }

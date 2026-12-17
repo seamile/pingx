@@ -139,7 +139,11 @@ fn fade_color(color: Color, opacity: f64) -> Color {
     let opacity = opacity.clamp(0.0, 1.0);
     match color {
         Color::Rgb(red, green, blue) => {
-            let background = match super::theme().background.unwrap_or(Color::Rgb(0, 0, 0)) {
+            let theme = super::theme();
+            if !theme.background_enabled {
+                return color;
+            }
+            let background = match theme.background.unwrap_or(Color::Rgb(0, 0, 0)) {
                 Color::Rgb(red, green, blue) => [red, green, blue],
                 _ => [0, 0, 0],
             };
@@ -167,14 +171,23 @@ mod tests {
     #[test]
     fn ripple_fade_uses_the_theme_background_and_keeps_official_endpoints() {
         let source = Color::Rgb(200, 100, 50);
-        super::super::theme::set_active(crate::cli::ThemeName::SolarizedLight);
+        super::super::theme::set_active(crate::cli::ThemeName::SolarizedLight, true);
         assert_eq!(fade_color(source, 0.0), Color::Rgb(253, 246, 227));
         assert_eq!(fade_color(source, 1.0), source);
         assert_eq!(fade_color(source, 0.5), Color::Rgb(227, 173, 139));
 
-        super::super::theme::set_active(crate::cli::ThemeName::Default);
+        super::super::theme::set_active(crate::cli::ThemeName::Default, true);
         assert_eq!(fade_color(source, 0.0), Color::Rgb(0, 0, 0));
         assert_eq!(fade_color(source, 1.0), source);
+    }
+
+    #[test]
+    fn ripple_fade_keeps_its_color_when_background_is_disabled() {
+        let source = Color::Rgb(200, 100, 50);
+        super::super::theme::set_active(crate::cli::ThemeName::SolarizedLight, false);
+        assert_eq!(fade_color(source, 0.0), source);
+        assert_eq!(fade_color(source, 1.0), source);
+        super::super::theme::set_active(crate::cli::ThemeName::Default, true);
     }
 
     #[test]

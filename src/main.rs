@@ -55,6 +55,7 @@ async fn main() {
         && std::io::IsTerminal::is_terminal(&std::io::stdout());
     let requested_output = select_output_mode(args.output, config.output);
     args.theme = Some(select_theme(args.theme, config.theme));
+    args.background = Some(config.background);
     let (output_mode, fallback_reason) = resolve_output_mode(
         requested_output,
         OutputContext {

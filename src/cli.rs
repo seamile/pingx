@@ -270,6 +270,9 @@ pub struct Cli {
     #[arg(long, value_enum, value_name = "NAME", help_heading = "Common Options")]
     pub theme: Option<ThemeName>,
 
+    #[arg(skip)]
+    pub background: Option<bool>,
+
     /// Trace the route to a single IPv4, IPv6, or domain target.
     #[arg(
         short = 'R',

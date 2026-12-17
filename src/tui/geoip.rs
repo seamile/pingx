@@ -87,7 +87,7 @@ pub(super) fn draw_geoip(frame: &mut Frame, state: &GeoIpState) {
         shortcuts.push(("r", "traceroute"));
     }
     shortcuts.push(("p", "ping"));
-    shortcuts.push(("q/esc", "quit"));
+    shortcuts.push(("q", "quit"));
     draw_footer(frame, layout.footer, &shortcuts);
     state.notifications.draw(frame);
 }

@@ -2,13 +2,15 @@ use anyhow::{Context, Result};
 use clap::ValueEnum;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    MouseButton, MouseEventKind,
+    MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap,
+};
 use ratatui::{Frame, Terminal};
 use std::collections::BTreeMap;
 use std::io::{self, Stdout};
@@ -45,15 +47,12 @@ type TuiTerminal = Terminal<CrosstermBackend<Stdout>>;
 
 fn panel(title: impl Into<String>) -> Block<'static> {
     let title = title.into();
+    let panel_background = theme().background.unwrap_or(Color::Reset);
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme().border))
-        .style(
-            Style::default()
-                .fg(theme().text)
-                .bg(theme().background.unwrap_or(Color::Reset)),
-        )
+        .style(Style::default().fg(theme().text).bg(panel_background))
         .padding(Padding::horizontal(1));
     if !title.is_empty() {
         block = block.title(Line::from(Span::styled(
@@ -88,7 +87,7 @@ fn draw_minimum_size_notice(frame: &mut Frame) -> bool {
         height,
     );
     frame.render_widget(Clear, area);
-    if let Some(background) = theme().terminal_background {
+    if let Some(background) = theme().background {
         frame.render_widget(
             Block::default().style(Style::default().bg(background)),
             area,
@@ -192,7 +191,7 @@ fn draw_header(
     }
 }
 
-fn draw_footer(frame: &mut Frame, area: Rect, shortcuts: &[(&str, &str)]) {
+fn shortcut_line(shortcuts: &[(&str, &str)]) -> Line<'static> {
     let mut spans = Vec::new();
     for (index, (key, action)) in shortcuts.iter().enumerate() {
         if index > 0 {
@@ -206,11 +205,18 @@ fn draw_footer(frame: &mut Frame, area: Rect, shortcuts: &[(&str, &str)]) {
         ));
         spans.push(Span::raw(format!(" {action}")));
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)).block(bar_panel()), area);
+    Line::from(spans)
+}
+
+fn draw_footer(frame: &mut Frame, area: Rect, shortcuts: &[(&str, &str)]) {
+    frame.render_widget(
+        Paragraph::new(shortcut_line(shortcuts)).block(bar_panel()),
+        area,
+    );
 }
 
 fn is_exit_key(key: KeyEvent) -> bool {
-    matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
+    matches!(key.code, KeyCode::Char('q'))
 }
 
 #[cfg(test)]
@@ -349,7 +355,7 @@ mod tests {
                     Paragraph::new("content").block(bar_panel()),
                     Rect::new(0, 3, 30, 3),
                 );
-                draw_footer(frame, Rect::new(0, 6, 30, 3), &[("q/esc", "quit")]);
+                draw_footer(frame, Rect::new(0, 6, 30, 3), &[("q", "quit")]);
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
@@ -388,15 +394,17 @@ mod tests {
         for &theme_name in crate::cli::ThemeName::value_variants() {
             let preset = theme::Theme::from_name(theme_name);
             let panel_background = preset.background.unwrap_or(Color::Reset);
-            let terminal_background = preset.terminal_background.unwrap_or(panel_background);
             app.base.theme = theme_name;
             for mode in [AppMode::Ping, AppMode::Trace, AppMode::GeoIp] {
                 app.mode = mode;
                 terminal.draw(|frame| draw_app(frame, &app)).unwrap();
                 assert!(
-                    terminal.backend().buffer().content().iter().all(|cell| {
-                        cell.bg == panel_background || cell.bg == terminal_background
-                    }),
+                    terminal
+                        .backend()
+                        .buffer()
+                        .content()
+                        .iter()
+                        .all(|cell| cell.bg == panel_background),
                     "{theme_name:?} background changed while drawing {mode:?}"
                 );
             }
@@ -404,8 +412,11 @@ mod tests {
     }
 
     #[test]
-    fn escape_and_q_are_exit_keys() {
-        assert!(is_exit_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+    fn only_q_is_an_exit_key() {
+        assert!(!is_exit_key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE
+        )));
         assert!(is_exit_key(KeyEvent::new(
             KeyCode::Char('q'),
             KeyModifiers::NONE
@@ -425,6 +436,174 @@ mod tests {
         let mut sorted = names.clone();
         sorted.sort();
         assert_eq!(names, sorted);
+    }
+
+    #[test]
+    fn panels_and_terminal_share_the_theme_background() {
+        let mut app = switching_app();
+        app.base.theme = crate::cli::ThemeName::Cobalt2;
+        app.base.background_enabled = true;
+        let preset = theme::Theme::from_name(app.base.theme);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| draw_app(frame, &app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert!(
+            buffer
+                .content()
+                .iter()
+                .all(|cell| cell.bg == preset.background.unwrap())
+        );
+    }
+
+    #[test]
+    fn disabled_background_leaves_the_terminal_background_untouched() {
+        let mut app = switching_app();
+        app.base.theme = crate::cli::ThemeName::Cobalt2;
+        app.base.background_enabled = false;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        for mode in [AppMode::Ping, AppMode::Trace, AppMode::GeoIp] {
+            app.mode = mode;
+            terminal.draw(|frame| draw_app(frame, &app)).unwrap();
+            assert!(
+                terminal
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .all(|cell| cell.bg == Color::Reset),
+                "{mode:?} painted a background while background colors were disabled"
+            );
+        }
+    }
+
+    #[test]
+    fn theme_picker_selection_uses_reverse_video() {
+        let mut app = switching_app();
+        app.base.theme = crate::cli::ThemeName::Nord;
+        open_theme_picker(&mut app);
+        let picker = app.theme_picker.as_ref().unwrap();
+        let layout = theme_picker_layout(Rect::new(0, 0, 120, 30), picker).unwrap();
+        let selected_row = layout.list.y + u16::try_from(picker.selected - layout.first).unwrap();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| draw_app(frame, &app)).unwrap();
+        let cell = &terminal.backend().buffer()[(layout.list.x, selected_row)];
+        assert!(cell.modifier.contains(Modifier::REVERSED));
+        assert!(cell.modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn theme_picker_shortcuts_use_two_aligned_highlighted_columns() {
+        let mut app = switching_app();
+        open_theme_picker(&mut app);
+        let picker = app.theme_picker.as_ref().unwrap();
+        let layout = theme_picker_layout(Rect::new(0, 0, 120, 30), picker).unwrap();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| draw_app(frame, &app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let row_text = |row: u16| {
+            (layout.footer.x..layout.footer.right())
+                .map(|column| buffer[(column, row)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        };
+        assert_eq!(row_text(layout.footer.y), "↑/↓ select   b background: on");
+        assert_eq!(row_text(layout.footer.y + 1), "Enter save   Esc cancel");
+
+        let background_key = (layout.footer.x..layout.footer.right())
+            .find(|&column| buffer[(column, layout.footer.y)].symbol() == "b")
+            .unwrap();
+        let background_key = &buffer[(background_key, layout.footer.y)];
+        assert!(background_key.modifier.contains(Modifier::BOLD));
+        assert_eq!(background_key.fg, theme().primary);
+
+        let enter_keys: Vec<_> = (layout.footer.x..layout.footer.right())
+            .filter(|&column| buffer[(column, layout.footer.y + 1)].symbol() == "E")
+            .map(|column| &buffer[(column, layout.footer.y + 1)])
+            .collect();
+        assert_eq!(enter_keys.len(), 2);
+        for key in enter_keys {
+            assert!(key.modifier.contains(Modifier::BOLD));
+            assert_eq!(key.fg, theme().primary);
+        }
+    }
+
+    #[test]
+    fn theme_picker_mouse_click_and_wheel_select_themes() {
+        let mut app = switching_app();
+        open_theme_picker(&mut app);
+        let area = Rect::new(0, 0, 120, 30);
+        let picker = app.theme_picker.as_ref().unwrap();
+        let layout = theme_picker_layout(area, picker).unwrap();
+        let clicked = layout.first + 2;
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: layout.list.x,
+            row: layout.list.y + 2,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(handle_theme_picker_mouse(&mut app, area, &click));
+        assert_eq!(app.base.theme, theme_names()[clicked]);
+
+        let scroll = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: layout.list.x,
+            row: layout.list.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(handle_theme_picker_mouse(&mut app, area, &scroll));
+        assert_eq!(app.theme_picker.as_ref().unwrap().selected, clicked + 1);
+        assert_eq!(app.base.theme, theme_names()[clicked + 1]);
+    }
+
+    #[test]
+    fn background_shortcut_previews_and_escape_restores_it() {
+        let mut app = switching_app();
+        app.base.theme = crate::cli::ThemeName::Cobalt2;
+        app.base.background_enabled = true;
+        open_theme_picker(&mut app);
+
+        handle_theme_picker_key(&mut app, KeyCode::Char('b'));
+        assert!(!app.base.background_enabled);
+        assert!(!app.theme_picker.as_ref().unwrap().background_enabled);
+
+        handle_theme_picker_key(&mut app, KeyCode::Down);
+        assert_ne!(app.base.theme, crate::cli::ThemeName::Cobalt2);
+        handle_theme_picker_key(&mut app, KeyCode::Esc);
+        assert_eq!(app.base.theme, crate::cli::ThemeName::Cobalt2);
+        assert!(app.base.background_enabled);
+        assert!(app.theme_picker.is_none());
+    }
+
+    #[test]
+    fn confirming_theme_picker_saves_theme_and_background() {
+        let mut app = switching_app();
+        open_theme_picker(&mut app);
+        handle_theme_picker_key(&mut app, KeyCode::Down);
+        handle_theme_picker_key(&mut app, KeyCode::Char('b'));
+        let expected_theme = app.base.theme;
+        let mut saved = None;
+        confirm_theme_picker_with(&mut app, |theme, background| {
+            saved = Some((theme, background));
+            Ok(())
+        });
+        assert_eq!(saved, Some((expected_theme, false)));
+        assert!(app.theme_picker.is_none());
+    }
+
+    #[test]
+    fn failed_theme_save_keeps_the_picker_open() {
+        let mut app = switching_app();
+        open_theme_picker(&mut app);
+        confirm_theme_picker_with(&mut app, |_, _| Err(anyhow::anyhow!("read-only config")));
+        let picker = app.theme_picker.as_ref().unwrap();
+        assert!(
+            picker
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("read-only config")
+        );
     }
 
     #[test]
@@ -1355,15 +1534,18 @@ struct AppBase {
     cli: crate::cli::Cli,
     initial_mode: AppMode,
     theme: crate::cli::ThemeName,
+    background_enabled: bool,
 }
 
 impl AppBase {
     fn new(cli: crate::cli::Cli, initial_mode: AppMode) -> Self {
         let theme = cli.theme.unwrap_or_default();
+        let background_enabled = cli.background.unwrap_or(true);
         Self {
             cli,
             initial_mode,
             theme,
+            background_enabled,
         }
     }
 
@@ -1443,7 +1625,19 @@ struct PingGeoIpApp {
 struct ThemePicker {
     selected: usize,
     original: crate::cli::ThemeName,
+    original_background: bool,
+    background_enabled: bool,
     error: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct ThemePickerLayout {
+    rect: Rect,
+    list: Rect,
+    error: Option<Rect>,
+    footer: Rect,
+    first: usize,
+    visible: usize,
 }
 
 impl PingGeoIpApp {
@@ -1618,8 +1812,8 @@ fn mode_frame_interval(mode: AppMode) -> Duration {
 }
 
 fn draw_app(frame: &mut Frame, app: &PingGeoIpApp) {
-    theme::set_active(app.base.theme);
-    if let Some(background) = theme().terminal_background {
+    theme::set_active(app.base.theme, app.base.background_enabled);
+    if let Some(background) = theme().background {
         frame.render_widget(
             Block::default().style(Style::default().bg(background)),
             frame.area(),
@@ -1645,16 +1839,20 @@ fn theme_names() -> Vec<crate::cli::ThemeName> {
     names
 }
 
-fn draw_theme_picker(frame: &mut Frame, picker: &ThemePicker) {
-    let area = viewport(frame.area());
-    let names = theme_names();
-    let height = u16::try_from(names.len())
+fn theme_picker_layout(area: Rect, picker: &ThemePicker) -> Option<ThemePickerLayout> {
+    let area = viewport(area);
+    let names_count = theme_names().len();
+    let error_rows = u16::from(picker.error.is_some());
+    let footer_rows = 2;
+    let desired_height = u16::try_from(names_count)
         .unwrap_or(u16::MAX)
-        .saturating_add(4)
-        .min(area.height.saturating_sub(2));
+        .saturating_add(error_rows)
+        .saturating_add(footer_rows)
+        .saturating_add(2);
+    let height = desired_height.min(area.height.saturating_sub(2));
     let width = area.width.saturating_sub(8).clamp(30, 52);
-    if area.width < width || area.height < 7 {
-        return;
+    if area.width < width || height < 7 {
+        return None;
     }
     let rect = Rect::new(
         area.x + (area.width - width) / 2,
@@ -1662,48 +1860,84 @@ fn draw_theme_picker(frame: &mut Frame, picker: &ThemePicker) {
         width,
         height,
     );
-    frame.render_widget(Clear, rect);
-    let visible = usize::from(height.saturating_sub(4));
-    let first = picker.selected.saturating_sub(visible.saturating_sub(1));
-    let mut lines: Vec<Line> = names
-        .iter()
-        .enumerate()
-        .skip(first)
-        .take(visible)
-        .map(|(index, name)| {
-            let label = name
-                .to_possible_value()
-                .unwrap()
-                .get_name()
-                .replace('-', " ");
-            let marker = if index == picker.selected {
-                "› "
-            } else {
-                "  "
-            };
-            let mut style = Style::default().fg(theme().text);
-            if index == picker.selected {
-                style = style.fg(theme().primary).add_modifier(Modifier::BOLD);
-            }
-            Line::from(Span::styled(format!("{marker}{label}"), style))
-        })
-        .collect();
-    if let Some(error) = &picker.error {
-        lines.push(Line::from(Span::styled(
-            error.clone(),
-            Style::default().fg(theme().destination),
-        )));
-    }
-    lines.push(Line::from(Span::styled(
-        "↑/↓ select   Enter save   Esc cancel",
-        Style::default().fg(theme().secondary),
-    )));
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(panel("Theme"))
-            .wrap(Wrap { trim: true }),
-        rect,
+    let inner = panel("Theme").inner(rect);
+    let footer_height = footer_rows.min(inner.height);
+    let footer = Rect::new(
+        inner.x,
+        inner.bottom().saturating_sub(footer_height),
+        inner.width,
+        footer_height,
     );
+    let error_height = u16::from(picker.error.is_some() && inner.height > footer_height);
+    let error =
+        (error_height > 0).then(|| Rect::new(inner.x, footer.y.saturating_sub(1), inner.width, 1));
+    let list_height = inner
+        .height
+        .saturating_sub(footer_height)
+        .saturating_sub(error_height);
+    if list_height == 0 {
+        return None;
+    }
+    let list = Rect::new(inner.x, inner.y, inner.width, list_height);
+    let visible = usize::from(list_height).min(names_count);
+    let first = picker.selected.saturating_sub(visible.saturating_sub(1));
+    Some(ThemePickerLayout {
+        rect,
+        list,
+        error,
+        footer,
+        first,
+        visible,
+    })
+}
+
+fn draw_theme_picker(frame: &mut Frame, picker: &ThemePicker) {
+    let Some(layout) = theme_picker_layout(frame.area(), picker) else {
+        return;
+    };
+    let names = theme_names();
+    frame.render_widget(Clear, layout.rect);
+    frame.render_widget(panel("Theme"), layout.rect);
+    let items = names
+        .iter()
+        .skip(layout.first)
+        .take(layout.visible)
+        .map(|name| {
+            ListItem::new(
+                name.to_possible_value()
+                    .unwrap()
+                    .get_name()
+                    .replace('-', " "),
+            )
+        });
+    let mut selection =
+        ListState::default().with_selected(Some(picker.selected.saturating_sub(layout.first)));
+    frame.render_stateful_widget(
+        List::new(items)
+            .style(Style::default().fg(theme().text))
+            .highlight_style(Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)),
+        layout.list,
+        &mut selection,
+    );
+    if let (Some(error), Some(area)) = (&picker.error, layout.error) {
+        frame.render_widget(
+            Paragraph::new(error.as_str()).style(Style::default().fg(theme().destination)),
+            area,
+        );
+    }
+    let background_action = format!(
+        "background: {}",
+        if picker.background_enabled {
+            "on"
+        } else {
+            "off"
+        }
+    );
+    let footer = vec![
+        shortcut_line(&[("↑/↓", "select"), ("b", background_action.as_str())]),
+        shortcut_line(&[("Enter", "save"), ("Esc", "cancel")]),
+    ];
+    frame.render_widget(Paragraph::new(footer), layout.footer);
 }
 
 fn open_theme_picker(app: &mut PingGeoIpApp) {
@@ -1713,29 +1947,93 @@ fn open_theme_picker(app: &mut PingGeoIpApp) {
     app.theme_picker = Some(ThemePicker {
         selected,
         original: current,
+        original_background: app.base.background_enabled,
+        background_enabled: app.base.background_enabled,
         error: None,
     });
 }
 
-fn move_theme_picker(app: &mut PingGeoIpApp, delta: isize) {
+fn set_theme_picker_selection(app: &mut PingGeoIpApp, selected: usize) {
     let names = theme_names();
+    if selected >= names.len() {
+        return;
+    }
     let Some(picker) = app.theme_picker.as_mut() else {
         return;
     };
-    picker.selected = picker
+    picker.selected = selected;
+    picker.error = None;
+    app.base.theme = names[selected];
+}
+
+fn move_theme_picker(app: &mut PingGeoIpApp, delta: isize) {
+    let count = theme_names().len();
+    let Some(picker) = app.theme_picker.as_ref() else {
+        return;
+    };
+    let selected = picker
         .selected
         .saturating_add_signed(delta)
-        .min(names.len().saturating_sub(1));
-    app.base.theme = names[picker.selected];
+        .min(count.saturating_sub(1));
+    set_theme_picker_selection(app, selected);
+}
+
+fn toggle_theme_picker_background(app: &mut PingGeoIpApp) {
+    let Some(picker) = app.theme_picker.as_mut() else {
+        return;
+    };
+    picker.background_enabled = !picker.background_enabled;
     picker.error = None;
+    app.base.background_enabled = picker.background_enabled;
+}
+
+fn handle_theme_picker_key(app: &mut PingGeoIpApp, key: KeyCode) {
+    match key {
+        KeyCode::Up => move_theme_picker(app, -1),
+        KeyCode::Down => move_theme_picker(app, 1),
+        KeyCode::Char('b') => toggle_theme_picker_background(app),
+        KeyCode::Enter => confirm_theme_picker(app),
+        KeyCode::Esc => cancel_theme_picker(app),
+        _ => {}
+    }
+}
+
+fn handle_theme_picker_mouse(app: &mut PingGeoIpApp, area: Rect, mouse: &MouseEvent) -> bool {
+    let Some(picker) = app.theme_picker.as_ref() else {
+        return false;
+    };
+    let Some(layout) = theme_picker_layout(area, picker) else {
+        return false;
+    };
+    if !layout.list.contains((mouse.column, mouse.row).into()) {
+        return false;
+    }
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            let row = usize::from(mouse.row.saturating_sub(layout.list.y));
+            set_theme_picker_selection(app, layout.first + row);
+        }
+        MouseEventKind::ScrollUp => move_theme_picker(app, -1),
+        MouseEventKind::ScrollDown => move_theme_picker(app, 1),
+        _ => {}
+    }
+    true
 }
 
 fn confirm_theme_picker(app: &mut PingGeoIpApp) {
+    confirm_theme_picker_with(app, crate::config::ConfigManager::save_theme);
+}
+
+fn confirm_theme_picker_with(
+    app: &mut PingGeoIpApp,
+    save: impl FnOnce(crate::cli::ThemeName, bool) -> Result<()>,
+) {
     let Some(picker) = app.theme_picker.as_ref() else {
         return;
     };
     let theme = theme_names()[picker.selected];
-    match crate::config::ConfigManager::save_theme(theme) {
+    let background = picker.background_enabled;
+    match save(theme, background) {
         Ok(()) => app.theme_picker = None,
         Err(error) => {
             if let Some(picker) = app.theme_picker.as_mut() {
@@ -1748,6 +2046,7 @@ fn confirm_theme_picker(app: &mut PingGeoIpApp) {
 fn cancel_theme_picker(app: &mut PingGeoIpApp) {
     if let Some(picker) = app.theme_picker.take() {
         app.base.theme = picker.original;
+        app.base.background_enabled = picker.original_background;
     }
 }
 
@@ -1856,6 +2155,14 @@ async fn run_app_loop(terminal: &mut TuiTerminal, app: &mut PingGeoIpApp) -> Res
             }
             while event::poll(Duration::ZERO).context("poll terminal input")? {
                 let input = event::read().context("read terminal input")?;
+                if app.theme_picker.is_some()
+                    && let Event::Mouse(mouse) = &input
+                {
+                    let size = terminal.size().context("read terminal size")?;
+                    let area = Rect::new(0, 0, size.width, size.height);
+                    handle_theme_picker_mouse(app, area, mouse);
+                    continue;
+                }
                 if app.prompt.is_none()
                     && app.theme_picker.is_none()
                     && let Some(event) = common_input(terminal, &input)?
@@ -1867,13 +2174,7 @@ async fn run_app_loop(terminal: &mut TuiTerminal, app: &mut PingGeoIpApp) -> Res
                     && key.kind == KeyEventKind::Press
                 {
                     if app.theme_picker.is_some() {
-                        match key.code {
-                            KeyCode::Up => move_theme_picker(app, -1),
-                            KeyCode::Down => move_theme_picker(app, 1),
-                            KeyCode::Enter => confirm_theme_picker(app),
-                            KeyCode::Esc => cancel_theme_picker(app),
-                            _ => {}
-                        }
+                        handle_theme_picker_key(app, key.code);
                         continue;
                     }
                     if app.prompt.is_some() {

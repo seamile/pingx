@@ -3,7 +3,7 @@ use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Config {
     pub token: Option<String>,
     pub ipv4_db: Option<String>,
@@ -12,6 +12,25 @@ pub struct Config {
     pub output: OutputMode,
     #[serde(default)]
     pub theme: ThemeName,
+    #[serde(default = "default_background")]
+    pub background: bool,
+}
+
+fn default_background() -> bool {
+    true
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            token: None,
+            ipv4_db: None,
+            ipv6_db: None,
+            output: OutputMode::default(),
+            theme: ThemeName::default(),
+            background: default_background(),
+        }
+    }
 }
 
 pub struct ConfigManager {
@@ -51,9 +70,10 @@ impl ConfigManager {
         Ok(())
     }
 
-    pub fn save_theme(theme: ThemeName) -> Result<()> {
+    pub fn save_theme(theme: ThemeName, background: bool) -> Result<()> {
         let mut manager = Self::new()?;
         manager.config.theme = theme;
+        manager.config.background = background;
         manager.save()
     }
 
@@ -73,6 +93,7 @@ mod tests {
         assert!(config.ipv4_db.is_none());
         assert!(config.ipv6_db.is_none());
         assert_eq!(config.output, OutputMode::Tui);
+        assert!(config.background);
     }
 
     #[test]
@@ -83,6 +104,7 @@ mod tests {
             ipv6_db: None,
             output: OutputMode::Json,
             theme: ThemeName::CatppuccinMocha,
+            background: false,
         };
 
         let toml_str = toml::to_string(&config).unwrap();
@@ -97,13 +119,16 @@ mod tests {
         assert_eq!(loaded.ipv6_db, None);
         assert_eq!(loaded.output, OutputMode::Json);
         assert_eq!(loaded.theme, ThemeName::CatppuccinMocha);
+        assert!(!loaded.background);
         assert!(toml_str.contains(r#"theme = "catppuccin-mocha""#));
+        assert!(toml_str.contains("background = false"));
     }
 
     #[test]
     fn theme_defaults_and_validation() {
         let old: Config = toml::from_str(r#"output = "text""#).unwrap();
         assert_eq!(old.theme, ThemeName::Default);
+        assert!(old.background);
         assert!(toml::from_str::<Config>(r#"theme = "unknown""#).is_err());
     }
 
