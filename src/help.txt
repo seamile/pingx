@@ -25,7 +25,7 @@ Options:
                               dayfox, kanagawa-lotus, kanagawa-wave
                               nightfox, oxocarbon-dark, oxocarbon-light
                               poimandres, sonokai, synthwave-84
-                              tokyo-night-day, tokyo-night-night
+                              tokyo-night-light, tokyo-night-dark
 
 Ping Options:
   -c <COUNT>                Send COUNT probes per resolved address

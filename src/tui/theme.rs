@@ -592,7 +592,7 @@ impl Theme {
                     0xff7edb, 0x72f1b8, 0xfede5d, 0xfe4450, 0x36f9f6, 0x36f9f6, 0xf97e72, 0xffffff
                 ]
             ),
-            ThemeName::TokyoNightDay => palette!(
+            ThemeName::TokyoNightLight => palette!(
                 0xe1e2e7,
                 0x3760bf,
                 0x6172b0,
@@ -609,7 +609,7 @@ impl Theme {
                     0x2e7de9, 0x587539, 0x8c6c3e, 0xf52a65, 0x9854f1, 0x007197, 0xb15c00, 0x188092
                 ]
             ),
-            ThemeName::TokyoNightNight => palette!(
+            ThemeName::TokyoNightDark => palette!(
                 0x1a1b26,
                 0xc0caf5,
                 0xa9b1d6,
@@ -642,7 +642,7 @@ impl Theme {
             | ThemeName::KanagawaLotus
             | ThemeName::Dayfox
             | ThemeName::OxocarbonLight
-            | ThemeName::TokyoNightDay => primary,
+            | ThemeName::TokyoNightLight => primary,
             _ => yellow,
         };
         let chart_count = match name {
@@ -798,7 +798,7 @@ mod tests {
             ThemeName::KanagawaLotus,
             ThemeName::Dayfox,
             ThemeName::OxocarbonLight,
-            ThemeName::TokyoNightDay,
+            ThemeName::TokyoNightLight,
         ] {
             let theme = Theme::from_name(name);
             let contrast =

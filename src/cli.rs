@@ -91,8 +91,8 @@ pub enum ThemeName {
     #[value(name = "synthwave-84")]
     #[serde(rename = "synthwave-84")]
     Synthwave84,
-    TokyoNightDay,
-    TokyoNightNight,
+    TokyoNightLight,
+    TokyoNightDark,
 }
 
 #[derive(Parser, Debug, Clone)]
