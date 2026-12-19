@@ -1338,7 +1338,6 @@ mod tests {
 
     #[test]
     fn geoip_launcher_uses_icmp_hosts_in_input_order() {
-        use clap::Parser;
         let cli = Cli::parse_from([
             "pingx",
             "-g",
@@ -1362,7 +1361,6 @@ mod tests {
 
     #[test]
     fn ping_launcher_preserves_original_protocol_and_targets() {
-        use clap::Parser;
         let cli = Cli::parse_from(["pingx", "-U", "example.com:53"]);
         let launcher = PingLauncher::new(cli);
         assert_eq!(launcher.cli.targets, ["example.com:53"]);

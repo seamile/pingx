@@ -59,16 +59,9 @@ pub async fn run_internal(args: &[OsString]) -> Result<Option<i32>> {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub async fn run_command(args: &[OsString]) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        return macos::run_command(args).await;
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = args;
-        anyhow::bail!("the privileged helper is only supported on macOS")
-    }
+    macos::run_command(args).await
 }
 
 pub async fn run_if_needed(_cli: &crate::cli::Cli) -> Result<Option<i32>> {

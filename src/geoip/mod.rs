@@ -25,10 +25,13 @@ impl GeoIpManager {
     }
 
     pub fn new() -> Result<Self> {
-        let config_manager = ConfigManager::new()?;
+        Self::from_config_manager(ConfigManager::new()?)
+    }
+
+    fn from_config_manager(config_manager: ConfigManager) -> Result<Self> {
         let config_dir = config_manager.get_config_dir();
 
-        let db_v4 = if let Some(ref filename) = config_manager.config.ipv4_db {
+        let db_v4 = if let Some(ref filename) = config_manager.config.geo.ipv4_db {
             let path = config_dir.join(filename);
             if path.exists() {
                 Some(DB::from_file(&path).map_err(|e| anyhow!("Failed to load IPv4 DB: {}", e))?)
@@ -39,7 +42,7 @@ impl GeoIpManager {
             None
         };
 
-        let db_v6 = if let Some(ref filename) = config_manager.config.ipv6_db {
+        let db_v6 = if let Some(ref filename) = config_manager.config.geo.ipv6_db {
             let path = config_dir.join(filename);
             if path.exists() {
                 Some(DB::from_file(&path).map_err(|e| anyhow!("Failed to load IPv6 DB: {}", e))?)
@@ -57,26 +60,11 @@ impl GeoIpManager {
         })
     }
 
-    pub async fn ensure_databases_exist(&mut self) -> Result<()> {
-        let has_v4 = self.db_v4.is_some();
-        let has_v6 = self.db_v6.is_some();
-
-        if has_v4 && has_v6 {
-            return Ok(());
-        }
-
-        let token = self.get_token_strategy().await?;
-
-        // Download and Install
-        if let Err(e) = self.download_and_install(&token, !has_v4, !has_v6).await {
-            println!("{}", format!("Failed to download database: {}", e).red());
-            println!("Please check if your token is valid.");
-            return Err(e);
-        }
-
-        // Reload DBs
-        *self = Self::new()?;
-
+    pub fn ensure_databases_exist(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.has_databases(),
+            "GeoIP database is unavailable. Run 'pingx geo fetch' to download it."
+        );
         Ok(())
     }
 
@@ -89,7 +77,7 @@ impl GeoIpManager {
         let config_dir = self.config_manager.get_config_dir();
 
         // Check IPv4
-        if let Some(ref filename) = self.config_manager.config.ipv4_db {
+        if let Some(ref filename) = self.config_manager.config.geo.ipv4_db {
             let path = config_dir.join(filename);
             if path.exists()
                 && let Ok(metadata) = std::fs::metadata(&path)
@@ -110,7 +98,7 @@ impl GeoIpManager {
         }
 
         // Check IPv6
-        if let Some(ref filename) = self.config_manager.config.ipv6_db {
+        if let Some(ref filename) = self.config_manager.config.geo.ipv6_db {
             let path = config_dir.join(filename);
             if path.exists()
                 && let Ok(metadata) = std::fs::metadata(&path)
@@ -149,7 +137,7 @@ impl GeoIpManager {
     }
 
     async fn get_token_strategy(&mut self) -> Result<String> {
-        if let Some(ref t) = self.config_manager.config.token
+        if let Some(ref t) = self.config_manager.config.geo.token
             && !t.is_empty()
         {
             return Ok(t.clone());
@@ -164,8 +152,8 @@ impl GeoIpManager {
         println!();
 
         let token = prompt_for_token()?;
-        self.config_manager.config.token = Some(token.clone());
-        self.config_manager.save()?;
+        self.config_manager
+            .update_value("geo.token", Some(&token))?;
 
         Ok(token)
     }
@@ -185,6 +173,7 @@ impl GeoIpManager {
         };
         let client = client_builder.build()?;
         let config_dir = self.config_manager.get_config_dir();
+        fs::create_dir_all(&config_dir).await?;
 
         if need_v4 {
             let v4_url = format!(
@@ -196,7 +185,8 @@ impl GeoIpManager {
             download_file(&client, &v4_url, &v4_zip).await?;
             println!("Extracting IPv4 Database...");
             let filename = extract_zip(&v4_zip, &config_dir)?;
-            self.config_manager.config.ipv4_db = Some(filename);
+            self.config_manager
+                .update_value("geo.ipv4_db", Some(&filename))?;
             let _ = fs::remove_file(v4_zip).await;
         }
 
@@ -210,11 +200,10 @@ impl GeoIpManager {
             download_file(&client, &v6_url, &v6_zip).await?;
             println!("Extracting IPv6 Database...");
             let filename = extract_zip(&v6_zip, &config_dir)?;
-            self.config_manager.config.ipv6_db = Some(filename);
+            self.config_manager
+                .update_value("geo.ipv6_db", Some(&filename))?;
             let _ = fs::remove_file(v6_zip).await;
         }
-
-        self.config_manager.save()?;
 
         // Cleanup Garbage
         let garbage = vec!["LICENSE_LITE.TXT", "README_LITE.TXT"];
@@ -306,7 +295,7 @@ pub fn missing_database_note() -> String {
 }
 
 pub fn missing_database_message() -> &'static str {
-    "GeoIP database is unavailable; IP location info is omitted.\nRun `pingx --fetch-geo` to download the database and show locations."
+    "GeoIP database is unavailable; IP location info is omitted.\nRun `pingx geo fetch` to download the database and show locations."
 }
 
 #[derive(Serialize)]
@@ -502,7 +491,7 @@ mod tests {
         let note = missing_database_note();
         assert_eq!(note.lines().count(), 3);
         assert!(note.contains("Note:"));
-        assert!(note.contains("--fetch-geo"));
+        assert!(note.contains("geo fetch"));
         assert!(missing_database_message().contains("location info is omitted"));
     }
 
@@ -563,11 +552,16 @@ mod tests {
 
     #[test]
     fn test_geo_ip_manager_new_no_db() {
-        let manager = GeoIpManager::new();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let config_manager = ConfigManager::from_path(path.clone()).unwrap();
+        let manager = GeoIpManager::from_config_manager(config_manager);
         assert!(manager.is_ok());
-        let _manager = manager.unwrap();
+        let manager = manager.unwrap();
+        assert!(manager.ensure_databases_exist().is_err());
+        assert!(!path.exists());
         let empty_manager = GeoIpManager {
-            config_manager: ConfigManager::new().unwrap(),
+            config_manager: ConfigManager::from_path(path.clone()).unwrap(),
             db_v4: None,
             db_v6: None,
         };

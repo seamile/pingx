@@ -728,7 +728,6 @@ mod tests {
 
     #[test]
     fn geoip_targets_extract_domains_from_urls_and_ports() {
-        use clap::Parser;
         let cli = crate::cli::Cli::try_parse_from([
             "pingx",
             "https://example.com/path",
@@ -748,7 +747,6 @@ mod tests {
 
     #[test]
     fn forced_http_geoip_hosts_strip_paths_and_ipv6_brackets() {
-        use clap::Parser;
         let cli = crate::cli::Cli::parse_from([
             "pingx",
             "-H",
@@ -776,10 +774,10 @@ mod tests {
     }
 
     fn test_base() -> AppBase {
-        use clap::Parser;
         AppBase::new(
             crate::cli::Cli::try_parse_from(["pingx", "example.com"]).unwrap(),
             AppMode::Ping,
+            crate::config::Config::default(),
         )
     }
 
@@ -820,10 +818,9 @@ mod tests {
 
     #[test]
     fn trace_cli_inherits_ping_protocol_and_extracts_http_hosts() {
-        use clap::Parser;
         let tcp = crate::cli::Cli::try_parse_from(["pingx", "-T", "example.com:443"]).unwrap();
         let cli = trace_cli(
-            &AppBase::new(tcp, AppMode::Ping),
+            &AppBase::new(tcp, AppMode::Ping, crate::config::Config::default()),
             AppMode::Ping,
             &TuiTargetRef {
                 target: "example.com:443".into(),
@@ -838,7 +835,7 @@ mod tests {
 
         let http = crate::cli::Cli::try_parse_from(["pingx", "https://example.com/path"]).unwrap();
         let cli = trace_cli(
-            &AppBase::new(http, AppMode::Ping),
+            &AppBase::new(http, AppMode::Ping, crate::config::Config::default()),
             AppMode::Ping,
             &TuiTargetRef {
                 target: "https://example.com/path".into(),
@@ -853,7 +850,6 @@ mod tests {
 
     #[test]
     fn trace_cli_inherits_udp_and_uses_icmp_after_geoip() {
-        use clap::Parser;
         let udp_target = TuiTargetRef {
             target: "example.com:33434".into(),
             host: "example.com".into(),
@@ -861,7 +857,7 @@ mod tests {
         };
         let udp = crate::cli::Cli::try_parse_from(["pingx", "-U", "example.com:33434"]).unwrap();
         let cli = trace_cli(
-            &AppBase::new(udp, AppMode::Ping),
+            &AppBase::new(udp, AppMode::Ping, crate::config::Config::default()),
             AppMode::Ping,
             &udp_target,
         )
@@ -877,7 +873,7 @@ mod tests {
         };
         let geo = crate::cli::Cli::try_parse_from(["pingx", "-g", "example.com"]).unwrap();
         let cli = trace_cli(
-            &AppBase::new(geo, AppMode::GeoIp),
+            &AppBase::new(geo, AppMode::GeoIp, crate::config::Config::default()),
             AppMode::GeoIp,
             &geo_target,
         )
@@ -888,10 +884,9 @@ mod tests {
 
     #[test]
     fn ping_cli_preserves_ping_protocol_and_resets_sort_after_trace() {
-        use clap::Parser;
         let ping =
             crate::cli::Cli::try_parse_from(["pingx", "-U", "-S", "loss", "example.com"]).unwrap();
-        let base = AppBase::new(ping, AppMode::Ping);
+        let base = AppBase::new(ping, AppMode::Ping, crate::config::Config::default());
         let cli = base.ping_cli(true);
         assert!(cli.udp);
         assert!(!cli.tcp);
@@ -899,19 +894,77 @@ mod tests {
         assert_eq!(cli.targets, ["example.com"]);
 
         let trace =
-            crate::cli::Cli::try_parse_from(["pingx", "-R", "-T", "example.com:443"]).unwrap();
-        let base = AppBase::new(trace, AppMode::Trace);
+            crate::cli::Cli::try_parse_from(["pingx", "-r", "-T", "example.com:443"]).unwrap();
+        let base = AppBase::new(trace, AppMode::Trace, crate::config::Config::default());
         let cli = base.ping_cli(false);
         assert!(!cli.traceroute);
         assert!(cli.tcp);
         assert_eq!(cli.targets, ["example.com:443"]);
 
         let geo = crate::cli::Cli::try_parse_from(["pingx", "-g", "example.com"]).unwrap();
-        let base = AppBase::new(geo, AppMode::GeoIp);
+        let base = AppBase::new(geo, AppMode::GeoIp, crate::config::Config::default());
         let cli = base.ping_cli(false);
         assert!(!cli.geo);
         assert!(!cli.tcp && !cli.udp && !cli.http);
         assert_eq!(cli.targets, ["example.com"]);
+    }
+
+    #[test]
+    fn mode_switches_use_destination_configuration() {
+        let config: crate::config::Config = toml::from_str(
+            r#"
+            [ping]
+            size = 120
+            timeout = 2.0
+            timestamp = true
+            header = ["User-Agent: pingx"]
+            [traceroute]
+            size = 40
+            timeout = 3.0
+            max_hops = 24
+            "#,
+        )
+        .unwrap();
+        let invocation = crate::cli::Invocation::try_parse_from([
+            "pingx",
+            "-T",
+            "-s",
+            "128",
+            "-W",
+            "4",
+            "example.com",
+        ])
+        .unwrap();
+        let ping = invocation.ping.to_cli(&config);
+        let base = AppBase::new(ping, AppMode::Ping, config.clone());
+        let target = target_ref("example.com", "192.0.2.1");
+        let trace = trace_cli(&base, AppMode::Ping, &target).unwrap();
+        assert_eq!(trace.size, Some(40));
+        assert_eq!(trace.timeout, Duration::from_secs(3));
+        assert_eq!(trace.max_hops, 24);
+        assert!(!trace.timestamp);
+        assert!(trace.headers.is_empty());
+        assert!(
+            crate::traceroute::validate_trace_target(&trace, "192.0.2.1".parse().unwrap()).is_ok()
+        );
+        let ping = base.ping_cli(false);
+        assert_eq!(ping.size, Some(128));
+        assert_eq!(ping.timeout, Duration::from_secs(4));
+
+        let base = AppBase::new(trace, AppMode::Trace, config.clone());
+        let ping = base.ping_cli(false);
+        assert_eq!(ping.size, Some(120));
+        assert_eq!(ping.timeout, Duration::from_secs(2));
+        assert!(ping.timestamp);
+        assert_eq!(ping.headers, ["User-Agent: pingx"]);
+
+        let geo = crate::cli::Cli::try_parse_from(["pingx", "geo", "example.com"]).unwrap();
+        let base = AppBase::new(geo, AppMode::GeoIp, config);
+        assert_eq!(base.ping_cli(false).size, Some(120));
+        assert_eq!(
+            trace_cli(&base, AppMode::GeoIp, &target).unwrap().size,
+            Some(40)
+        );
     }
 
     #[test]
@@ -1039,11 +1092,13 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_trace_size_preserves_running_ping() {
-        use clap::Parser;
         let mut app = switching_app();
+        let mut config = crate::config::Config::default();
+        config.traceroute.size = Some(56);
         app.base = AppBase::new(
             crate::cli::Cli::try_parse_from(["pingx", "-T", "-s", "56", "192.0.2.1"]).unwrap(),
             AppMode::Ping,
+            config,
         );
         app.ping.addresses = vec!["192.0.2.1".into()];
         app.ping.target_refs = vec![target_ref("192.0.2.1", "192.0.2.1")];
@@ -1532,17 +1587,19 @@ impl Selection {
 #[derive(Clone)]
 struct AppBase {
     cli: crate::cli::Cli,
+    config: crate::config::Config,
     initial_mode: AppMode,
     theme: crate::cli::ThemeName,
     background_enabled: bool,
 }
 
 impl AppBase {
-    fn new(cli: crate::cli::Cli, initial_mode: AppMode) -> Self {
+    fn new(cli: crate::cli::Cli, initial_mode: AppMode, config: crate::config::Config) -> Self {
         let theme = cli.theme.unwrap_or_default();
         let background_enabled = cli.background.unwrap_or(true);
         Self {
             cli,
+            config,
             initial_mode,
             theme,
             background_enabled,
@@ -1551,10 +1608,25 @@ impl AppBase {
 
     fn ping_cli(&self, reset_sort: bool) -> crate::cli::Cli {
         let mut cli = self.cli.clone();
+        if self.initial_mode != AppMode::Ping {
+            cli = crate::cli::PingArgs {
+                targets: cli.targets,
+                interface: cli.interface,
+                ipv4: cli.ipv4,
+                ipv6: cli.ipv6,
+                tcp: cli.tcp,
+                udp: cli.udp,
+                http: cli.http,
+                ..Default::default()
+            }
+            .to_cli(&self.config);
+        }
         cli.geo = false;
         cli.fetch_geo = false;
         cli.traceroute = false;
         cli.output = Some(crate::cli::OutputMode::Tui);
+        cli.theme = Some(self.theme);
+        cli.background = Some(self.background_enabled);
         if self.initial_mode == AppMode::GeoIp {
             cli = crate::session::PingLauncher::from_geoip(cli).cli().clone();
         }
@@ -1669,7 +1741,11 @@ pub async fn run_ping(
     session: PingSession,
     pending: Option<PendingView>,
 ) -> Result<bool> {
-    let base = AppBase::new(cli, AppMode::Ping);
+    let base = AppBase::new(
+        cli,
+        AppMode::Ping,
+        crate::config::ConfigManager::new()?.config,
+    );
     run_ping_selected(base, session, pending).await
 }
 
@@ -1698,7 +1774,11 @@ async fn run_ping_selected(
 
 pub async fn run_geoip(cli: crate::cli::Cli, targets: Vec<TuiGeoIpTarget>) -> Result<bool> {
     let (_guard, mut terminal) = TerminalGuard::enter()?;
-    let base = AppBase::new(cli, AppMode::GeoIp);
+    let base = AppBase::new(
+        cli,
+        AppMode::GeoIp,
+        crate::config::ConfigManager::new()?.config,
+    );
     let mut app = PingGeoIpApp {
         base,
         mode: AppMode::GeoIp,
@@ -1717,7 +1797,11 @@ pub async fn run_geoip(cli: crate::cli::Cli, targets: Vec<TuiGeoIpTarget>) -> Re
 }
 
 pub async fn run_trace(cli: crate::cli::Cli, session: PingSession) -> Result<bool> {
-    let base = AppBase::new(cli, AppMode::Trace);
+    let base = AppBase::new(
+        cli,
+        AppMode::Trace,
+        crate::config::ConfigManager::new()?.config,
+    );
     run_trace_selected(base, session, None).await
 }
 
@@ -1762,7 +1846,7 @@ fn initial_mode(cli: &crate::cli::Cli) -> AppMode {
 pub async fn resume_ping(cli: crate::cli::Cli, value: &str) -> Result<bool> {
     let resume: PingResume = serde_json::from_str(value).context("parse Ping resume context")?;
     let mode = initial_mode(&cli);
-    let base = AppBase::new(cli, mode);
+    let base = AppBase::new(cli, mode, crate::config::ConfigManager::new()?.config);
     let launcher = crate::session::PingLauncher::new(base.ping_cli(resume.reset_sort));
     anyhow::ensure!(
         launcher.authorization_needed().await?.is_none(),
@@ -1786,7 +1870,7 @@ pub async fn resume_trace(cli: crate::cli::Cli, value: &str) -> Result<bool> {
         .parse()
         .with_context(|| format!("invalid target address {}", resume.target.address))?;
     let mode = initial_mode(&cli);
-    let base = AppBase::new(cli, mode);
+    let base = AppBase::new(cli, mode, crate::config::ConfigManager::new()?.config);
     let trace_cli = trace_cli(&base, resume.source_mode, &resume.target)?;
     let launcher = crate::traceroute::TraceLauncher::new(trace_cli).with_target(target_ip);
     anyhow::ensure!(
@@ -2661,7 +2745,21 @@ fn trace_cli(
             }
         }
     }
-    cli.traceroute = true;
+    let mut trace = if base.initial_mode == AppMode::Trace {
+        base.cli.clone()
+    } else {
+        crate::cli::TracerouteArgs::default().to_cli(&base.config)
+    };
+    trace.targets = cli.targets;
+    trace.interface = cli.interface;
+    trace.ipv4 = cli.ipv4;
+    trace.ipv6 = cli.ipv6;
+    trace.tcp = cli.tcp;
+    trace.udp = cli.udp;
+    trace.output = Some(crate::cli::OutputMode::Tui);
+    trace.theme = Some(base.theme);
+    trace.background = Some(base.background_enabled);
+    let cli = trace;
     cli.trace_target()?;
     Ok(cli)
 }
@@ -2709,7 +2807,7 @@ async fn switch_to_geoip(app: &mut PingGeoIpApp) -> Result<()> {
         notify_error(
             app,
             anyhow::anyhow!(
-                "GeoIP database is unavailable; run `pingx --fetch-geo` before switching."
+                "GeoIP database is unavailable; run `pingx geo fetch` before switching."
             ),
         );
         return Ok(());

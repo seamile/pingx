@@ -3045,7 +3045,7 @@ mod platform {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use clap::Parser;
+
         use std::net::{Ipv4Addr, Ipv6Addr};
         use std::sync::Mutex;
         use tokio::sync::mpsc;
@@ -4243,7 +4243,7 @@ mod platform {
             let path = std::path::PathBuf::from(format!("PingX-R-{target}.json"));
             let _ = std::fs::remove_file(&path);
             std::fs::write(&path, b"existing").unwrap();
-            let cli = Cli::try_parse_from(["pingx", "-R", &target, "-o", "json"]).unwrap();
+            let cli = Cli::try_parse_from(["pingx", "-r", &target, "-o", "json"]).unwrap();
             let data = TraceData::from_rows(
                 "example.com".to_string(),
                 "198.51.100.1".parse().unwrap(),

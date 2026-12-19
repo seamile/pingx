@@ -13,21 +13,13 @@ mod utils;
 #[cfg(windows)]
 mod windivert;
 
-use clap::{CommandFactory, Parser};
-use cli::{Cli, OutputMode, ThemeName};
+use clap::CommandFactory;
+use cli::{Command, GeoAction, Invocation, OutputMode};
 use session::Session;
 
 #[tokio::main]
 async fn main() {
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    if raw_args.get(1).and_then(|arg| arg.to_str()) == Some("helper") {
-        if let Err(error) = helper::run_command(&raw_args[2..]).await {
-            eprintln!("pingx: {error:#}");
-            std::process::exit(1);
-        }
-        return;
-    }
-
     match helper::run_internal(&raw_args[1..]).await {
         Ok(Some(code)) => std::process::exit(code),
         Ok(None) => {}
@@ -36,28 +28,123 @@ async fn main() {
             std::process::exit(1);
         }
     }
-
     if raw_args.len() == 1 {
-        let _ = Cli::command().print_help();
+        let _ = Invocation::command().print_help();
         return;
     }
-
-    let mut args = Cli::parse_from(raw_args);
-
-    let config = match config::ConfigManager::new() {
-        Ok(manager) => manager.config,
+    let invocation = Invocation::try_parse_from(raw_args).unwrap_or_else(|error| error.exit());
+    #[cfg(target_os = "macos")]
+    if let Some(Command::Helper(command)) = &invocation.command {
+        let args = match command.action {
+            cli::HelperAction::Install => vec!["install"],
+            cli::HelperAction::Status => vec!["status"],
+            cli::HelperAction::Uninstall => vec!["uninstall"],
+        };
+        let args = args
+            .iter()
+            .map(std::ffi::OsString::from)
+            .collect::<Vec<_>>();
+        if let Err(error) = helper::run_command(&args).await {
+            eprintln!("pingx: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let mut manager = match config::ConfigManager::new() {
+        Ok(manager) => manager,
         Err(error) => {
             eprintln!("pingx: Failed to read configuration: {error:#}");
             std::process::exit(1);
         }
     };
+    match invocation.command {
+        None => run_probe(invocation.ping.to_cli(&manager.config)).await,
+        Some(Command::Traceroute(args)) => {
+            run_probe(args.to_cli(&manager.config)).await;
+        }
+        Some(Command::Geo(args)) => match args.action {
+            Some(GeoAction::Fetch(fetch)) => {
+                configure_interface(fetch.interface.as_deref());
+                let mut geo_manager = match geoip::GeoIpManager::new() {
+                    Ok(manager) => manager,
+                    Err(error) => {
+                        eprintln!("pingx: Failed to initialize GeoIP: {error}");
+                        std::process::exit(1);
+                    }
+                };
+                if let Err(error) = geo_manager.fetch_geo_databases().await {
+                    eprintln!("pingx: GeoIP fetch failed: {error}");
+                    std::process::exit(1);
+                }
+            }
+            None => {
+                if args.targets.is_empty() {
+                    eprintln!("pingx: geo requires at least one target");
+                    std::process::exit(2);
+                }
+                run_probe(args.to_cli(&manager.config)).await;
+            }
+        },
+        Some(Command::Config(command)) => {
+            if let Err(error) = run_config_command(&mut manager, command.action) {
+                eprintln!("pingx: {error:#}");
+                std::process::exit(2);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        Some(Command::Helper(_)) => {
+            unreachable!("helper commands are handled before configuration")
+        }
+    }
+}
+
+fn run_config_command(
+    manager: &mut config::ConfigManager,
+    action: cli::ConfigAction,
+) -> anyhow::Result<()> {
+    match action {
+        cli::ConfigAction::Set { key, value } => {
+            manager.update_value(&key, Some(&value))?;
+            println!("updated {key}");
+        }
+        cli::ConfigAction::Del { key } => {
+            let was_set = manager.update_value(&key, None)?;
+            if was_set {
+                println!("deleted {key}");
+            } else {
+                println!("{key} has no explicit value");
+            }
+        }
+        cli::ConfigAction::Ls => print!("{}", manager.display_all()),
+        cli::ConfigAction::Get { key } => println!("{}", manager.display_one(&key)?),
+    }
+    Ok(())
+}
+
+fn configure_interface(interface: Option<&str>) {
+    #[cfg(windows)]
+    if interface.is_some() {
+        eprintln!("pingx: interface binding (-I) is not supported on Windows");
+        std::process::exit(1);
+    }
+    #[cfg(not(windows))]
+    if let Some(iface) = interface
+        && utils::get_interface_ips(iface).is_empty()
+    {
+        eprintln!(
+            "pingx: interface '{}' has no usable non-loopback address",
+            iface
+        );
+        std::process::exit(1);
+    }
+    utils::set_bind_interface(interface.map(str::to_owned));
+}
+
+async fn run_probe(mut args: cli::Cli) {
     let interactive_terminal = std::io::IsTerminal::is_terminal(&std::io::stdin())
         && std::io::IsTerminal::is_terminal(&std::io::stdout());
-    let requested_output = select_output_mode(args.output, config.output);
-    args.theme = Some(select_theme(args.theme, config.theme));
-    args.background = Some(config.background);
     let (output_mode, fallback_reason) = resolve_output_mode(
-        requested_output,
+        args.output.unwrap_or_default(),
         OutputContext {
             fetch_geo: args.fetch_geo,
             quiet_ping: args.quiet && !args.traceroute && !args.geo,
@@ -68,26 +155,8 @@ async fn main() {
         eprintln!("pingx: TUI output is unavailable for {reason}; falling back to text output");
     }
     args.output = Some(output_mode);
-    let tui_enabled = output_mode == OutputMode::Tui;
-
-    #[cfg(windows)]
-    if args.interface.is_some() {
-        eprintln!("pingx: interface binding (-I) is not supported on Windows");
-        std::process::exit(1);
-    }
-
-    #[cfg(not(windows))]
-    if let Some(iface) = args.interface.as_deref()
-        && utils::get_interface_ips(iface).is_empty()
-    {
-        eprintln!(
-            "pingx: interface '{}' has no usable non-loopback address",
-            iface
-        );
-        std::process::exit(1);
-    }
-    utils::set_bind_interface(args.interface.clone());
-
+    let tui_enabled = output_mode == cli::OutputMode::Tui;
+    configure_interface(args.interface.as_deref());
     #[cfg(target_os = "linux")]
     if tui_enabled {
         if let Ok(value) = std::env::var("PINGX_RESUME_PING") {
@@ -99,15 +168,14 @@ async fn main() {
             return;
         }
     }
-
     if args.traceroute {
         if let Err(error) = args.trace_target() {
-            eprintln!("pingx: {}", error);
+            eprintln!("pingx: {error}");
             std::process::exit(2);
         }
         if tui_enabled {
             let via_helper = match helper::prepare_tui_trace(&args).await {
-                Ok(via_helper) => via_helper,
+                Ok(value) => value,
                 Err(error) => {
                     eprintln!("pingx: {error:#}");
                     std::process::exit(1);
@@ -136,50 +204,28 @@ async fn main() {
                 std::process::exit(1);
             }
         }
-        if let Err(e) = utils::check_and_acquire_privileges(&args).await {
-            eprintln!("pingx: {}", e);
+        if let Err(error) = utils::check_and_acquire_privileges(&args).await {
+            eprintln!("pingx: {error}");
             std::process::exit(1);
         }
-        let session = traceroute::TraceSession::new(args);
-        if let Err(error) = session.run().await {
+        if let Err(error) = traceroute::TraceSession::new(args).run().await {
             eprintln!("pingx: {error}");
             std::process::exit(1);
         }
         return;
     }
-
-    // GeoIP Fetch
-    if args.fetch_geo {
-        let mut geo_manager = match geoip::GeoIpManager::new() {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("pingx: Failed to initialize GeoIP: {}", e);
-                std::process::exit(1);
-            }
-        };
-
-        if let Err(e) = geo_manager.fetch_geo_databases().await {
-            eprintln!("pingx: GeoIP fetch failed: {}", e);
-            std::process::exit(1);
-        }
-        return;
-    }
-
-    // GeoIP Mode
     if args.geo {
-        let mut geo_manager = match geoip::GeoIpManager::new() {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("pingx: Failed to initialize GeoIP: {}", e);
+        let geo_manager = match geoip::GeoIpManager::new() {
+            Ok(manager) => manager,
+            Err(error) => {
+                eprintln!("pingx: Failed to initialize GeoIP: {error}");
                 std::process::exit(1);
             }
         };
-
-        if let Err(e) = geo_manager.ensure_databases_exist().await {
-            eprintln!("pingx: GeoIP setup failed: {}", e);
+        if let Err(error) = geo_manager.ensure_databases_exist() {
+            eprintln!("pingx: GeoIP setup failed: {error}");
             std::process::exit(1);
         }
-
         if tui_enabled {
             let lookup = tui::resolve_geoip_targets(geo_manager, tui::geo_targets(&args)).await;
             for error in lookup.errors {
@@ -190,7 +236,6 @@ async fn main() {
             }
             return;
         }
-
         let mut records = Vec::new();
         for target in &args.targets {
             match utils::resolve_host(target, utils::IpVersion::Any).await {
@@ -198,9 +243,8 @@ async fn main() {
                 Err(error) => eprintln!("pingx: Failed to resolve {target}: {error}"),
             }
         }
-
         if !records.is_empty() {
-            if output_mode == OutputMode::Json {
+            if output_mode == cli::OutputMode::Json {
                 if let Err(error) = write_geo_json(&records, &args.targets) {
                     eprintln!("pingx: {error:#}");
                     std::process::exit(1);
@@ -209,27 +253,23 @@ async fn main() {
                 geoip::print_geo_table(&records);
             }
         }
-
         return;
     }
-
     if tui_enabled {
         let via_helper = match helper::prepare_tui_ping(&args).await {
-            Ok(via_helper) => via_helper,
+            Ok(value) => value,
             Err(error) => {
                 eprintln!("pingx: {error:#}");
                 std::process::exit(1);
             }
         };
-        if !via_helper && let Err(e) = utils::check_and_acquire_privileges(&args).await {
-            eprintln!("pingx: {}", e);
+        if !via_helper && let Err(error) = utils::check_and_acquire_privileges(&args).await {
+            eprintln!("pingx: {error}");
             std::process::exit(1);
         }
-        let session = Session::new(args);
-        finish_tui(session.run_tui().await);
+        finish_tui(Session::new(args).run_tui().await);
         return;
     }
-
     match helper::run_if_needed(&args).await {
         Ok(Some(code)) => std::process::exit(code),
         Ok(None) => {}
@@ -238,14 +278,11 @@ async fn main() {
             std::process::exit(1);
         }
     }
-
-    if let Err(e) = utils::check_and_acquire_privileges(&args).await {
-        eprintln!("pingx: {}", e);
+    if let Err(error) = utils::check_and_acquire_privileges(&args).await {
+        eprintln!("pingx: {error}");
         std::process::exit(1);
     }
-
-    let session = Session::new(args);
-    if let Err(error) = session.run().await {
+    if let Err(error) = Session::new(args).run().await {
         eprintln!("pingx: {error}");
         std::process::exit(1);
     }
@@ -269,14 +306,6 @@ fn finish_tui(result: anyhow::Result<bool>) {
     }
 }
 
-fn select_theme(cli_theme: Option<ThemeName>, config_theme: ThemeName) -> ThemeName {
-    cli_theme.unwrap_or(config_theme)
-}
-
-fn select_output_mode(cli_output: Option<OutputMode>, config_output: OutputMode) -> OutputMode {
-    cli_output.unwrap_or(config_output)
-}
-
 fn write_geo_json(
     records: &[geoip::GeoRecord],
     targets: &[String],
@@ -292,6 +321,19 @@ fn write_geo_json(
     let path = session::automatic_json_path(session::JsonOutputKind::GeoIp, targets);
     session::write_json_file(&path, output.as_bytes())?;
     Ok(Some(path))
+}
+
+#[cfg(test)]
+fn select_theme(
+    cli_theme: Option<crate::cli::ThemeName>,
+    config_theme: crate::cli::ThemeName,
+) -> crate::cli::ThemeName {
+    cli_theme.unwrap_or(config_theme)
+}
+
+#[cfg(test)]
+fn select_output_mode(cli_output: Option<OutputMode>, config_output: OutputMode) -> OutputMode {
+    cli_output.unwrap_or(config_output)
 }
 
 fn resolve_output_mode(
@@ -317,6 +359,7 @@ fn resolve_output_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::ThemeName;
 
     fn context() -> OutputContext {
         OutputContext {

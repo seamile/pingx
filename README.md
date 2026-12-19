@@ -145,29 +145,29 @@ pingx 1.1.1.1 www.github.com
 
 ### Traceroute Mode
 
-Use `-R` to trace the route to one IPv4, IPv6, or domain target. `-s` sets the total IP packet size:
+Use `traceroute` to trace the route to one IPv4, IPv6, or domain target. The `-r` short command flag is equivalent to the `traceroute` subcommand. `-s` sets the total IP packet size:
 
-Traceroute requires exactly one target and cannot be combined with `-H`, `-g`, or `--fetch-geo`. The Ping-only options `-c`, `-i`, `-w`, `-t`, `-q`, `-S`, and `--header` are accepted but do not affect traceroute.
+Traceroute requires exactly one target. Its options are isolated from Ping options, and the `traceroute` command does not accept Ping-only flags such as `-c`, `-q`, or `--header`.
 
 ```shell
-pingx -R 1.1.1.1
-pingx -R 2400:3200::1
-pingx -R example.com
-pingx -R -4 --max-hops 24 example.com
-pingx -R example.com -s 64
-pingx -R -I en0 example.com
-pingx -R -U 1.1.1.1
-pingx -R 1.1.1.1:443
-pingx -R -T 1.1.1.1:443
-pingx -R -6 -T '[2001:db8::1]:443'
-pingx -R -U 1.1.1.1:33434
+pingx traceroute 1.1.1.1
+pingx traceroute 2400:3200::1
+pingx traceroute example.com
+pingx traceroute -4 --max-hops 24 example.com
+pingx traceroute example.com -s 64
+pingx traceroute -I en0 example.com
+pingx traceroute -U 1.1.1.1
+pingx traceroute 1.1.1.1:443
+pingx traceroute -T 1.1.1.1:443
+pingx traceroute -6 -T '[2001:db8::1]:443'
+pingx traceroute -U 1.1.1.1:33434
 ```
 
 Minimum total packet lengths: ICMP 28/48 bytes (IPv4/IPv6), UDP 32/52 bytes, TCP 40/60 bytes. TCP traceroute packet length is fixed at those values; passing a different `-s` value is an error.
 
-`pingx -R HOST` uses ICMP by default; `pingx -R HOST:PORT` uses TCP when no protocol flag is given. `-T` forces TCP and defaults to port 80; `-U` forces UDP and defaults to base port 33434. `-s` defaults to 40 bytes for IPv4 and 60 bytes for IPv6. `-4` and `-6` only restrict the resolved address family. Use `[IPv6]:PORT` for IPv6 ports. UDP probes use successive destination ports; TCP probes reserve a distinct local source port for each active probe. There is no separate port option.
+`pingx traceroute HOST` uses ICMP by default; `pingx traceroute HOST:PORT` uses TCP when no protocol flag is given. `-T` forces TCP and defaults to port 80; `-U` forces UDP and defaults to base port 33434. `-s` defaults to 40 bytes for IPv4 and 60 bytes for IPv6. `-4` and `-6` only restrict the resolved address family. Use `[IPv6]:PORT` for IPv6 ports. UDP probes use successive destination ports; TCP probes reserve a distinct local source port for each active probe. There is no separate port option.
 
-Unlike some system `traceroute` builds that default to UDP, PingX defaults `-R HOST` to ICMP. An explicit `-U` changes both `HOST` and `HOST:PORT` to UDP; with `-U HOST:PORT`, the port is the UDP destination port.
+Unlike some system `traceroute` builds that default to UDP, PingX defaults `traceroute HOST` to ICMP. An explicit `-U` changes both `HOST` and `HOST:PORT` to UDP; with `-U HOST:PORT`, the port is the UDP destination port.
 
 In text and JSON modes, each hop is probed three times. The probe stream runs concurrently across hops and stops sending higher TTLs after the target replies. Each displayed RTT is the average of matching replies, and a fully unanswered hop shows `*` in both the IP and RTT columns. Traceroute tables are ordered `Hop | IP | RTT | City | Region | Country`. A hop answered by multiple nodes gets one row per node, each with its own location. Private, loopback, link-local, and IPv6 unique-local addresses show `Internal node` in the City column and `-` in the Region and Country columns. Long values are truncated to keep the table aligned. The default probe packet is 40 bytes for IPv4 and 60 bytes for IPv6; `-s` overrides the total IP packet size for ICMP and UDP.
 
@@ -183,18 +183,18 @@ Each TCP probe sends one SYN and never retransmits it, so a single dropped packe
 
 Ping JSON has one target record containing an `addresses` array. Each address entry includes `ip`, `response_counts`, `local_failures`, `network_errors`, and the other per-address statistics. `response_counts` keeps open, closed, UDP reply, UDP Port Unreachable, ICMP, and HTTP outcomes separate instead of collapsing them into one final state. `mdev` is the population standard deviation of RTTs, matching common ping tools.
 
-`-S` or `--sort` selects the final statistics order with `default`, `loss`, `avg`, or `mdev`, for example `-S loss` or `--sort=avg`; the mode is required when the option is present, and omitting the option uses `default`. `default` keeps target input order. `loss` compares `loss`, then `avg`, then `mdev`. `avg` compares `avg`, then `loss`, then `mdev`. `mdev` compares `mdev`, then `avg`, then `loss`. All metrics sort ascending, and results that tie on all three metrics keep target input order. Addresses with no successful RTT are compared last for `avg` and `mdev`. JSON keeps one record per target and sorts its `addresses` array; multiple target records follow the rank of their best address. The option affects only Ping; traceroute and GeoIP accept it but ignore it.
+`-S` or `--sort` selects the final statistics order with `default`, `loss`, `avg`, or `mdev`, for example `-S loss` or `--sort=avg`; the mode is required when the option is present, and omitting the option uses `default`. `default` keeps target input order. `loss` compares `loss`, then `avg`, then `mdev`. `avg` compares `avg`, then `loss`, then `mdev`. `mdev` compares `mdev`, then `avg`, then `loss`. All metrics sort ascending, and results that tie on all three metrics keep target input order. Addresses with no successful RTT are compared last for `avg` and `mdev`. JSON keeps one record per target and sorts its `addresses` array; multiple target records follow the rank of their best address. The option is available on the default Ping command.
 
 ### GeoIP Lookup
 
-Retrieve geographical information for IP addresses. The first run will guide you through downloading the IP2Location database.
+Retrieve geographical information using the local IP2Location databases. Run the explicit download command before the first lookup. A lookup with missing databases reports how to download them.
 
 ```shell
 # Lookup physical location
 pingx -g 1.1.1.1 8.8.8.8
 
 # Manually fetch/update database
-pingx --fetch-geo
+pingx geo fetch
 ```
 
 In an interactive terminal, GeoIP opens a map with the located targets on the right. Each successfully located IP is one target. Multiple targets start in the all view with yellow markers, showing the whole world unless every located target is in the same country, in which case that country is shown. Use the arrow keys or click a target or map marker to select one, which switches to its country or regional view with a blinking red triangle and ripple. Other targets in the same country or region stay on the map as yellow markers. Press `a` to toggle between the all and selected-target views when there is more than one target. With one target selected, press `r` to trace its resolved IP. Missing coordinates remain in the target list and use the world map when selected. The selected target's city, region, and country appear in the map's top-right corner.
@@ -214,14 +214,95 @@ pingx 1.1.1.1 8.8.8.8 -c 5 -o json
 pingx -g 8.8.8.8 -o json
 
 # JSON for a successful traceroute
-pingx -R example.com -o json
+pingx traceroute example.com -o json
 ```
 
 `-o json` writes `PingX-P-{target}.json` for Ping, `PingX-R-{target}.json` for traceroute, and `PingX-G-{target}.json` for GeoIP in the current directory. For an HTTP(S) URL target, `{target}` is only the URL host, without port, path, query, fragment, or IPv6 brackets. Ping and GeoIP add `+N` after the first target when there are additional unique targets. Characters outside ASCII letters, digits, `.`, `-`, and `_` are replaced with `_`. Existing files with the same name are replaced. JSON mode does not print normal startup, probe, or summary output to stdout; errors still go to stderr.
 
 Traceroute JSON contains `target_name`, the resolved IP in `target`, `max_hops`, total IP packet `size`, and `rows`. Each row contains `ttl` and `nodes`; each node contains `ip`, the average `rtt_ns`, and an optional ICMP error code. If the target is not reached, PingX prints the error and does not create or replace the output file.
 
-### Common Options
+### Subcommands and configuration
+
+PingX uses the root command for Ping. Traceroute and GeoIP are explicit subcommands and also accept their short command flags.
+
+```shell
+pingx example.com
+pingx traceroute example.com
+pingx -r example.com
+pingx geo 1.1.1.1
+pingx -g 1.1.1.1
+pingx geo fetch
+```
+
+Use each command's `-h` for its own options. Subcommand options belong after the subcommand. Use `pingx -- geo` to Ping a host named `geo`.
+
+Configuration is stored in `~/.config/pingx/config.toml`. Values are resolved in the order program defaults, configuration file, and explicitly supplied command-line options. The file uses top-level theme, output, and background values with [ping], [traceroute], and [geo] sections. Use the configuration subcommand to edit it without starting a probe.
+
+    pingx config set output text
+    pingx config set ping.interval 0.5
+    pingx config set ping.header '["User-Agent: pingx"]'
+    pingx config set traceroute.max_hops 48
+    pingx config set geo.token TOKEN
+    pingx config ls
+    pingx config get ping.interval
+    pingx config del ping.interval
+
+`config ls` displays the complete path, effective values, and whether each value comes from the file or a program default. `config get KEY` displays one value. GeoIP tokens and sensitive HTTP header values are redacted. Generated configuration files include comments describing every supported option.
+
+The first `config set` creates the file with a documented template. Queries and `config ls/get` do not create a missing file. When an older file contains top-level `token`, `ipv4_db`, or `ipv6_db`, the first read moves recognized values into `[geo]`, drops the obsolete `tui` field, and atomically rewrites the documented template. Values already in `[geo]` take precedence. Unrecognized, conflicting, or invalid legacy fields are ignored so they do not block PingX. Each edit regenerates the template and replaces custom comments. Unset optional values remain commented examples. Quiet, address-family, and protocol flags are supplied on the CLI. GeoIP tokens and database paths belong under `[geo]` in 3.0.
+
+```toml
+# TUI color theme.
+# theme = "default"
+
+# Output mode: "tui", "text", or "json".
+# output = "tui"
+
+# Enable the selected TUI theme's background colors.
+# background = true
+
+[ping]
+# Probes sent to each resolved address.
+# count = 4
+# Seconds between probes.
+# interval = 1.0
+# Stop after this many seconds.
+# deadline = 30.0
+# IP Time to Live.
+# ttl = 64
+# Prefix each probe result with its print time.
+# timestamp = false
+# Timestamp format: "unix" or "iso".
+# timestamp_format = "unix"
+# Final result sort order: "default", "loss", "avg", or "mdev".
+# sort = "default"
+# HTTP headers. Add one string per header.
+# header = []
+# ICMP and UDP payload size in bytes.
+# size = 56
+# Seconds to wait for each response.
+# timeout = 1.0
+
+[traceroute]
+# Maximum number of hops.
+# max_hops = 32
+# Total IP packet size in bytes. The default depends on address family and protocol.
+# TCP traceroute has fixed packet-size requirements.
+# size = 40
+# Seconds to wait for each response.
+# timeout = 1.0
+
+[geo]
+# IP2Location download token.
+# token = ""
+# IPv4 database filename.
+# ipv4_db = ""
+# IPv6 database filename.
+# ipv6_db = ""
+```
+
+### Common options
+
 
 - `-o` / `--output` selects `tui`, `text`, or `json`, in that order of documented behavior. The default is `tui`. Set `output = "text"` or another mode in `~/.config/pingx/config.toml` to change the default. A command-line `-o` overrides the configuration file. `text` is the original non-TUI output.
 - `--theme <NAME>` selects the TUI palette and overrides `theme = "NAME"` in `~/.config/pingx/config.toml`. Both default to `default`. Supported themes are `default`, `ayu-dark`, `ayu-light`, `ayu-mirage`, `bluloco-dark`, `bluloco-light`, `catppuccin-latte`, `catppuccin-frappe`, `catppuccin-macchiato`, `catppuccin-mocha`, `cobalt2`, `dayfox`, `gruvbox-dark`, `gruvbox-light`, `kanagawa-lotus`, `kanagawa-wave`, `nightfox`, `nord`, `oxocarbon-dark`, `oxocarbon-light`, `poimandres`, `solarized-dark`, `solarized-light`, `sonokai`, `synthwave-84`, `tango`, `tokyo-night-light`, and `tokyo-night-dark`. Presets use colors from their official palettes. Panels and the full terminal share the preset background. Themes do not affect text or JSON output.
@@ -230,10 +311,10 @@ Traceroute JSON contains `target_name`, the resolved IP in `target`, `max_hops`,
 - When one Ping address is selected, the chart's top-right corner shows its city, region, and country from the local GeoIP database. Missing fields appear as `-`, and no usable database record appears as `unknown location`.
 - Traceroute continuously probes each hop once per second until you exit. The four panels below the map show `Packets`, `Rtt`, `Stat`, and `Wave` for the selected hop, using the same layout and metrics as the selected Ping view. Statistics are accumulated by TTL, so multiple responding nodes on the same hop share them.
 - The traceroute map uses embedded Natural Earth 1:50m boundaries and redraws the route when a missing hop responds or its most recent geolocated responder changes. The map follows settled hops in TTL order across the date line and shows the whole country for domestic routes. As locations arrive, the line extends from the last connected hop after earlier probes have replied or timed out. Each new stretch takes 0.5 to 1 second depending on its geographic length. Internal addresses stay in the hop table. All located IPs are marked, with the most recently responding geolocated IP at each hop forming the path and the confirmed target preferred in the final hop. Green `●` marks the start, yellow `●` intermediate nodes, and red `▲` the confirmed destination. A new moving dash starts every 0.6 seconds and travels from the start to the destination. The selected hop blinks twice per second and emits same-colored ripple rings on the map. A reachable direct-probe destination after the hop limit appears as `?` in the table. When a hop has multiple responding nodes, each node gets its own row; only the first row shows the hop number, while subsequent rows leave the Hop column blank and keep IP addresses left-aligned.
-- All views use the selected theme, rounded borders, bold panel titles, and a full-terminal layout. Headers and footers remain three rows tall. Right-side Targets and Hops panels occupy 27% of the width. Layout and map scaling use the terminal’s pixel dimensions when available and assume a 1:2 cell aspect ratio otherwise. When the display area is taller than it is wide, Ping and GeoIP place Targets below the plot or map in two lists split by total count, with the first half on the left and the second half on the right. Traceroute splits its hop groups into two lists before rendering IP rows, so all nodes of a hop stay on the same side. When the count is odd, the left list receives the extra item. Each list keeps its own scroll position. Moving selection past the bottom of the left list selects the top of the right list while leaving the left list at the bottom. The lists show one to six visible rows. Statistics appear beneath the list in two columns. Map views keep all target and route markers visible while fitting the available area. Use the arrow keys, a click, or the mouse wheel over the Targets or Hops panel to select and navigate rows. In traceroute, clicking a map node selects the earliest matching Hops row when several nodes share a location. Selected target and hop rows use reverse video. Press `q` to close. Esc only closes an open dialog. The macOS helper protocol is version 17; reinstall the helper with `pingx helper install` when upgrading from an older protocol.
+- All views use the selected theme, rounded borders, bold panel titles, and a full-terminal layout. Headers and footers remain three rows tall. Right-side Targets and Hops panels occupy 27% of the width. Layout and map scaling use the terminal’s pixel dimensions when available and assume a 1:2 cell aspect ratio otherwise. When the display area is taller than it is wide, Ping and GeoIP place Targets below the plot or map in two lists split by total count, with the first half on the left and the second half on the right. Traceroute splits its hop groups into two lists before rendering IP rows, so all nodes of a hop stay on the same side. When the count is odd, the left list receives the extra item. Each list keeps its own scroll position. Moving selection past the bottom of the left list selects the top of the right list while leaving the left list at the bottom. The lists show one to six visible rows. Statistics appear beneath the list in two columns. Map views keep all target and route markers visible while fitting the available area. Use the arrow keys, a click, or the mouse wheel over the Targets or Hops panel to select and navigate rows. In traceroute, clicking a map node selects the earliest matching Hops row when several nodes share a location. Selected target and hop rows use reverse video. Press `q` to close. Esc only closes an open dialog. The macOS helper protocol is version 18; reinstall the helper with `pingx helper install` when upgrading from an older protocol.
 - TUI errors appear in a top-right notification bar that dismisses automatically after five seconds.
 - The GeoIP map starts with all targets in the all view when there are several results, showing the world unless every located target shares one country. Arrow-key or mouse selection switches to the chosen target's country or regional map with a red triangle, and targets in the same country or region stay visible as yellow markers. Press `a` to toggle the all and selected-target views. A single target starts in its local view and does not show `a`. Missing coordinates stay in the target list and fall back to the world map.
-- Switch modes with `p` (Ping), `r` (Traceroute), and `g` (GeoIP). `r` is available only when Ping or GeoIP has one target selected. Switching aborts the current session, discards its statistics, and starts a fresh session in the destination mode. Each destination receives the original target list in command-line order; HTTP URLs contribute their host name. The `all`/selected view is restored by target and resolved IP rather than by row, and a changed IP falls back to the first result for the same target. Returning to Ping from Traceroute resets sorting to `default`. When GeoIP is the starting mode, switching to Ping uses ICMP; after Ping-to-GeoIP-to-Ping, the original Ping protocol is kept. Switching to GeoIP requires the local database (`pingx --fetch-geo`) and reports an error without leaving the current mode when it is unavailable.
+- Switch modes with `p` (Ping), `r` (Traceroute), and `g` (GeoIP). `r` is available only when Ping or GeoIP has one target selected. Switching aborts the current session, discards its statistics, and starts a fresh session in the destination mode. Each destination receives the original target list in command-line order; HTTP URLs contribute their host name. The `all`/selected view is restored by target and resolved IP rather than by row, and a changed IP falls back to the first result for the same target. Returning to Ping from Traceroute resets sorting to `default`. When GeoIP is the starting mode, switching to Ping uses ICMP; after Ping-to-GeoIP-to-Ping, the original Ping protocol is kept. Each destination mode uses its own configuration section when Ping, Traceroute, or GeoIP is selected. Traceroute packet size, timeout, and hop limit explicitly supplied at launch are kept when returning to Traceroute from another mode. Switching to GeoIP requires the local database (`pingx geo fetch`) and reports an error without leaving the current mode when it is unavailable.
 - TUI automatically falls back to text for non-interactive terminals and quiet Ping.
 
 - `-c <COUNT>`: Stop after sending count packets to each resolved ICMP/TCP/UDP address.
@@ -241,25 +322,25 @@ Traceroute JSON contains `target_name`, the resolved IP in `target`, `max_hops`,
 - `-w <DEADLINE>`: Stop running after deadline seconds.
 - `-W <TIMEOUT>`: Time to wait for a response, in seconds (default 1.0s).
 - `-t <TTL>`: Set the IP Time to Live (default 64).
-- `-s <SIZE>`: ICMP/UDP Ping payload size (default 56; ignored by TCP/HTTP Ping); in traceroute, total IP packet size (default 40/60 for IPv4/IPv6).
-- `--max-hops <N>`: Traceroute hop limit (default 32; `-R` only).
+- `-s <SIZE>`: ICMP/UDP Ping payload size (default 56; ignored by TCP/HTTP Ping).
 - `-T` / `--tcp`: Use half-open TCP SYN probing (default port 80).
 - `-U` / `--udp`: Use UDP (default port 33434).
 - `HOST:PORT`: TCP target port, or UDP port when `-U` is set; use `[IPv6]:PORT` for IPv6.
 - `-I <IFACE>`: Bind DNS, probes, HTTP, and GeoIP downloads to a Unix network interface (e.g., `en0`, `eth0`, `utun1`); unavailable on Windows.
 - `-q`: Suppress per-probe output but keep the startup header and final statistics.
 - `-S` / `--sort <MODE>`: Sort final Ping results with `default`, `loss`, `avg`, or `mdev` precedence. The mode is required when the option is present, omitting the option uses `default`, and `s` cycles the TUI order.
-- `-D`: Prefix each Ping probe result with its print time, like Linux `ping -D`.
-- `--ts-fmt <FORMAT>`: Timestamp format used with `-D`: `unix` (default) or `iso`.
+- `-D` / `--timestamp`: Prefix each Ping probe result with its print time, like Linux `ping -D`.
+- `--no-timestamp`: Disable timestamps for this invocation.
+- `--timestamp-format <FORMAT>` (`--ts-fmt` is an alias): Use `unix` (default) or `iso`.
 - `-o <MODE>` / `--output <MODE>`: Select `tui`, `text`, or `json`; JSON writes the automatically named result file described above.
 
-`-D` prints `[seconds.microseconds]` by default. `-D --ts-fmt iso` prints UTC RFC 3339 `YYYY-MM-DDTHH:MM:SS.ffffffZ` with six fractional digits. The timestamp is captured when the result line or JSON summary record is prepared for output. Each Ping JSON target record includes a microsecond-precision numeric `timestamp` with `unix` or a UTC RFC 3339 string with `iso`; the field is absent without `-D`. RTT and interval timing are unchanged.
+`-D` prints `[seconds.microseconds]` by default. `-D --ts-fmt iso` prints UTC RFC 3339 `YYYY-MM-DDTHH:MM:SS.ffffffZ` with six fractional digits. The timestamp is captured when the result line or JSON summary record is prepared for output. Each Ping JSON target record includes a microsecond-precision numeric `timestamp` with `unix` or a UTC RFC 3339 string with `iso`; the field is absent when timestamps are disabled. Set `ping.timestamp = true` to enable them by default and use `--no-timestamp` to disable them for one invocation. RTT and interval timing are unchanged.
 
 ### Exit Status
 
 - `0`: PingX ran to completion, including leaving the TUI with `q`. Timeouts, full packet loss, closed ports, and HTTP 4xx/5xx responses all end with `0`, so use the statistics or JSON fields to judge the target. GeoIP lookup prints resolve errors and still exits `0`.
 - `1`: the run could not start or finish, such as missing privileges, a helper or WinDivert failure, an unusable `-I` interface, a lone target whose name cannot be resolved, a probe session error, a JSON file that cannot be written, GeoIP database setup failure, or a traceroute that did not reach the target. When several targets are given, an unusable one prints an error and is skipped.
-- `2`: the command line is invalid. Unknown, conflicting, or unparsable options are rejected by the parser, and `-R` requires exactly one target.
+- `2`: the command line is invalid. Unknown, conflicting, or unparsable options are rejected by the parser, and `traceroute` requires exactly one target.
 
 ---
 
@@ -411,27 +492,27 @@ pingx 1.1.1.1 www.github.com
 
 ### 路由追踪模式
 
-使用 `-R` 追踪一个 IPv4、IPv6 或域名目标；通过 `-s` 设置 IP 报文总长度：
+使用 `traceroute` 追踪一个 IPv4、IPv6 或域名目标；`-r` 是 `traceroute` 子命令的短命令形式；通过 `-s` 设置 IP 报文总长度：
 
-路由追踪只接受一个目标，不能与 `-H`、`-g` 或 `--fetch-geo` 组合。Ping 专用参数 `-c`、`-i`、`-w`、`-t`、`-q` 和 `--header` 可以传入，但对路由追踪没有效果。
+路由追踪只接受一个目标。路由追踪参数与 Ping 参数分开，`traceroute` 不接受 `-c`、`-q`、`--header` 等 Ping 专用参数。
 
 ```shell
-pingx -R 1.1.1.1
-pingx -R 2400:3200::1
-pingx -R example.com
-pingx -R -4 --max-hops 24 example.com
-pingx -R example.com -s 64
-pingx -R -I en0 example.com
-pingx -R -U 1.1.1.1
-pingx -R 1.1.1.1:443
-pingx -R -T 1.1.1.1:443
-pingx -R -6 -T '[2001:db8::1]:443'
-pingx -R -U 1.1.1.1:33434
+pingx traceroute 1.1.1.1
+pingx traceroute 2400:3200::1
+pingx traceroute example.com
+pingx traceroute -4 --max-hops 24 example.com
+pingx traceroute example.com -s 64
+pingx traceroute -I en0 example.com
+pingx traceroute -U 1.1.1.1
+pingx traceroute 1.1.1.1:443
+pingx traceroute -T 1.1.1.1:443
+pingx traceroute -6 -T '[2001:db8::1]:443'
+pingx traceroute -U 1.1.1.1:33434
 ```
 
-`pingx -R HOST` 默认使用 ICMP；未指定协议参数时，`pingx -R HOST:PORT` 使用 TCP。`-T` 强制 TCP 且省略端口时默认 80，`-U` 强制 UDP 且省略端口时默认基础端口 33434。`-s` 设置路由追踪的 IP 报文总长度，IPv4/IPv6 默认分别为 40/60 字节。`-4` 和 `-6` 只限制地址族。IPv6 带端口使用 `[IPv6]:PORT`。UDP 使用递增的目的端口，TCP 会为每个活动探测预留一个独立的本地源端口。不提供独立端口参数。
+`pingx traceroute HOST` 默认使用 ICMP；未指定协议参数时，`pingx traceroute HOST:PORT` 使用 TCP。`-T` 强制 TCP 且省略端口时默认 80，`-U` 强制 UDP 且省略端口时默认基础端口 33434。`-s` 设置路由追踪的 IP 报文总长度，IPv4/IPv6 默认分别为 40/60 字节。`-4` 和 `-6` 只限制地址族。IPv6 带端口使用 `[IPv6]:PORT`。UDP 使用递增的目的端口，TCP 会为每个活动探测预留一个独立的本地源端口。不提供独立端口参数。
 
-部分系统的 `traceroute` 默认使用 UDP，而 PingX 的 `-R HOST` 默认使用 ICMP。显式指定 `-U` 后，`HOST` 和 `HOST:PORT` 都改用 UDP；`-U HOST:PORT` 中的端口即 UDP 目标端口。
+部分系统的 `traceroute` 默认使用 UDP，而 PingX 的 `traceroute HOST` 默认使用 ICMP。显式指定 `-U` 后，`HOST` 和 `HOST:PORT` 都改用 UDP；`-U HOST:PORT` 中的端口即 UDP 目标端口。
 
 文本和 JSON 模式下，每一跳发送三次探测。不同 TTL 使用流水线并发发送，收到目标回复后不再发送更高 TTL。每个显示值是对应响应的平均 RTT；整跳无响应时在 IP 和 RTT 列显示 `*`。路由追踪表格按 `Hop | IP | RTT | City | Region | Country` 排列。同一跳若收到多个节点的回复，每个节点单独一行，并分别显示位置。私有地址、回环地址、链路本地地址和 IPv6 唯一本地地址在 City 列显示 `Internal node`，Region 和 Country 列显示 `-`。过长内容会截断以保持表格对齐。默认探测包为 40 字节 IPv4 或 60 字节 IPv6；`-s`可覆盖 ICMP/UDP 的 IP 报文总长度。最小总长度：ICMP 为 28/48 字节（IPv4/IPv6），UDP 为 32/52 字节，TCP 为 40/60 字节。TCP 路由追踪包长固定，显式传入其他值会报错。
 
@@ -449,14 +530,14 @@ Ping 的 JSON 为每个输入目标生成一条记录，解析地址统计放在
 
 ### GeoIP 位置查询
 
-获取 IP 地址的物理地理位置信息。第一次运行会引导你下载 IP2Location 数据库。
+使用本地 IP2Location 数据库查询地理位置信息。首次查询前执行下载命令，数据库缺失时查询会提示如何下载。
 
 ```shell
 # 查询物理位置
 pingx -g 1.1.1.1 8.8.8.8
 
 # 手动更新/下载数据库
-pingx --fetch-geo
+pingx geo fetch
 ```
 
 在交互式终端中，GeoIP 会打开地图和右侧目标列表。每个成功定位的 IP 都是一个目标。多个目标默认在 all 视图中用黄色圆点标记，显示全球；若所有可定位目标同属一个国家，则直接显示该国家。使用方向键，或直接点击目标、地图标记，可选中一个目标，并切换到其国家或地区视图，同时显示闪烁的红色三角和波纹，同一国家或地区的其他目标仍以黄色圆点显示。存在多个目标时，按 `a` 可在 all 视图与当前目标视图之间切换。选中单个目标时，按 `r` 可追踪其解析后的 IP。缺少坐标的结果会保留在目标列表中，选中时使用全球地图。选中目标的地图右上角显示 `城市, 地区, 国家`。
@@ -476,24 +557,104 @@ pingx 1.1.1.1 8.8.8.8 -c 5 -o json
 pingx -g 8.8.8.8 -o json
 
 # 成功完成路由追踪后输出 JSON
-pingx -R example.com -o json
+pingx traceroute example.com -o json
 ```
 
 `-o json` 会在当前目录写入 `PingX-P-{target}.json`（Ping）、`PingX-R-{target}.json`（路由追踪）或 `PingX-G-{target}.json`（GeoIP）。目标是 HTTP(S) URL 时，`{target}` 只取 URL 的 host，不含端口、路径、查询、片段和 IPv6 方括号。Ping 和 GeoIP 有多个去重目标时，会在首个目标后追加 `+N`。除 ASCII 字母、数字、`.`、`-` 和 `_` 以外的字符会替换为 `_`。同名文件会被覆盖。JSON 模式不向标准输出打印普通启动、探测或统计信息，错误仍写入标准错误。
 
 路由追踪 JSON 包含 `target_name`、解析后的目标 IP `target`、`max_hops`、IP 报文总长度 `size` 和 `rows`。每个 `row` 包含 `ttl` 和 `nodes`；每个 `node` 包含 `ip`、平均 `rtt_ns` 和可选的 ICMP 错误码。未到达目标时仅输出错误，不会创建或覆盖结果文件。
 
+### 子命令与配置
+
+`pingx TARGET...` 默认执行 Ping。其他功能通过正式子命令进入，`traceroute` 和 `geo` 分别支持 `-r`、`-g` 调用形式。
+
+```shell
+pingx traceroute example.com
+pingx -r example.com
+pingx geo 1.1.1.1
+pingx -g 1.1.1.1
+pingx geo fetch
+pingx config set output text
+pingx config set ping.interval 0.5
+pingx config set ping.header '["User-Agent: pingx"]'
+pingx config set traceroute.max_hops 48
+pingx config set geo.token TOKEN
+pingx config ls
+pingx config get ping.timeout
+pingx config del ping.timeout
+```
+
+配置文件为 `~/.config/pingx/config.toml`。显式命令行参数覆盖配置文件，未配置的字段使用程序默认值。顶层配置影响所有模式，`[ping]`、`[traceroute]`、`[geo]` 分别管理对应功能。`quiet`、地址族和协议通过命令行指定。3.0 的 GeoIP token 和数据库路径放入 `[geo]`。
+
+`config ls` 显示完整配置路径、所有字段的有效值和来源，`config get KEY` 显示一个字段的有效值和来源。token 与敏感 HTTP header 值脱敏显示。`config del` 删除显式值，使该项恢复默认值。
+
+首次 `config set` 创建带完整注释的文件。普通查询和 `config ls/get` 不会在文件缺失时创建配置。如果旧文件在顶层包含 `token`、`ipv4_db` 或 `ipv6_db`，首次读取会把能识别的值迁移到 `[geo]`，丢弃已无作用的 `tui` 字段，并原子写回带完整注释的新模板。`[geo]` 中已有的值优先。无法识别、冲突或无效的旧字段会直接忽略，不会阻塞 PingX。每次修改都重新生成模板，自定义注释会被替换。可选值未设置时保留为注释示例。下面是生成的默认模板。
+
+```toml
+# TUI color theme.
+# theme = "default"
+
+# Output mode: "tui", "text", or "json".
+# output = "tui"
+
+# Enable the selected TUI theme's background colors.
+# background = true
+
+[ping]
+# Probes sent to each resolved address.
+# count = 4
+# Seconds between probes.
+# interval = 1.0
+# Stop after this many seconds.
+# deadline = 30.0
+# IP Time to Live.
+# ttl = 64
+# Prefix each probe result with its print time.
+# timestamp = false
+# Timestamp format: "unix" or "iso".
+# timestamp_format = "unix"
+# Final result sort order: "default", "loss", "avg", or "mdev".
+# sort = "default"
+# HTTP headers. Add one string per header.
+# header = []
+# ICMP and UDP payload size in bytes.
+# size = 56
+# Seconds to wait for each response.
+# timeout = 1.0
+
+[traceroute]
+# Maximum number of hops.
+# max_hops = 32
+# Total IP packet size in bytes. The default depends on address family and protocol.
+# TCP traceroute has fixed packet-size requirements.
+# size = 40
+# Seconds to wait for each response.
+# timeout = 1.0
+
+[geo]
+# IP2Location download token.
+# token = ""
+# IPv4 database filename.
+# ipv4_db = ""
+# IPv6 database filename.
+# ipv6_db = ""
+```
+
+各命令的参数写在对应命令之后，例如 `pingx traceroute -o text example.com`。通过 `pingx traceroute -h`、`pingx geo -h`、`pingx config -h` 查看各自帮助。Ping 名为 `geo` 或 `traceroute` 的主机时，使用 `pingx -- geo` 或 `pingx -- traceroute`。
+
 ### 常用参数
+
+下面列出根命令的 Ping 参数。
 
 - `-o` / `--output` 选择 `tui`、`text` 或 `json`，默认 `tui`。可在 `~/.config/pingx/config.toml` 设置 `output = "text"` 或其他模式来修改默认值。命令行 `-o` 优先于配置文件。`text` 对应原来的非 TUI 输出。
 - Ping 界面按地址显示随绘图区宽度调整的历史窗口和平滑延迟曲线。标准 120×30 布局显示 30 个包，绘图区越宽，显示的历史越多，最多保留 1,024 个样本。横轴使用探测序号，绘图区用满可用高度，线性延迟轴自动调整范围以容纳窗口内的所有回包。TUI 会忽略 `-c` 和 `-w`，探测持续到主动退出。参与探测的地址多于一个时，默认显示全部曲线，并展示 `Packets`（`send/recv`）和 `Rtt`（`max/min`）面板；方向键可查看单个地址，此时增加 `Stat`（`avg/loss`）和 `Wave`（`jitter/mdev`）面板，按 `a` 切换全部曲线。按 `s` 会在 `default`、`loss`、`avg`、`mdev` 之间循环，初始顺序来自 `--sort`。各指标模式的优先级与 CLI 一致，显示顺序每秒刷新一次。Targets 标题会显示当前排序方式。选中单个地址时，按 `r` 可追踪该地址。只有一个探测地址时直接显示该目标视图，不响应 `a`，底部也不显示 `s`。四个面板通常显示在一行，在高窄屏或可用宽度不足时采用两列、两行布局。每个面板内的名称和数值分别按左右边界对齐。间隔参数显示在标题中，持续时间靠右显示。窗口外迟到的回包仍计入统计，域名会始终在括号中显示解析后的 IP，即使只有一个地址。
 - Ping 选中单个地址时，波形图右上角显示本地 GeoIP 数据库中的 `城市, 地区, 国家`。缺失字段显示为 `-`，没有可用数据库记录时显示 `unknown location`。
 - 路由追踪界面持续探测，默认每秒轮询一次。探测范围以已确认的目标跳数为上限，连续三次未确认到达时重新探到 `--max-hops`。地图下方的 `Packets`、`Rtt`、`Stat` 和 `Wave` 面板显示所选跳的统计，布局和指标与 Ping 选中单个地址时一致。统计按 TTL 累计，同一跳的多个响应节点共享这些统计。
 - traceroute 地图使用内置 Natural Earth 1:50m 国界数据。缺失跳收到回复，或某跳最近回复的可定位节点发生变化时，地图会重画路径。同国路线展示该国全貌，跨国路线按已结算 TTL 顺序连续取景。前序探测收到回复或超时后，连线再从上一段末尾延伸。每批新增路径按累计地理距离用 0.5 至 1 秒画完。内部地址保留在节点表中。全部可定位 IP 都标点，每跳用最近回复的可定位 IP 连线，最后一跳优先使用已确认的目标 IP。绿色 `●` 表示起点、黄色 `●` 表示中间节点、红色 `▲` 表示确认终点，每 0.6 秒会从起点产生一条新的移动短划线，并沿路线流向终点，选中的节点会以每秒两次的频率闪烁，并显示同色扩散波纹。超出跳数上限后的直连探测若收到目标响应，节点表以 `?` 展示终点。同一跳有多个响应节点时，每个节点单独占一行，跳数只在首行显示，后续行的 Hop 列留空，IP 地址列保持左对齐。
-- 三种界面均使用英文、所选主题配色、圆角框线、加粗面板标题和铺满终端的布局。Header 和 Footer 保持 3 行，右侧 Targets 和 Hops 面板占 27% 宽度。布局和地图缩放优先使用终端的像素尺寸，无法获取时按字符宽高比 1:2 估算。当显示区域的实际高度大于宽度时，Ping 和 GeoIP 将 Targets 按目标总数均分为左右两份，第一份在左、第二份在右。Traceroute 按总跳数将跳分组均分为左右两份，再显示各跳的 IP，同一跳的所有节点保持在同侧。数量为奇数时，左列多一项。左右列表各自保留滚动位置。选中左列最后一项后继续向下会跳到右列第一项，左列保持在底部位置。列表内部显示 1 至 6 行。统计面板在列表下方分两列显示。主题可通过 `--theme` 参数或配置文件中的 `theme = "NAME"` 设置，CLI 参数优先，默认值为 `default`。支持 `default`、`ayu-dark`、`ayu-light`、`ayu-mirage`、`bluloco-dark`、`bluloco-light`、`catppuccin-latte`、`catppuccin-frappe`、`catppuccin-macchiato`、`catppuccin-mocha`、`cobalt2`、`dayfox`、`gruvbox-dark`、`gruvbox-light`、`kanagawa-lotus`、`kanagawa-wave`、`nightfox`、`nord`、`oxocarbon-dark`、`oxocarbon-light`、`poimandres`、`solarized-dark`、`solarized-light`、`sonokai`、`synthwave-84`、`tango`、`tokyo-night-light` 和 `tokyo-night-dark`，仅影响 TUI。TUI 中按 `t` 打开主题菜单，可用上下方向键、鼠标滚轮或鼠标点击实时预览；按 `b` 开关背景色，关闭后采用终端自身背景；按 Enter 保存主题与背景设置，按 Esc 恢复原设置并关闭。地图保持地理比例，并优先确保目标标记和路由节点可见。可使用方向键、单击或鼠标悬停在 Targets/Hops 面板上滚动来选择节点。traceroute 地图中若多个节点共享同一位置，点击该位置会选中 Hops 列表中最靠前的节点。选中的 target、hop 和主题菜单项使用反色显示。按 `q` 关闭，Esc 仅用于关闭当前对话框。macOS helper 协议升级至 17，从旧协议升级后需执行 `pingx helper install` 重新安装。
+- 三种界面均使用英文、所选主题配色、圆角框线、加粗面板标题和铺满终端的布局。Header 和 Footer 保持 3 行，右侧 Targets 和 Hops 面板占 27% 宽度。布局和地图缩放优先使用终端的像素尺寸，无法获取时按字符宽高比 1:2 估算。当显示区域的实际高度大于宽度时，Ping 和 GeoIP 将 Targets 按目标总数均分为左右两份，第一份在左、第二份在右。Traceroute 按总跳数将跳分组均分为左右两份，再显示各跳的 IP，同一跳的所有节点保持在同侧。数量为奇数时，左列多一项。左右列表各自保留滚动位置。选中左列最后一项后继续向下会跳到右列第一项，左列保持在底部位置。列表内部显示 1 至 6 行。统计面板在列表下方分两列显示。主题可通过 `--theme` 参数或配置文件中的 `theme = "NAME"` 设置，CLI 参数优先，默认值为 `default`。支持 `default`、`ayu-dark`、`ayu-light`、`ayu-mirage`、`bluloco-dark`、`bluloco-light`、`catppuccin-latte`、`catppuccin-frappe`、`catppuccin-macchiato`、`catppuccin-mocha`、`cobalt2`、`dayfox`、`gruvbox-dark`、`gruvbox-light`、`kanagawa-lotus`、`kanagawa-wave`、`nightfox`、`nord`、`oxocarbon-dark`、`oxocarbon-light`、`poimandres`、`solarized-dark`、`solarized-light`、`sonokai`、`synthwave-84`、`tango`、`tokyo-night-light` 和 `tokyo-night-dark`，仅影响 TUI。TUI 中按 `t` 打开主题菜单，可用上下方向键、鼠标滚轮或鼠标点击实时预览；按 `b` 开关背景色，关闭后采用终端自身背景；按 Enter 保存主题与背景设置，按 Esc 恢复原设置并关闭。地图保持地理比例，并优先确保目标标记和路由节点可见。可使用方向键、单击或鼠标悬停在 Targets/Hops 面板上滚动来选择节点。traceroute 地图中若多个节点共享同一位置，点击该位置会选中 Hops 列表中最靠前的节点。选中的 target、hop 和主题菜单项使用反色显示。按 `q` 关闭，Esc 仅用于关闭当前对话框。macOS helper 协议版本为 18，从旧协议升级后需执行 `pingx helper install` 重新安装。
 - TUI 错误会在右上角通知条中显示，并在五秒后自动消失。
 - GeoIP 有多个结果时默认显示 all 视图，全球范围显示；若所有可定位目标同属一个国家，则直接显示该国家。方向键或鼠标可切换到所选目标的国家或地区地图，并显示红色三角，同一国家或地区的其他目标以黄色圆点显示。按 `a` 切换 all 视图和所选目标视图；只有一个目标时直接显示局部视图，不显示 `a`。缺少坐标的结果仍保留在列表中，选中时回退到全球地图。
-- 使用 `p`（Ping）、`r`（路由追踪）、`g`（GeoIP）切换模式。Ping 和 GeoIP 只有在选中单个目标时才提供 `r`。切换会中止当前会话、丢弃其统计结果，并在目标模式中启动全新会话。目标模式接收按命令行原始顺序排列的完整 targets；HTTP URL 只传入域名。`all`/选中状态按目标和解析 IP 恢复，而不是按行号恢复；IP 变化时回退到同一 target 的首个结果。从路由追踪返回 Ping 时排序恢复 `default`。以 GeoIP 为起始模式时，切到 Ping 使用 ICMP；Ping 经 GeoIP 再回 Ping 保留原 Ping 协议。切换到 GeoIP 需要本地数据库（`pingx --fetch-geo`），缺失时只提示错误并留在当前模式。
+- 使用 `p`（Ping）、`r`（路由追踪）、`g`（GeoIP）切换模式。Ping 和 GeoIP 只有在选中单个目标时才提供 `r`。切换会中止当前会话、丢弃其统计结果，并在目标模式中启动全新会话。目标模式接收按命令行原始顺序排列的完整 targets；HTTP URL 只传入域名。`all`/选中状态按目标和解析 IP 恢复，而不是按行号恢复；IP 变化时回退到同一 target 的首个结果。从路由追踪返回 Ping 时排序恢复 `default`。以 GeoIP 为起始模式时，切到 Ping 使用 ICMP；Ping 经 GeoIP 再回 Ping 保留原 Ping 协议。切换到 Ping、路由追踪或 GeoIP 时，目标模式使用各自的配置分区；启动时显式指定的路由追踪包长、超时和最大跳数会在再次回到路由追踪时保留。切换到 GeoIP 需要本地数据库（`pingx geo fetch`），缺失时只提示错误并留在当前模式。
 - TUI 在非交互终端和 Ping 静默模式下自动回退到文本输出。
 
 - `-c <COUNT>`: 向每个解析到的 ICMP/TCP/UDP 地址发送指定数量的数据包。
@@ -501,24 +662,24 @@ pingx -R example.com -o json
 - `-w <DEADLINE>`: 持续运行的时间限制（秒）。
 - `-W <TIMEOUT>`: 等待响应的超时时间（秒），默认 1.0 秒。
 - `-t <TTL>`: 设置 IP 生存时间 (TTL)，默认 64。
-- `-s <SIZE>`: ICMP/UDP Ping 的载荷大小（默认 56 字节；TCP/HTTP Ping 忽略此参数）；路由追踪使用 IP 报文总长度（IPv4/IPv6 默认 40/60 字节）。
-- `--max-hops <N>`: 路由追踪最大跳数（默认 32，仅用于 `-R`）。
+- `-s <SIZE>`: ICMP/UDP Ping 的载荷大小（默认 56 字节；TCP/HTTP Ping 忽略此参数）。
 - `-T` / `--tcp`: 使用半开 TCP SYN 探测（默认端口 80）。
 - `-U` / `--udp`: 使用 UDP（默认端口 33434）。
 - `HOST:PORT`：TCP 目标端口，或配合 `-U` 设置 UDP 端口；IPv6 使用 `[IPv6]:PORT`。
 - `-I <IFACE>`: 将 DNS、探测、HTTP 和 GeoIP 下载绑定到指定 Unix 网卡接口（如 `en0`、`eth0`、`utun1`）；Windows 不可用。
 - `-q`: 安静模式，不显示逐个包的结果，但仍显示启动标题和最终统计。
 - `-S` / `--sort <MODE>`: 按 `default`、`loss`、`avg`、`mdev` 选择 Ping 最终结果的排序优先级，写了该参数就必须给出模式，不写时使用 `default`。TUI 按 `s` 循环排序方式。
-- `-D`: 在每条 Ping 探测结果前显示输出时间，行为对应 Linux `ping -D`。
-- `--ts-fmt <FORMAT>`: 配合 `-D` 使用的时间格式，可选 `unix`（默认）或 `iso`。
+- `-D` / `--timestamp`: 在每条 Ping 探测结果前显示输出时间，行为对应 Linux `ping -D`。
+- `--no-timestamp`: 在本次调用中关闭时间戳。
+- `--timestamp-format <FORMAT>`（别名 `--ts-fmt`）：选择 `unix`（默认）或 `iso` 时间格式。
 - `-o <MODE>` / `--output <MODE>`: 选择 `tui`、`text` 或 `json`；JSON 会写入上文所述自动命名的结果文件。
 
-`-D` 默认输出 `[秒.微秒]`；`-D --ts-fmt iso` 输出 UTC 的 RFC 3339 时间 `YYYY-MM-DDTHH:MM:SS.ffffffZ`，固定六位小数。时间在准备输出结果行或 JSON 汇总记录时取得。每条 Ping JSON 目标记录在 `unix` 下包含微秒精度的数值型 `timestamp`，在 `iso` 下包含 UTC 的 RFC 3339 时间字符串；未指定 `-D` 时没有该字段。RTT 和发包间隔不受影响。
+`-D` 默认输出 `[秒.微秒]`；`-D --ts-fmt iso` 输出 UTC 的 RFC 3339 时间 `YYYY-MM-DDTHH:MM:SS.ffffffZ`，固定六位小数。时间在准备输出结果行或 JSON 汇总记录时取得。每条 Ping JSON 目标记录在 `unix` 下包含微秒精度的数值型 `timestamp`，在 `iso` 下包含 UTC 的 RFC 3339 时间字符串；关闭时间戳时没有该字段，可通过 `--no-timestamp` 覆盖配置文件中的启用设置。RTT 和发包间隔不受影响。
 
-`-S` 或 `--sort` 通过 `default`、`loss`、`avg` 或 `mdev` 选择最终统计的排序方式，例如 `-S loss` 或 `--sort=avg`；写了该参数就必须给出模式，不写时使用 `default`。`default` 保持 target 参数传入顺序。`loss` 依次比较 `loss`、`avg`、`mdev`，`avg` 依次比较 `avg`、`loss`、`mdev`，`mdev` 依次比较 `mdev`、`avg`、`loss`。所有指标均为升序，三个指标都相同时保持 target 参数传入顺序。没有成功 RTT 的地址在 `avg` 和 `mdev` 比较时排在最后。JSON 保留每个目标的一条记录，并排序其 `addresses` 数组；多个目标按各自最佳地址的排名排序。该参数只影响 Ping；路由追踪和 GeoIP 接受参数但不生效。
+`-S` 或 `--sort` 通过 `default`、`loss`、`avg` 或 `mdev` 选择最终统计的排序方式，例如 `-S loss` 或 `--sort=avg`；写了该参数就必须给出模式，不写时使用 `default`。`default` 保持 target 参数传入顺序。`loss` 依次比较 `loss`、`avg`、`mdev`，`avg` 依次比较 `avg`、`loss`、`mdev`，`mdev` 依次比较 `mdev`、`avg`、`loss`。所有指标均为升序，三个指标都相同时保持 target 参数传入顺序。没有成功 RTT 的地址在 `avg` 和 `mdev` 比较时排在最后。JSON 保留每个目标的一条记录，并排序其 `addresses` 数组；多个目标按各自最佳地址的排名排序。该参数用于默认的 Ping 命令。
 
 ### 退出码
 
 - `0`：正常跑完，包括在 TUI 中按 `q` 退出。超时、全部丢包、端口关闭和 HTTP 4xx/5xx 都返回 `0`，目标好坏请看统计或 JSON 字段。GeoIP 查询遇到解析失败时打印错误后仍返回 `0`。
 - `1`：无法开始或无法正常结束，例如缺少权限、helper 或 WinDivert 失败、`-I` 网卡不可用、唯一目标解析失败、探测会话出错、JSON 文件写入失败、GeoIP 数据库准备失败，或路由追踪未到达目标。多目标时，不可用的目标打印错误后跳过。
-- `2`：命令行不合法。未知、冲突或无法解析的选项会被解析器拒绝，`-R` 要求恰好一个目标。
+- `2`：命令行不合法。未知、冲突或无法解析的选项会被解析器拒绝，`traceroute` 要求恰好一个目标。

@@ -758,8 +758,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn raw_protocol_selection_covers_privileged_and_unprivileged_modes() {
-        use clap::Parser;
-
         let tcp = crate::cli::Cli::try_parse_from(["pingx", "-T", "127.0.0.1:443"]).unwrap();
         assert_eq!(
             raw_protocol_for_cli(&tcp).unwrap(),
@@ -778,15 +776,13 @@ mod tests {
         assert_eq!(raw_protocol_for_cli(&udp).unwrap(), expected_udp);
 
         let trace_udp =
-            crate::cli::Cli::try_parse_from(["pingx", "-R", "-U", "example.com"]).unwrap();
+            crate::cli::Cli::try_parse_from(["pingx", "-r", "-U", "example.com"]).unwrap();
         assert_eq!(raw_protocol_for_cli(&trace_udp).unwrap(), expected_udp);
     }
 
     #[cfg(unix)]
     #[test]
     fn raw_icmp_protocol_matches_address_family() {
-        use clap::Parser;
-
         let ipv4 = crate::cli::Cli::try_parse_from(["pingx", "127.0.0.1"]).unwrap();
         assert_eq!(
             raw_protocol_for_cli(&ipv4).unwrap(),
@@ -805,7 +801,7 @@ mod tests {
             Some(socket2::Protocol::ICMPV6)
         );
 
-        let trace = crate::cli::Cli::try_parse_from(["pingx", "-R", "example.com"]).unwrap();
+        let trace = crate::cli::Cli::try_parse_from(["pingx", "-r", "example.com"]).unwrap();
         assert_eq!(
             raw_protocol_for_cli(&trace).unwrap(),
             Some(socket2::Protocol::ICMPV4)
@@ -893,7 +889,6 @@ mod tests {
         assert_eq!(target, "google.com");
         cli.ipv4 = false;
         for flag in ["-4", "-6"] {
-            use clap::Parser;
             let cli =
                 crate::cli::Cli::try_parse_from(["pingx", flag, "-T", "example.com:443"]).unwrap();
             assert_eq!(
