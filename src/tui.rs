@@ -1406,6 +1406,7 @@ struct PingState {
     started_at: Option<Instant>,
     elapsed_ms: f64,
     samples: Vec<BTreeMap<u64, Option<f64>>>,
+    bar_slide: Option<(usize, Instant)>,
     stats: Vec<TuiPingStats>,
     settled: Vec<u64>,
     latest: Vec<u64>,
@@ -2952,6 +2953,7 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
         } => {
             state.protocol = protocol;
             state.samples = vec![BTreeMap::new(); addresses.len()];
+            state.bar_slide = None;
             state.stats = vec![TuiPingStats::default(); addresses.len()];
             state.settled = vec![0; addresses.len()];
             state.latest = vec![0; addresses.len()];
@@ -2974,7 +2976,9 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
             sequence,
             stats,
         } => {
-            record_sample(state, index, sequence, None);
+            if let Some(latest) = state.latest.get_mut(index) {
+                *latest = (*latest).max(sequence);
+            }
             if let Some(current) = state.stats.get_mut(index) {
                 *current = stats;
             }
@@ -2985,6 +2989,16 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
             rtt_ms,
             stats,
         } => {
+            if !state.show_all
+                && index == state.selected
+                && state
+                    .samples
+                    .get(index)
+                    .and_then(|samples| samples.last_key_value())
+                    .is_some_and(|(&previous, _)| sequence == previous.saturating_add(1))
+            {
+                state.bar_slide = Some((index, Instant::now()));
+            }
             record_sample(state, index, sequence, rtt_ms);
             if let Some(settled) = state.settled.get_mut(index) {
                 *settled += 1;

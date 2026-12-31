@@ -12,6 +12,32 @@ use tokio::sync::oneshot;
 const CHILD_TIMEOUT: Duration = Duration::from_secs(5);
 static TEST_DIR_ID: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(unix)]
+#[test]
+fn config_ls_warns_about_unknown_keys_without_printing_values() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".config/pingx");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        "extra = true\n[ping]\ninterval = 0.5\nfuture = 'private-value'\n",
+    )
+    .unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_pingx"))
+        .env("HOME", home.path())
+        .args(["config", "ls"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("warning: ignoring unknown configuration key 'extra'"));
+    assert_eq!(stderr.matches("'ping.future'").count(), 1);
+    assert!(!stderr.contains("private-value"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("interval = 0.5 [config]"));
+    assert!(!stdout.contains("future"));
+}
+
 fn ping_command() -> (Command, PathBuf) {
     let directory = std::env::temp_dir().join(format!(
         "pingx-cli-{}-{}",

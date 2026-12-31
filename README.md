@@ -248,7 +248,7 @@ Configuration is stored in `~/.config/pingx/config.toml`. Values are resolved in
     pingx config get ping.interval
     pingx config del ping.interval
 
-`config ls` displays the complete path, effective values, and whether each value comes from the file or a program default. `config get KEY` displays one value. GeoIP tokens and sensitive HTTP header values are redacted. Generated configuration files include comments describing every supported option.
+`config ls` displays the complete path, effective values, and whether each value comes from the file or a program default. `config get KEY` displays one value. GeoIP tokens and sensitive HTTP header values are redacted. Unknown configuration keys are warned about and ignored; PingX preserves them when it updates the file. Generated configuration files include comments describing every supported option.
 
 The first `config set` creates the file with a documented template. Queries and `config ls/get` do not create a missing file. When an older file contains top-level `token`, `ipv4_db`, or `ipv6_db`, the first read moves recognized values into `[geo]`, drops the obsolete `tui` field, and atomically rewrites the documented template. Values already in `[geo]` take precedence. Unrecognized, conflicting, or invalid legacy fields are ignored so they do not block PingX. Each edit regenerates the template and replaces custom comments. Unset optional values remain commented examples. Quiet, address-family, and protocol flags are supplied on the CLI. GeoIP tokens and database paths belong under `[geo]` in 3.0.
 
@@ -590,7 +590,7 @@ pingx config del ping.timeout
 
 配置文件为 `~/.config/pingx/config.toml`。显式命令行参数覆盖配置文件，未配置的字段使用程序默认值。顶层配置影响所有模式，`[ping]`、`[traceroute]`、`[geo]` 分别管理对应功能。`quiet`、地址族和协议通过命令行指定。3.0 的 GeoIP token 和数据库路径放入 `[geo]`。
 
-`config ls` 显示完整配置路径、所有字段的有效值和来源，`config get KEY` 显示一个字段的有效值和来源。token 与敏感 HTTP header 值脱敏显示。`config del` 删除显式值，使该项恢复默认值。
+`config ls` 显示完整配置路径、所有字段的有效值和来源，`config get KEY` 显示一个字段的有效值和来源。token 与敏感 HTTP header 值脱敏显示。未知配置项会给出提示并忽略；PingX 写回配置时会保留它们。`config del` 删除显式值，使该项恢复默认值。
 
 首次 `config set` 创建带完整注释的文件。普通查询和 `config ls/get` 不会在文件缺失时创建配置。如果旧文件在顶层包含 `token`、`ipv4_db` 或 `ipv6_db`，首次读取会把能识别的值迁移到 `[geo]`，丢弃已无作用的 `tui` 字段，并原子写回带完整注释的新模板。`[geo]` 中已有的值优先。无法识别、冲突或无效的旧字段会直接忽略，不会阻塞 PingX。每次修改都重新生成模板，自定义注释会被替换。可选值未设置时保留为注释示例。下面是生成的默认模板。
 

@@ -57,6 +57,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    manager.config.warn_unknown_keys();
     match invocation.command {
         None => run_probe(invocation.ping.to_cli(&manager.config)).await,
         Some(Command::Traceroute(args)) => {

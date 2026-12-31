@@ -15,7 +15,7 @@ pub enum PingChartStyle {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Config {
     pub theme: Option<ThemeName>,
     pub output: Option<OutputMode>,
@@ -23,10 +23,12 @@ pub struct Config {
     pub ping: PingConfig,
     pub traceroute: TracerouteConfig,
     pub geo: GeoConfig,
+    #[serde(flatten)]
+    unknown: toml::Table,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct PingConfig {
     pub count: Option<u64>,
     pub interval: Option<f64>,
@@ -39,25 +41,47 @@ pub struct PingConfig {
     pub header: Option<Vec<String>>,
     pub size: Option<usize>,
     pub timeout: Option<f64>,
+    #[serde(flatten)]
+    unknown: toml::Table,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct TracerouteConfig {
     pub max_hops: Option<u8>,
     pub size: Option<usize>,
     pub timeout: Option<f64>,
+    #[serde(flatten)]
+    unknown: toml::Table,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct GeoConfig {
     pub token: Option<String>,
     pub ipv4_db: Option<String>,
     pub ipv6_db: Option<String>,
+    #[serde(flatten)]
+    unknown: toml::Table,
 }
 
 impl Config {
+    pub fn warn_unknown_keys(&self) {
+        for (prefix, fields) in [
+            ("", &self.unknown),
+            ("ping.", &self.ping.unknown),
+            ("traceroute.", &self.traceroute.unknown),
+            ("geo.", &self.geo.unknown),
+        ] {
+            for key in fields.keys() {
+                eprintln!(
+                    "pingx: warning: ignoring unknown configuration key '{prefix}{}'",
+                    key.escape_debug()
+                );
+            }
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         for (key, value) in [
             ("ping.interval", self.ping.interval),
@@ -89,27 +113,26 @@ impl Config {
 }
 
 fn load_config(config_path: &Path) -> Result<(Config, bool)> {
-    if !config_path.exists() {
-        return Ok((Config::default(), false));
-    }
-    let content = std::fs::read_to_string(config_path)
-        .with_context(|| format!("Failed to read {}", config_path.display()))?;
-    let (config, needs_migration) = match toml::from_str::<Config>(&content) {
-        Ok(config) => (config, false),
-        Err(parse_error) => {
-            let value: toml::Value = match toml::from_str(&content) {
-                Ok(value) => value,
-                Err(_) => {
-                    return Err(parse_error)
-                        .with_context(|| format!("Failed to parse {}", config_path.display()));
-                }
-            };
-            let Some(config) = migrate_legacy(value) else {
-                return Err(parse_error)
-                    .with_context(|| format!("Failed to parse {}", config_path.display()));
-            };
-            (config, true)
+    let content = match std::fs::read_to_string(config_path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Config::default(), false));
         }
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to read {}", config_path.display()));
+        }
+    };
+    let table: toml::Table = toml::from_str(&content)
+        .with_context(|| format!("Failed to parse {}", config_path.display()))?;
+    let needs_migration = ["token", "ipv4_db", "ipv6_db", "tui"]
+        .iter()
+        .any(|key| table.contains_key(*key));
+    let config: Config = if needs_migration {
+        migrate_legacy(table)
+    } else {
+        table
+            .try_into()
+            .with_context(|| format!("Failed to parse {}", config_path.display()))?
     };
     config
         .validate()
@@ -117,21 +140,8 @@ fn load_config(config_path: &Path) -> Result<(Config, bool)> {
     Ok((config, needs_migration))
 }
 
-fn migrate_legacy(value: toml::Value) -> Option<Config> {
-    const LEGACY_GEO_KEYS: [&str; 3] = ["token", "ipv4_db", "ipv6_db"];
-    let toml::Value::Table(mut table) = value else {
-        return None;
-    };
-    let has_legacy_field = LEGACY_GEO_KEYS
-        .iter()
-        .chain(["tui"].iter())
-        .any(|key| table.contains_key(*key));
-    let has_current_section = ["ping", "traceroute", "geo"]
-        .iter()
-        .any(|key| table.contains_key(*key));
-    if !has_legacy_field && has_current_section {
-        return None;
-    }
+fn migrate_legacy(mut table: toml::Table) -> Config {
+    table.remove("tui");
 
     let mut config = Config {
         theme: take_valid(&mut table, "theme"),
@@ -164,26 +174,17 @@ fn migrate_legacy(value: toml::Value) -> Option<Config> {
     config.traceroute.timeout = take_seconds(&mut traceroute, "timeout");
 
     let mut geo = take_table(&mut table, "geo");
-    config.geo.token = take_non_empty_string(&mut geo, "token").or_else(|| {
-        table
-            .remove("token")
-            .and_then(|value| value.try_into().ok())
-            .filter(|value: &String| non_empty_string(value))
-    });
-    config.geo.ipv4_db = take_non_empty_string(&mut geo, "ipv4_db").or_else(|| {
-        table
-            .remove("ipv4_db")
-            .and_then(|value| value.try_into().ok())
-            .filter(|value: &String| non_empty_string(value))
-    });
-    config.geo.ipv6_db = take_non_empty_string(&mut geo, "ipv6_db").or_else(|| {
-        table
-            .remove("ipv6_db")
-            .and_then(|value| value.try_into().ok())
-            .filter(|value: &String| non_empty_string(value))
-    });
-
-    Some(config)
+    config.geo.token =
+        take_non_empty_string(&mut geo, "token").or(take_non_empty_string(&mut table, "token"));
+    config.geo.ipv4_db =
+        take_non_empty_string(&mut geo, "ipv4_db").or(take_non_empty_string(&mut table, "ipv4_db"));
+    config.geo.ipv6_db =
+        take_non_empty_string(&mut geo, "ipv6_db").or(take_non_empty_string(&mut table, "ipv6_db"));
+    config.unknown = table;
+    config.ping.unknown = ping;
+    config.traceroute.unknown = traceroute;
+    config.geo.unknown = geo;
+    config
 }
 
 fn take_valid<T: serde::de::DeserializeOwned>(table: &mut toml::Table, key: &str) -> Option<T> {
@@ -229,8 +230,8 @@ impl ConfigManager {
             config_path,
             config,
         };
-        if needs_migration {
-            manager.persist_migration()?;
+        if needs_migration && let Err(error) = manager.update_with(|_| Ok(false)) {
+            eprintln!("pingx: warning: could not persist configuration migration: {error:#}");
         }
         Ok(manager)
     }
@@ -261,21 +262,6 @@ impl ConfigManager {
             options.mode(0o600);
         }
         Ok(options.open(self.config_path.with_extension("toml.lock"))?)
-    }
-
-    fn persist_migration(&mut self) -> Result<()> {
-        let lock = self.acquire_update_lock()?;
-        lock.lock().context("Failed to lock configuration")?;
-        let (config, needs_migration) = load_config(&self.config_path)?;
-        let latest = Self {
-            config_path: self.config_path.clone(),
-            config,
-        };
-        if needs_migration {
-            latest.save()?;
-        }
-        self.config = latest.config;
-        Ok(())
     }
 
     // Serialize read-modify-write operations across processes. Lock a separate file
@@ -590,6 +576,12 @@ fn display_headers(headers: &[String]) -> String {
     format!("[{values}]")
 }
 
+fn render_unknown(output: &mut String, fields: &toml::Table) {
+    for (key, value) in fields {
+        output.push_str(&format!("{} = {value}\n", quoted(key)));
+    }
+}
+
 fn render_config(config: &Config) -> String {
     let mut output = String::new();
     output.push_str("# TUI color theme.\n");
@@ -628,6 +620,7 @@ fn render_config(config: &Config) -> String {
         },
         config.background.unwrap_or(true)
     ));
+    render_unknown(&mut output, &config.unknown);
     output.push_str("[ping]\n");
     output.push_str(&render_field(
         "# Probes sent to each resolved address.\n",
@@ -721,6 +714,7 @@ fn render_config(config: &Config) -> String {
         config.ping.timeout.map(|v| v.to_string()),
         Some("1.0"),
     ));
+    render_unknown(&mut output, &config.ping.unknown);
     output.push_str("\n[traceroute]\n");
     output.push_str(&render_field(
         "# Maximum number of hops.\n",
@@ -741,6 +735,7 @@ fn render_config(config: &Config) -> String {
         config.traceroute.timeout.map(|v| v.to_string()),
         Some("1.0"),
     ));
+    render_unknown(&mut output, &config.traceroute.unknown);
     output.push_str("\n[geo]\n");
     output.push_str(&render_field(
         "# IP2Location download token.\n",
@@ -760,6 +755,7 @@ fn render_config(config: &Config) -> String {
         config.geo.ipv6_db.as_ref().map(|v| quoted(v)),
         None,
     ));
+    render_unknown(&mut output, &config.geo.unknown);
     output
 }
 
@@ -910,19 +906,42 @@ unknown_geo = true
 
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(!content.contains("legacy-token"));
-        assert!(!content.contains("unknown"));
+        let migrated: toml::Table = toml::from_str(&content).unwrap();
+        assert_eq!(migrated["unknown"].as_bool(), Some(true));
+        assert_eq!(migrated["ping"]["unknown_ping"].as_str(), Some("ignored"));
+        assert_eq!(migrated["geo"]["unknown_geo"].as_bool(), Some(true));
         assert!(ConfigManager::from_path(path).is_ok());
     }
 
     #[test]
-    fn unknown_fields_in_current_config_still_fail_without_rewrite() {
+    fn unknown_fields_survive_read_set_and_delete() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let content = "[ping]\ninterval = 0.5\nunknown = true\n";
+        let content = r#""future.key" = [1, 2]
+[ping]
+interval = 0.5
+unknown = true
+[traceroute.more]
+extra = 123
+[geo]
+custom = "private"
+[[future]]
+value = 1
+"#;
         std::fs::write(&path, content).unwrap();
-        let error = ConfigManager::from_path(path.clone()).unwrap_err();
-        assert!(format!("{error:#}").contains("unknown field"));
-        assert_eq!(std::fs::read_to_string(path).unwrap(), content);
+        let mut manager = ConfigManager::from_path(path.clone()).unwrap();
+        assert!(manager.display_all().contains("interval = 0.5 [config]"));
+        assert!(!manager.display_all().contains("private"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+        manager
+            .update_value("ping.chart_style", Some("bar"))
+            .unwrap();
+        manager.update_value("ping.chart_style", None).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            toml::from_str::<toml::Table>(&written).unwrap(),
+            toml::from_str::<toml::Table>(content).unwrap()
+        );
     }
 
     #[test]
@@ -937,15 +956,14 @@ unknown_geo = true
     }
 
     #[test]
-    fn unknown_only_flat_config_is_replaced_with_defaults() {
+    fn unknown_only_flat_config_is_not_migrated() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "obsolete = true\n").unwrap();
         let manager = ConfigManager::from_path(path.clone()).unwrap();
         assert_eq!(manager.config.output, None);
         let content = std::fs::read_to_string(path).unwrap();
-        assert!(!content.contains("obsolete"));
-        assert!(content.contains("[ping]"));
+        assert_eq!(content, "obsolete = true\n");
     }
 
     #[test]
@@ -961,9 +979,14 @@ unknown_geo = true
     }
 
     #[test]
-    fn unknown_fields_are_rejected() {
-        let error = toml::from_str::<Config>("[ping]\ninterva = 1.0").unwrap_err();
-        assert!(error.to_string().contains("unknown field"));
+    fn migration_write_failure_does_not_block_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "ipv4_db = 'old.bin'").unwrap();
+        std::fs::create_dir(path.with_extension("toml.lock")).unwrap();
+        let mut manager = ConfigManager::from_path(path).unwrap();
+        assert_eq!(manager.config.geo.ipv4_db.as_deref(), Some("old.bin"));
+        assert!(manager.update_value("ping.count", Some("5")).is_err());
     }
 
     #[test]
