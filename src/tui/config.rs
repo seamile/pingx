@@ -2,7 +2,7 @@ use super::{
     notification::wrap_words, panel, shortcut_line, targets, theme, theme_names, truncate,
 };
 use crate::cli::{CliOverrides, ThemeName};
-use crate::config::{Config, ConfigManager, sensitive_header};
+use crate::config::{Config, ConfigManager, encode_headers, sensitive_header};
 use anyhow::Result;
 use clap::ValueEnum;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -30,7 +30,6 @@ struct Field {
     key: &'static str,
     group: usize,
     description: &'static str,
-    default: &'static str,
     kind: Kind,
 }
 
@@ -45,14 +44,12 @@ const FIELDS: [Field; 20] = [
         key: "theme",
         group: 0,
         description: "Color palette for the terminal interface.",
-        default: "default",
         kind: Kind::Theme,
     },
     Field {
         key: "output",
         group: 0,
         description: "Default output mode for the next invocation.",
-        default: "tui",
         kind: Kind::Choice(&[
             ("tui", "Interactive terminal interface."),
             ("text", "Print results in the terminal."),
@@ -63,7 +60,6 @@ const FIELDS: [Field; 20] = [
         key: "background",
         group: 0,
         description: "Background colors for the terminal interface.",
-        default: "true",
         kind: Kind::Choice(&[
             ("true", "Paint the selected theme background."),
             ("false", "Use the terminal's own background."),
@@ -73,35 +69,30 @@ const FIELDS: [Field; 20] = [
         key: "ping.count",
         group: 1,
         description: "Probes per resolved address in text and JSON output. Unset runs continuously.",
-        default: "unset",
         kind: Kind::Text,
     },
     Field {
         key: "ping.interval",
         group: 1,
         description: "Seconds between probes. For example, 0.5 sends two probes per second.",
-        default: "1.0",
         kind: Kind::Text,
     },
     Field {
         key: "ping.deadline",
         group: 1,
         description: "Stop text and JSON Ping after this many seconds. Unset disables the deadline.",
-        default: "unset",
         kind: Kind::Text,
     },
     Field {
         key: "ping.ttl",
         group: 1,
         description: "IP Time to Live for Ping probes.",
-        default: "64",
         kind: Kind::Text,
     },
     Field {
         key: "ping.timestamp",
         group: 1,
         description: "Timestamps for text and JSON results.",
-        default: "false",
         kind: Kind::Choice(&[
             ("true", "Include the time each result is prepared."),
             ("false", "Omit the timestamp."),
@@ -111,7 +102,6 @@ const FIELDS: [Field; 20] = [
         key: "ping.timestamp_format",
         group: 1,
         description: "Format used when timestamps are enabled.",
-        default: "unix",
         kind: Kind::Choice(&[
             ("unix", "Unix seconds with microsecond precision."),
             ("iso", "UTC RFC 3339 with microsecond precision."),
@@ -121,7 +111,6 @@ const FIELDS: [Field; 20] = [
         key: "ping.sort",
         group: 1,
         description: "Sort priority for Ping targets and final results.",
-        default: "default",
         kind: Kind::Choice(&[
             ("default", "Keep the default order."),
             ("loss", "Prioritize packet loss."),
@@ -133,7 +122,6 @@ const FIELDS: [Field; 20] = [
         key: "ping.chart_style",
         group: 1,
         description: "How the single-target Ping chart displays RTT samples.",
-        default: "braille",
         kind: Kind::Choice(&[
             ("line", "Draw a continuous latency line."),
             ("braille", "Draw bars using Braille characters."),
@@ -144,63 +132,54 @@ const FIELDS: [Field; 20] = [
         key: "ping.header",
         group: 1,
         description: "HTTP request headers. Enter each as Name: value.",
-        default: "[]",
         kind: Kind::Headers,
     },
     Field {
         key: "ping.size",
         group: 1,
         description: "ICMP and UDP Ping payload size in bytes.",
-        default: "56",
         kind: Kind::Text,
     },
     Field {
         key: "ping.timeout",
         group: 1,
         description: "Seconds to wait for each Ping response.",
-        default: "1.0",
         kind: Kind::Text,
     },
     Field {
         key: "traceroute.max_hops",
         group: 2,
         description: "Maximum number of traceroute hops, from 1 through 255.",
-        default: "32",
         kind: Kind::Text,
     },
     Field {
         key: "traceroute.size",
         group: 2,
         description: "Total IP packet size in bytes. The default depends on protocol and address family.",
-        default: "dynamic",
         kind: Kind::Text,
     },
     Field {
         key: "traceroute.timeout",
         group: 2,
         description: "Seconds to wait for each traceroute response.",
-        default: "1.0",
         kind: Kind::Text,
     },
     Field {
         key: "geo.token",
         group: 3,
         description: "IP2Location download token. Input and saved values are masked.",
-        default: "unset",
         kind: Kind::Token,
     },
     Field {
         key: "geo.ipv4_db",
         group: 3,
         description: "IPv4 GeoIP database filename.",
-        default: "unset",
         kind: Kind::Text,
     },
     Field {
         key: "geo.ipv6_db",
         group: 3,
         description: "IPv6 GeoIP database filename.",
-        default: "unset",
         kind: Kind::Text,
     },
 ];
@@ -253,9 +232,7 @@ impl Input {
     }
 
     fn visible(&self, width: u16) -> String {
-        let masked = self.masked
-            || self.header.is_some() && sensitive_header(&self.text.iter().collect::<String>());
-        let shown = |character: char| if masked { '•' } else { character };
+        let shown = |character: char| if self.masked { '•' } else { character };
         let available = usize::from(width.saturating_sub(3));
         let mut start = self.cursor;
         let mut cells = 0;
@@ -290,6 +267,7 @@ pub(super) struct ConfigEditor {
     appearance: (ThemeName, bool),
     overrides: CliOverrides,
     themes: Vec<ThemeName>,
+    pub(super) restart_notice_shown: bool,
 }
 
 impl ConfigEditor {
@@ -314,6 +292,7 @@ impl ConfigEditor {
             appearance,
             overrides,
             themes: theme_names(),
+            restart_notice_shown: false,
         };
         editor.select(0);
         editor
@@ -345,7 +324,7 @@ impl ConfigEditor {
         let changes: Vec<_> = FIELDS
             .iter()
             .filter(|field| self.modified(field))
-            .map(|field| (field.key, value_for(self.config(), field.key)))
+            .map(|field| (field.key, self.config().value(field.key)))
             .collect();
         if changes.is_empty() {
             return Ok(None);
@@ -405,6 +384,10 @@ impl ConfigEditor {
                 }
                 _ => {}
             }
+            if let Some(input) = &mut self.input {
+                input.masked |= input.header.is_some()
+                    && sensitive_header(&input.text.iter().collect::<String>());
+            }
             return Action::None;
         }
 
@@ -444,6 +427,7 @@ impl ConfigEditor {
             }
             KeyCode::Enter => self.begin_input(),
             KeyCode::Delete => {
+                self.restart_notice_shown = false;
                 self.draft
                     .delete_value(field.key)
                     .expect("known configuration field");
@@ -608,6 +592,7 @@ F10 Save   Esc Discard"
                 .map(|text| Line::styled(text, Style::default().fg(color))),
         );
         frame.render_widget(Paragraph::new(lines).block(panel("")), footer);
+        self.restart_notice_shown = notice.is_some() && self.error.is_none();
     }
 
     fn field_rows(&self, width: u16) -> Vec<Row> {
@@ -720,7 +705,7 @@ F10 Save   Esc Discard"
         );
         rows.push(Row::blank());
         let saved = display_value(&self.original.config, field);
-        let origin = if value_for(&self.original.config, field.key).is_some() {
+        let origin = if self.original.config.value(field.key).is_some() {
             "file"
         } else {
             "default"
@@ -728,7 +713,7 @@ F10 Save   Esc Discard"
         add_metadata(
             &mut rows,
             "Default",
-            field.default,
+            Config::default_value(field.key),
             None,
             Style::default()
                 .fg(theme().text)
@@ -1015,10 +1000,10 @@ F10 Save   Esc Discard"
                 .iter()
                 .position(|&name| name == self.config().theme.unwrap_or_default()),
             Kind::Choice(options) => {
-                let value = value_for(self.config(), field.key);
-                options
-                    .iter()
-                    .position(|(choice, _)| *choice == value.as_deref().unwrap_or(field.default))
+                let value = self.config().value(field.key);
+                options.iter().position(|(choice, _)| {
+                    *choice == value.as_deref().unwrap_or(Config::default_value(field.key))
+                })
             }
             _ => None,
         }
@@ -1038,7 +1023,7 @@ F10 Save   Esc Discard"
         let field = &FIELDS[self.selected];
         self.input = match field.kind {
             Kind::Text => Some(Input::new(
-                &value_for(self.config(), field.key).unwrap_or_default(),
+                &self.config().value(field.key).unwrap_or_default(),
                 None,
                 false,
             )),
@@ -1088,6 +1073,7 @@ F10 Save   Esc Discard"
 
     fn set_value(&mut self, value: &str) -> bool {
         let field = &FIELDS[self.selected];
+        self.restart_notice_shown = false;
         match self.draft.set_value(field.key, value) {
             Ok(()) => {
                 self.error = None;
@@ -1105,7 +1091,7 @@ F10 Save   Esc Discard"
     }
 
     fn modified(&self, field: &Field) -> bool {
-        value_for(self.config(), field.key) != value_for(&self.original.config, field.key)
+        self.config().value(field.key) != self.original.config.value(field.key)
     }
 
     fn headers(&self) -> &[String] {
@@ -1292,32 +1278,6 @@ fn name_of(value: impl ValueEnum) -> String {
     value.to_possible_value().unwrap().get_name().to_owned()
 }
 
-fn value_for(config: &Config, key: &str) -> Option<String> {
-    match key {
-        "theme" => config.theme.map(name_of),
-        "output" => config.output.map(name_of),
-        "background" => config.background.map(|value| value.to_string()),
-        "ping.count" => config.ping.count.map(|value| value.to_string()),
-        "ping.interval" => config.ping.interval.map(|value| value.to_string()),
-        "ping.deadline" => config.ping.deadline.map(|value| value.to_string()),
-        "ping.ttl" => config.ping.ttl.map(|value| value.to_string()),
-        "ping.timestamp" => config.ping.timestamp.map(|value| value.to_string()),
-        "ping.timestamp_format" => config.ping.timestamp_format.map(name_of),
-        "ping.sort" => config.ping.sort.map(name_of),
-        "ping.chart_style" => config.ping.chart_style.map(name_of),
-        "ping.header" => config.ping.header.as_deref().map(encode_headers),
-        "ping.size" => config.ping.size.map(|value| value.to_string()),
-        "ping.timeout" => config.ping.timeout.map(|value| value.to_string()),
-        "traceroute.max_hops" => config.traceroute.max_hops.map(|value| value.to_string()),
-        "traceroute.size" => config.traceroute.size.map(|value| value.to_string()),
-        "traceroute.timeout" => config.traceroute.timeout.map(|value| value.to_string()),
-        "geo.token" => config.geo.token.clone(),
-        "geo.ipv4_db" => config.geo.ipv4_db.clone(),
-        "geo.ipv6_db" => config.geo.ipv6_db.clone(),
-        _ => unreachable!("unknown configuration field"),
-    }
-}
-
 fn display_value(config: &Config, field: &Field) -> String {
     match field.kind {
         Kind::Token if config.geo.token.is_some() => "<redacted>".to_owned(),
@@ -1327,14 +1287,11 @@ fn display_value(config: &Config, field: &Field) -> String {
             .as_ref()
             .map(|headers| format!("{} headers", headers.len()))
             .unwrap_or_else(|| "[]".to_owned()),
-        _ => value_for(config, field.key)
+        _ => config
+            .value(field.key)
             .map(|value| value.escape_debug().to_string())
-            .unwrap_or_else(|| field.default.to_owned()),
+            .unwrap_or_else(|| Config::default_value(field.key).to_owned()),
     }
-}
-
-fn encode_headers(headers: &[String]) -> String {
-    toml::Value::Array(headers.iter().cloned().map(toml::Value::String).collect()).to_string()
 }
 
 fn overridden(key: &str, options: CliOverrides) -> bool {
@@ -1505,6 +1462,45 @@ mod tests {
                 .iter()
                 .any(|row| row.line.to_string().contains("private-test-value"))
         );
+    }
+
+    #[test]
+    fn sensitive_header_input_stays_masked_after_renaming() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut editor = editor(&temp.path().join("config.toml"));
+        editor.select(11);
+        key(&mut editor, KeyCode::Enter);
+        type_text(&mut editor, "Authorization: review-secret");
+        key(&mut editor, KeyCode::Home);
+        key(&mut editor, KeyCode::Delete);
+        assert!(
+            !editor
+                .input
+                .as_ref()
+                .unwrap()
+                .visible(80)
+                .contains("review-secret")
+        );
+        let input = editor.input.as_ref().unwrap();
+        assert!(input.masked);
+        assert!(!sensitive_header(&input.text.iter().collect::<String>()));
+    }
+
+    #[test]
+    fn editor_fields_share_configuration_defaults() {
+        let keys: Vec<_> = FIELDS.iter().map(|field| field.key).collect();
+        let config_keys: Vec<_> = crate::config::CONFIG_DEFAULTS
+            .iter()
+            .map(|(key, _)| *key)
+            .collect();
+        assert_eq!(keys, config_keys);
+        let config = Config::default();
+        for field in &FIELDS {
+            assert_eq!(
+                display_value(&config, field),
+                Config::default_value(field.key)
+            );
+        }
     }
 
     #[test]
@@ -1742,7 +1738,7 @@ timeout = 2.0
         let saved = editor.save().unwrap().unwrap();
         for (field, value) in FIELDS.iter().zip(values) {
             assert_eq!(
-                value_for(&saved, field.key).as_deref(),
+                saved.value(field.key).as_deref(),
                 Some(value),
                 "{}",
                 field.key
@@ -1751,14 +1747,14 @@ timeout = 2.0
         for (index, field) in FIELDS.iter().enumerate() {
             editor.select(index);
             key(&mut editor, KeyCode::Delete);
-            assert!(value_for(editor.config(), field.key).is_none());
+            assert!(editor.config().value(field.key).is_none());
         }
         editor.save().unwrap().unwrap();
         let reloaded = ConfigManager::from_path(path).unwrap();
         assert!(
             FIELDS
                 .iter()
-                .all(|field| value_for(&reloaded.config, field.key).is_none())
+                .all(|field| reloaded.config.value(field.key).is_none())
         );
     }
 

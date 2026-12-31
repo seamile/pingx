@@ -44,6 +44,8 @@ const PING_FRAME_INTERVAL: Duration = Duration::from_millis(100);
 const MIN_TERMINAL_WIDTH: u16 = 76;
 const MIN_TERMINAL_HEIGHT: u16 = 24;
 const LIST_PANEL_WIDTH: u16 = 27;
+const CONFIG_RESTART_NOTICE: &str =
+    "Saving restarts probes and resets statistics. Press F10 to save.";
 
 type TuiTerminal = Terminal<CrosstermBackend<Stdout>>;
 
@@ -918,14 +920,14 @@ mod tests {
     }
 
     #[test]
-    fn ping_cli_preserves_ping_protocol_and_resets_sort_after_trace() {
+    fn ping_cli_preserves_ping_protocol_and_configured_sort_after_trace() {
         let ping =
             crate::cli::Cli::try_parse_from(["pingx", "-U", "-S", "loss", "example.com"]).unwrap();
         let base = AppBase::new(ping, AppMode::Ping, crate::config::Config::default());
         let cli = base.ping_cli(true);
         assert!(cli.udp);
         assert!(!cli.tcp);
-        assert_eq!(cli.sort, crate::cli::SortMode::Default);
+        assert_eq!(cli.sort, crate::cli::SortMode::Loss);
         assert_eq!(cli.targets, ["example.com"]);
 
         let trace =
@@ -1289,6 +1291,76 @@ mod tests {
             let saved = crate::config::ConfigManager::from_path(path).unwrap();
             assert_eq!(saved.config.output, Some(crate::cli::OutputMode::Text));
         }
+    }
+
+    #[tokio::test]
+    async fn direct_input_save_displays_restart_notice_before_saving() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        let mut app = switching_app();
+        app.base.cli.targets = vec!["127.0.0.1".to_owned()];
+        app.active_probe = Some(app.base.cli.clone());
+        app.session = Some(PingSession::spawn(|_, _| std::future::pending()));
+        let task_id = app.session.as_ref().unwrap().task.id();
+        apply_event(&mut app, ping_setup(&["127.0.0.1"]));
+        record_sample(&mut app.ping, 0, 1, Some(3.0));
+        app.config_editor = Some(ConfigEditor::new(
+            crate::config::ConfigManager::from_path(path.clone()).unwrap(),
+            (app.base.theme, app.base.background_enabled),
+            app.base.cli.overrides,
+        ));
+        let editor = app.config_editor.as_mut().unwrap();
+        for _ in 0..4 {
+            editor.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        editor.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        editor.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        let save = Event::Key(KeyEvent::new(KeyCode::F(10), KeyModifiers::NONE));
+        assert!(!handle_config_input(&mut app, save.clone()).await);
+        assert!(!path.exists());
+        assert_eq!(app.session.as_ref().unwrap().task.id(), task_id);
+        assert_eq!(app.ping.samples[0].get(&1), Some(&Some(3.0)));
+        let editor = app.config_editor.as_mut().unwrap();
+        assert_eq!(editor.config().ping.interval, Some(2.0));
+        assert!(!editor.restart_notice_shown);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 36)).unwrap();
+        terminal
+            .draw(|frame| editor.draw(frame, Some(CONFIG_RESTART_NOTICE)))
+            .unwrap();
+        assert!(editor.restart_notice_shown);
+        assert!(!handle_config_input(&mut app, save).await);
+        assert!(app.config_editor.is_none());
+        assert_ne!(app.session.as_ref().unwrap().task.id(), task_id);
+        assert!(app.ping.samples.is_empty());
+        assert_eq!(
+            crate::config::ConfigManager::from_path(path)
+                .unwrap()
+                .config
+                .ping
+                .interval,
+            Some(2.0)
+        );
+        app.stop_session().await;
+    }
+
+    #[tokio::test]
+    async fn returning_from_trace_applies_saved_ping_sort() {
+        let mut app = switching_app();
+        app.mode = AppMode::Trace;
+        app.base.cli.targets = vec!["127.0.0.1".to_owned()];
+        let mut config = app.base.config.clone();
+        config.ping.sort = Some(crate::cli::SortMode::Loss);
+        apply_saved_config(&mut app, config, None).await;
+        let cli = app.base.ping_cli(true);
+        assert_eq!(cli.sort, crate::cli::SortMode::Loss);
+        start_requested_ping(&mut app, cli, None, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            app.active_probe.as_ref().unwrap().sort,
+            crate::cli::SortMode::Loss
+        );
+        app.stop_session().await;
     }
 
     #[tokio::test]
@@ -1771,7 +1843,7 @@ impl AppBase {
             cli = crate::session::PingLauncher::from_geoip(cli).cli().clone();
         }
         if reset_sort {
-            cli.sort = crate::cli::SortMode::Default;
+            cli.sort = cli.with_config(&self.config).sort;
         }
         cli
     }
@@ -2536,9 +2608,8 @@ async fn run_app_loop(terminal: &mut TuiTerminal, app: &mut PingGeoIpApp) -> Res
                 .and_then(|editor| {
                     app.active_probe.as_ref().and_then(|active| {
                         let next = active.with_config(editor.config());
-                        probe_config_changed(active, &next, trace_target_ip(app)).then_some(
-                            "Saving will restart the current probe and reset its statistics.",
-                        )
+                        probe_config_changed(active, &next, trace_target_ip(app))
+                            .then_some(CONFIG_RESTART_NOTICE)
                     })
                 });
             terminal
@@ -2602,6 +2673,12 @@ async fn handle_config_input(app: &mut PingGeoIpApp, input: Event) -> bool {
             if !editor.has_changes() {
                 app.config_editor = None;
                 return app.config_only;
+            }
+            if let Some(active) = &app.active_probe {
+                let next = active.with_config(editor.config());
+                if probe_config_changed(active, &next, target_ip) && !editor.restart_notice_shown {
+                    return false;
+                }
             }
             if let Some(active) = &app.active_probe
                 && active.traceroute
@@ -2995,7 +3072,7 @@ async fn start_requested_ping(
 ) -> Result<Option<bool>> {
     let cli = if reset_sort {
         let mut cli = cli;
-        cli.sort = crate::cli::SortMode::Default;
+        cli.sort = app.base.ping_cli(true).sort;
         cli
     } else {
         cli

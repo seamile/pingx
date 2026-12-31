@@ -65,7 +65,64 @@ pub struct GeoConfig {
     unknown: toml::Table,
 }
 
+pub(crate) const CONFIG_DEFAULTS: [(&str, &str); 20] = [
+    ("theme", "default"),
+    ("output", "tui"),
+    ("background", "true"),
+    ("ping.count", "unset"),
+    ("ping.interval", "1.0"),
+    ("ping.deadline", "unset"),
+    ("ping.ttl", "64"),
+    ("ping.timestamp", "false"),
+    ("ping.timestamp_format", "unix"),
+    ("ping.sort", "default"),
+    ("ping.chart_style", "braille"),
+    ("ping.header", "[]"),
+    ("ping.size", "56"),
+    ("ping.timeout", "1.0"),
+    ("traceroute.max_hops", "32"),
+    ("traceroute.size", "dynamic"),
+    ("traceroute.timeout", "1.0"),
+    ("geo.token", "unset"),
+    ("geo.ipv4_db", "unset"),
+    ("geo.ipv6_db", "unset"),
+];
+
 impl Config {
+    pub(crate) fn value(&self, key: &str) -> Option<String> {
+        match key {
+            "theme" => self.theme.map(enum_name),
+            "output" => self.output.map(enum_name),
+            "background" => self.background.map(|value| value.to_string()),
+            "ping.count" => self.ping.count.map(|value| value.to_string()),
+            "ping.interval" => self.ping.interval.map(|value| value.to_string()),
+            "ping.deadline" => self.ping.deadline.map(|value| value.to_string()),
+            "ping.ttl" => self.ping.ttl.map(|value| value.to_string()),
+            "ping.timestamp" => self.ping.timestamp.map(|value| value.to_string()),
+            "ping.timestamp_format" => self.ping.timestamp_format.map(enum_name),
+            "ping.sort" => self.ping.sort.map(enum_name),
+            "ping.chart_style" => self.ping.chart_style.map(enum_name),
+            "ping.header" => self.ping.header.as_deref().map(encode_headers),
+            "ping.size" => self.ping.size.map(|value| value.to_string()),
+            "ping.timeout" => self.ping.timeout.map(|value| value.to_string()),
+            "traceroute.max_hops" => self.traceroute.max_hops.map(|value| value.to_string()),
+            "traceroute.size" => self.traceroute.size.map(|value| value.to_string()),
+            "traceroute.timeout" => self.traceroute.timeout.map(|value| value.to_string()),
+            "geo.token" => self.geo.token.clone(),
+            "geo.ipv4_db" => self.geo.ipv4_db.clone(),
+            "geo.ipv6_db" => self.geo.ipv6_db.clone(),
+            _ => unreachable!("unknown configuration field"),
+        }
+    }
+
+    pub(crate) fn default_value(key: &str) -> &'static str {
+        CONFIG_DEFAULTS
+            .iter()
+            .find(|(field, _)| *field == key)
+            .expect("known configuration field")
+            .1
+    }
+
     pub fn warn_unknown_keys(&self) {
         for (prefix, fields) in [
             ("", &self.unknown),
@@ -419,64 +476,30 @@ impl ConfigManager {
 
     pub fn display_all(&self) -> String {
         let mut output = format!("Config file: {}\n\n", self.config_path.display());
-        output.push_str(&format!(
-            "theme = {} [{}]\noutput = {} [{}]\nbackground = {} [{}]\n\n",
-            quoted(
-                self.config
-                    .theme
-                    .unwrap_or_default()
-                    .to_possible_value()
-                    .unwrap()
-                    .get_name()
-            ),
-            source(self.config.theme.is_some()),
-            quoted(
-                self.config
-                    .output
-                    .unwrap_or_default()
-                    .to_possible_value()
-                    .unwrap()
-                    .get_name()
-            ),
-            source(self.config.output.is_some()),
-            self.config.background.unwrap_or(true),
-            source(self.config.background.is_some()),
-        ));
-        output.push_str("[ping]\n");
-        output.push_str(&format!(
-            "count = {} [{}]\ninterval = {} [{}]\ndeadline = {} [{}]\nttl = {} [{}]\ntimestamp = {} [{}]\ntimestamp_format = {} [{}]\nsort = {} [{}]\nchart_style = {} [{}]\nheader = {} [{}]\nsize = {} [{}]\ntimeout = {} [{}]\n\n",
-            optional_display(self.config.ping.count, "unset"), source(self.config.ping.count.is_some()),
-            optional_display(self.config.ping.interval, "1.0"), source(self.config.ping.interval.is_some()),
-            optional_display(self.config.ping.deadline, "unset"), source(self.config.ping.deadline.is_some()),
-            self.config.ping.ttl.unwrap_or(64), source(self.config.ping.ttl.is_some()),
-            self.config.ping.timestamp.unwrap_or(false), source(self.config.ping.timestamp.is_some()),
-            quoted(self.config.ping.timestamp_format.unwrap_or_default().to_possible_value().unwrap().get_name()), source(self.config.ping.timestamp_format.is_some()),
-            quoted(self.config.ping.sort.unwrap_or_default().to_possible_value().unwrap().get_name()), source(self.config.ping.sort.is_some()),
-            quoted(self.config.ping.chart_style.unwrap_or_default().to_possible_value().unwrap().get_name()), source(self.config.ping.chart_style.is_some()),
-            display_headers(self.config.ping.header.as_deref().unwrap_or_default()), source(self.config.ping.header.is_some()),
-            self.config.ping.size.unwrap_or(56), source(self.config.ping.size.is_some()),
-            optional_display(self.config.ping.timeout, "1.0"), source(self.config.ping.timeout.is_some()),
-        ));
-        output.push_str("[traceroute]\n");
-        output.push_str(&format!(
-            "max_hops = {} [{}]\nsize = {} [{}]\ntimeout = {} [{}]\n\n",
-            self.config.traceroute.max_hops.unwrap_or(32),
-            source(self.config.traceroute.max_hops.is_some()),
-            optional_display(self.config.traceroute.size, "dynamic"),
-            source(self.config.traceroute.size.is_some()),
-            optional_display(self.config.traceroute.timeout, "1.0"),
-            source(self.config.traceroute.timeout.is_some()),
-        ));
-        output.push_str("[geo]\n");
-        output.push_str(&format!(
-            "token = {} [{}]\nipv4_db = {} [{}]\nipv6_db = {} [{}]\n",
-            redact(self.config.geo.token.as_deref()),
-            source(self.config.geo.token.is_some()),
-            quoted_optional(self.config.geo.ipv4_db.as_deref()),
-            source(self.config.geo.ipv4_db.is_some()),
-            quoted_optional(self.config.geo.ipv6_db.as_deref()),
-            source(self.config.geo.ipv6_db.is_some()),
-        ));
+        let mut previous_section = None;
+        for (key, default) in CONFIG_DEFAULTS {
+            let (section, field) = match key.rsplit_once('.') {
+                Some((section, field)) => (Some(section), field),
+                None => (None, key),
+            };
+            if section != previous_section {
+                output.push_str(&format!("\n[{}]\n", section.unwrap()));
+                previous_section = section;
+            }
+            let raw = self.config.value(key);
+            let value = match key {
+                "geo.token" => redact(self.config.geo.token.as_deref()),
+                "ping.header" => {
+                    display_headers(self.config.ping.header.as_deref().unwrap_or_default())
+                }
+                "theme" | "output" | "ping.timestamp_format" | "ping.sort" | "ping.chart_style" => {
+                    quoted(raw.as_deref().unwrap_or(default))
+                }
+                "geo.ipv4_db" | "geo.ipv6_db" => quoted_optional(raw.as_deref()),
+                _ => raw.clone().unwrap_or_else(|| default.to_owned()),
+            };
+            output.push_str(&format!("{field} = {value} [{}]\n", source(raw.is_some())));
+        }
         output
     }
 
@@ -501,6 +524,14 @@ impl ConfigManager {
         }
         Err(anyhow!("unknown configuration key '{key}'"))
     }
+}
+
+fn enum_name(value: impl ValueEnum) -> String {
+    value.to_possible_value().unwrap().get_name().to_owned()
+}
+
+pub(crate) fn encode_headers(headers: &[String]) -> String {
+    toml::Value::Array(headers.iter().cloned().map(toml::Value::String).collect()).to_string()
 }
 
 fn parse_value_enum<T>(value: &str, key: &str) -> Result<T>
@@ -560,11 +591,6 @@ fn redact(value: Option<&str>) -> String {
     value
         .map(|_| quoted("<redacted>"))
         .unwrap_or_else(|| "unset".to_owned())
-}
-fn optional_display<T: std::fmt::Display>(value: Option<T>, fallback: &str) -> String {
-    value
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| fallback.to_owned())
 }
 fn display_headers(headers: &[String]) -> String {
     if headers.is_empty() {
