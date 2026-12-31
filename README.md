@@ -240,6 +240,7 @@ Configuration is stored in `~/.config/pingx/config.toml`. Values are resolved in
 
     pingx config set output text
     pingx config set ping.interval 0.5
+    pingx config set ping.chart_style braille
     pingx config set ping.header '["User-Agent: pingx"]'
     pingx config set traceroute.max_hops 48
     pingx config set geo.token TOKEN
@@ -276,6 +277,8 @@ The first `config set` creates the file with a documented template. Queries and 
 # timestamp_format = "unix"
 # Final result sort order: "default", "loss", "avg", or "mdev".
 # sort = "default"
+# Single-target Ping chart style: "line", "braille", or "bar".
+# chart_style = "braille"
 # HTTP headers. Add one string per header.
 # header = []
 # ICMP and UDP payload size in bytes.
@@ -307,7 +310,7 @@ The first `config set` creates the file with a documented template. Queries and 
 - `-o` / `--output` selects `tui`, `text`, or `json`, in that order of documented behavior. The default is `tui`. Set `output = "text"` or another mode in `~/.config/pingx/config.toml` to change the default. A command-line `-o` overrides the configuration file. `text` is the original non-TUI output.
 - `--theme <NAME>` selects the TUI palette and overrides `theme = "NAME"` in `~/.config/pingx/config.toml`. Both default to `default`. Supported themes are `default`, `ayu-dark`, `ayu-light`, `ayu-mirage`, `bluloco-dark`, `bluloco-light`, `catppuccin-latte`, `catppuccin-frappe`, `catppuccin-macchiato`, `catppuccin-mocha`, `cobalt2`, `dayfox`, `gruvbox-dark`, `gruvbox-light`, `kanagawa-lotus`, `kanagawa-wave`, `nightfox`, `nord`, `oxocarbon-dark`, `oxocarbon-light`, `poimandres`, `solarized-dark`, `solarized-light`, `sonokai`, `synthwave-84`, `tango`, `tokyo-night-light`, and `tokyo-night-dark`. Presets use colors from their official palettes. Panels and the full terminal share the preset background. Themes do not affect text or JSON output.
 - In the TUI, press `t` to open the theme picker. Use the up and down arrow keys, mouse wheel, or a mouse click to preview themes immediately. Press `b` to toggle theme backgrounds; when disabled, panels and maps use the terminal's own background. Press Enter to save the selected theme and background setting (`background = true` or `false` in the configuration), or press Esc to restore both original settings and close the picker.
-- The Ping view shows a rolling history window with smooth latency curves and sequence-number ticks. The standard 120×30 layout shows 30 packets. Wider plots show proportionally more history, up to 1,024 retained samples. The plot uses the available height and its linear latency axis automatically scales to include every visible reply. It ignores `-c` and `-w`, so probing continues until you exit. With multiple probe addresses it starts with every curve visible and shows the `Packets` (`send/recv`) and `Rtt` (`max/min`) panels; use the arrow keys to inspect one address, where the `Stat` (`avg/loss`) and `Wave` (`jitter/mdev`) panels are added, and press `a` to toggle all curves. Press `s` to cycle Targets through `default`, `loss`, `avg`, and `mdev` order, starting from the `--sort` mode. Each metric mode uses the same precedence as the CLI and refreshes the displayed order once per second. The Targets title shows the active order. With one address selected, press `r` to trace it. A single probe address uses its target view directly and does not respond to `a`, and its footer omits `s`. The four panels use two columns in portrait terminals or when the available width is insufficient, and a single row otherwise. Labels and values align to the left and right edges inside each panel. The interval appears in the title, with elapsed time on the right. Late replies outside the chart window still contribute to statistics. Domains show each resolved IP in parentheses, including domains with only one address.
+- The Ping view shows a rolling history window with sequence-number ticks. The standard 120×30 layout shows 30 packets for the line chart, and wider plots show proportionally more history, up to 1,024 retained samples. The plot uses the available height and its linear latency axis automatically scales to include every visible reply. It ignores `-c` and `-w`, so probing continues until you exit. With multiple probe addresses it starts with every smooth curve visible and shows the `Packets` (`send/recv`) and `Rtt` (`max/min`) panels; use the arrow keys to inspect one address, where the `Stat` (`avg/loss`) and `Wave` (`jitter/mdev`) panels are added, and press `a` to toggle all curves. A single selected address can use a gradient line chart, braille columns, or eight-level block columns via `ping.chart_style`; the setting does not change the all-addresses view. Press `s` to cycle Targets through `default`, `loss`, `avg`, and `mdev` order, starting from the `--sort` mode. Each metric mode uses the same precedence as the CLI and refreshes the displayed order once per second. The Targets title shows the active order. With one address selected, press `r` to trace it. A single probe address uses its target view directly and does not respond to `a`, and its footer omits `s`. The four panels use two columns in portrait terminals or when the available width is insufficient, and a single row otherwise. Labels and values align to the left and right edges inside each panel. The interval appears in the title, with elapsed time on the right. Late replies outside the chart window still contribute to statistics. Domains show each resolved IP in parentheses, including domains with only one address.
 - When one Ping address is selected, the chart's top-right corner shows its city, region, and country from the local GeoIP database. Missing fields appear as `-`, and no usable database record appears as `unknown location`.
 - Traceroute continuously probes each hop once per second until you exit. The four panels below the map show `Packets`, `Rtt`, `Stat`, and `Wave` for the selected hop, using the same layout and metrics as the selected Ping view. Statistics are accumulated by TTL, so multiple responding nodes on the same hop share them.
 - The traceroute map uses embedded Natural Earth 1:50m boundaries and redraws the route when a missing hop responds or its most recent geolocated responder changes. The map follows settled hops in TTL order across the date line and shows the whole country for domestic routes. As locations arrive, the line extends from the last connected hop after earlier probes have replied or timed out. Each new stretch takes 0.5 to 1 second depending on its geographic length. Internal addresses stay in the hop table. All located IPs are marked, with the most recently responding geolocated IP at each hop forming the path and the confirmed target preferred in the final hop. Green `●` marks the start, yellow `●` intermediate nodes, and red `▲` the confirmed destination. A new moving dash starts every 0.6 seconds and travels from the start to the destination. The selected hop blinks twice per second and emits same-colored ripple rings on the map. A reachable direct-probe destination after the hop limit appears as `?` in the table. When a hop has multiple responding nodes, each node gets its own row; only the first row shows the hop number, while subsequent rows leave the Hop column blank and keep IP addresses left-aligned.
@@ -576,6 +579,7 @@ pingx -g 1.1.1.1
 pingx geo fetch
 pingx config set output text
 pingx config set ping.interval 0.5
+pingx config set ping.chart_style braille
 pingx config set ping.header '["User-Agent: pingx"]'
 pingx config set traceroute.max_hops 48
 pingx config set geo.token TOKEN
@@ -615,6 +619,8 @@ pingx config del ping.timeout
 # timestamp_format = "unix"
 # Final result sort order: "default", "loss", "avg", or "mdev".
 # sort = "default"
+# Single-target Ping chart style: "line", "braille", or "bar".
+# chart_style = "braille"
 # HTTP headers. Add one string per header.
 # header = []
 # ICMP and UDP payload size in bytes.
@@ -647,7 +653,7 @@ pingx config del ping.timeout
 下面列出根命令的 Ping 参数。
 
 - `-o` / `--output` 选择 `tui`、`text` 或 `json`，默认 `tui`。可在 `~/.config/pingx/config.toml` 设置 `output = "text"` 或其他模式来修改默认值。命令行 `-o` 优先于配置文件。`text` 对应原来的非 TUI 输出。
-- Ping 界面按地址显示随绘图区宽度调整的历史窗口和平滑延迟曲线。标准 120×30 布局显示 30 个包，绘图区越宽，显示的历史越多，最多保留 1,024 个样本。横轴使用探测序号，绘图区用满可用高度，线性延迟轴自动调整范围以容纳窗口内的所有回包。TUI 会忽略 `-c` 和 `-w`，探测持续到主动退出。参与探测的地址多于一个时，默认显示全部曲线，并展示 `Packets`（`send/recv`）和 `Rtt`（`max/min`）面板；方向键可查看单个地址，此时增加 `Stat`（`avg/loss`）和 `Wave`（`jitter/mdev`）面板，按 `a` 切换全部曲线。按 `s` 会在 `default`、`loss`、`avg`、`mdev` 之间循环，初始顺序来自 `--sort`。各指标模式的优先级与 CLI 一致，显示顺序每秒刷新一次。Targets 标题会显示当前排序方式。选中单个地址时，按 `r` 可追踪该地址。只有一个探测地址时直接显示该目标视图，不响应 `a`，底部也不显示 `s`。四个面板通常显示在一行，在高窄屏或可用宽度不足时采用两列、两行布局。每个面板内的名称和数值分别按左右边界对齐。间隔参数显示在标题中，持续时间靠右显示。窗口外迟到的回包仍计入统计，域名会始终在括号中显示解析后的 IP，即使只有一个地址。
+- Ping 界面按地址显示随绘图区宽度调整的历史窗口。折线图在标准 120×30 布局下显示 30 个包，绘图区越宽，显示的历史越多，最多保留 1,024 个样本。横轴使用探测序号，绘图区用满可用高度，线性延迟轴自动调整范围以容纳窗口内的所有回包。TUI 会忽略 `-c` 和 `-w`，探测持续到主动退出。参与探测的地址多于一个时，默认显示全部平滑曲线，并展示 `Packets`（`send/recv`）和 `Rtt`（`max/min`）面板；方向键可查看单个地址，此时增加 `Stat`（`avg/loss`）和 `Wave`（`jitter/mdev`）面板，按 `a` 切换全部曲线。选中单个地址时，可通过 `ping.chart_style` 使用渐变折线图、盲文字符柱或八级方块柱；该设置不影响全部目标视图。按 `s` 会在 `default`、`loss`、`avg`、`mdev` 之间循环，初始顺序来自 `--sort`。各指标模式的优先级与 CLI 一致，显示顺序每秒刷新一次。Targets 标题会显示当前排序方式。选中单个地址时，按 `r` 可追踪该地址。只有一个探测地址时直接显示该目标视图，不响应 `a`，底部也不显示 `s`。四个面板通常显示在一行，在高窄屏或可用宽度不足时采用两列、两行布局。每个面板内的名称和数值分别按左右边界对齐。间隔参数显示在标题中，持续时间靠右显示。窗口外迟到的回包仍计入统计，域名会始终在括号中显示解析后的 IP，即使只有一个地址。
 - Ping 选中单个地址时，波形图右上角显示本地 GeoIP 数据库中的 `城市, 地区, 国家`。缺失字段显示为 `-`，没有可用数据库记录时显示 `unknown location`。
 - 路由追踪界面持续探测，默认每秒轮询一次。探测范围以已确认的目标跳数为上限，连续三次未确认到达时重新探到 `--max-hops`。地图下方的 `Packets`、`Rtt`、`Stat` 和 `Wave` 面板显示所选跳的统计，布局和指标与 Ping 选中单个地址时一致。统计按 TTL 累计，同一跳的多个响应节点共享这些统计。
 - traceroute 地图使用内置 Natural Earth 1:50m 国界数据。缺失跳收到回复，或某跳最近回复的可定位节点发生变化时，地图会重画路径。同国路线展示该国全貌，跨国路线按已结算 TTL 顺序连续取景。前序探测收到回复或超时后，连线再从上一段末尾延伸。每批新增路径按累计地理距离用 0.5 至 1 秒画完。内部地址保留在节点表中。全部可定位 IP 都标点，每跳用最近回复的可定位 IP 连线，最后一跳优先使用已确认的目标 IP。绿色 `●` 表示起点、黄色 `●` 表示中间节点、红色 `▲` 表示确认终点，每 0.6 秒会从起点产生一条新的移动短划线，并沿路线流向终点，选中的节点会以每秒两次的频率闪烁，并显示同色扩散波纹。超出跳数上限后的直连探测若收到目标响应，节点表以 `?` 展示终点。同一跳有多个响应节点时，每个节点单独占一行，跳数只在首行显示，后续行的 Hop 列留空，IP 地址列保持左对齐。

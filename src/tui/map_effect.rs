@@ -136,29 +136,17 @@ fn ripple_points(longitude: f64, latitude: f64, radius_x: f64, radius_y: f64) ->
 }
 
 fn fade_color(color: Color, opacity: f64) -> Color {
-    let opacity = opacity.clamp(0.0, 1.0);
     match color {
-        Color::Rgb(red, green, blue) => {
+        Color::Rgb(..) => {
             let theme = super::theme();
             if !theme.background_enabled {
                 return color;
             }
             let background = match theme.background.unwrap_or(Color::Rgb(0, 0, 0)) {
-                Color::Rgb(red, green, blue) => [red, green, blue],
-                _ => [0, 0, 0],
+                background @ Color::Rgb(..) => background,
+                _ => Color::Rgb(0, 0, 0),
             };
-            let foreground = [red, green, blue];
-            Color::Rgb(
-                (f64::from(background[0])
-                    + (f64::from(foreground[0]) - f64::from(background[0])) * opacity)
-                    .round() as u8,
-                (f64::from(background[1])
-                    + (f64::from(foreground[1]) - f64::from(background[1])) * opacity)
-                    .round() as u8,
-                (f64::from(background[2])
-                    + (f64::from(foreground[2]) - f64::from(background[2])) * opacity)
-                    .round() as u8,
-            )
+            theme::mix_rgb(background, color, opacity)
         }
         color => color,
     }
@@ -175,6 +163,8 @@ mod tests {
         assert_eq!(fade_color(source, 0.0), Color::Rgb(253, 246, 227));
         assert_eq!(fade_color(source, 1.0), source);
         assert_eq!(fade_color(source, 0.5), Color::Rgb(227, 173, 139));
+        assert_eq!(fade_color(source, -1.0), fade_color(source, 0.0));
+        assert_eq!(fade_color(source, 2.0), source);
 
         super::super::theme::set_active(crate::cli::ThemeName::Default, true);
         assert_eq!(fade_color(source, 0.0), Color::Rgb(17, 17, 17));

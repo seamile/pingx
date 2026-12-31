@@ -1,10 +1,12 @@
 use super::*;
+use crate::config::PingChartStyle;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::Modifier;
 use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::canvas::{Canvas, Line as CanvasLine, Points};
-use ratatui::widgets::{List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Axis, Chart, Dataset, GraphType, List, ListItem, ListState, Paragraph};
 
 type Segment = Vec<(f64, f64)>;
 type Series = Vec<(usize, Vec<Segment>)>;
@@ -112,7 +114,16 @@ pub(super) fn sort_order(state: &PingState, mode: crate::cli::SortMode) -> Vec<u
     })
 }
 
+#[cfg(test)]
 pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
+    draw_ping_with_style(frame, state, PingChartStyle::default());
+}
+
+pub(super) fn draw_ping_with_style(
+    frame: &mut Frame,
+    state: &PingState,
+    chart_style: PingChartStyle,
+) {
     if draw_minimum_size_notice(frame) {
         return;
     }
@@ -133,7 +144,7 @@ pub(super) fn draw_ping(frame: &mut Frame, state: &PingState) {
         Some(format!("time {:.3} s", elapsed / 1000.0)),
     );
     draw_targets(frame, state, layout.targets, layout.portrait);
-    draw_chart(frame, state, layout.chart);
+    draw_chart(frame, state, layout.chart, chart_style);
     let stats = if state.show_all {
         all_statistics(&state.stats)
     } else {
@@ -259,6 +270,14 @@ fn sample_count(plot_width: u16) -> u64 {
         .clamp(6, MAX_STORED_SAMPLES)
 }
 
+fn latency_sample_count(plot_width: u16, style: PingChartStyle) -> u64 {
+    let count = match style {
+        PingChartStyle::Braille => u64::from(plot_width),
+        PingChartStyle::Line | PingChartStyle::Bar => u64::from(plot_width).div_ceil(2),
+    };
+    count.clamp(1, MAX_STORED_SAMPLES)
+}
+
 fn window(state: &PingState, count: u64) -> (u64, u64) {
     let latest = if state.show_all {
         state.latest.iter().copied().max().unwrap_or(0)
@@ -311,14 +330,44 @@ fn y_bounds(series: &Series) -> [f64; 2] {
         (min.min(value), max.max(value))
     });
     [
-        (min / 10.0).floor() * 10.0,
-        (max / 10.0).ceil() * 10.0 + 10.0,
+        ((min / 10.0).floor() * 10.0 - 30.0).max(0.0),
+        (max / 10.0).ceil() * 10.0 + 20.0,
     ]
 }
 
 fn x_ticks(first: u64, count: u64) -> impl Iterator<Item = u64> {
     let stride = (count / 6).max(1);
-    (0..6).map(move |index| first + index * stride)
+    (0..6)
+        .map(move |index| index * stride)
+        .take_while(move |offset| *offset < count)
+        .map(move |offset| first + offset)
+}
+
+fn y_axis_ticks(bounds: [f64; 2], height: u16) -> Vec<(f64, u16)> {
+    if height <= 1 {
+        return Vec::new();
+    }
+    let max_row = height - 1;
+    let row_step = max_row.div_ceil(6).max(2);
+    (0..=max_row)
+        .step_by(usize::from(row_step))
+        .map(|offset| {
+            let value =
+                bounds[0] + f64::from(offset) / f64::from(max_row) * (bounds[1] - bounds[0]);
+            (value, max_row - offset)
+        })
+        .collect()
+}
+
+fn y_axis_label(value: f64) -> String {
+    format!("{value:.1}").trim_end_matches(".0").to_owned()
+}
+
+fn latency_column(slot: usize, plot_width: u16, style: PingChartStyle) -> u16 {
+    let step = if style == PingChartStyle::Bar { 2 } else { 1 };
+    let count = latency_sample_count(plot_width, style) as u16;
+    let span = count.saturating_sub(1) * step + 1;
+    plot_width.saturating_sub(span) / 2 + slot as u16 * step
 }
 
 fn chart_plot(inner: Rect, label_width: u16, location_rows: u16) -> Rect {
@@ -348,57 +397,272 @@ fn selected_location(state: &PingState) -> Option<&str> {
     }
 }
 
-fn draw_chart(frame: &mut Frame, state: &PingState, area: Rect) {
+fn latency_color(rtt: f64, palette: [Color; 5]) -> Color {
+    const STOPS: [(f64, usize); 5] = [(10.0, 0), (50.0, 1), (100.0, 2), (150.0, 3), (300.0, 4)];
+    if rtt <= STOPS[0].0 {
+        return palette[0];
+    }
+    for pair in STOPS.windows(2) {
+        let (start, start_color) = pair[0];
+        let (end, end_color) = pair[1];
+        if rtt <= end {
+            let amount = (rtt - start) / (end - start);
+            return theme::mix_rgb(palette[start_color], palette[end_color], amount);
+        }
+    }
+    palette[4]
+}
+
+fn latency_bar_glyph(units: usize, row: usize, rows: usize) -> Option<char> {
+    const PARTIAL: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let full = units / 8;
+    let remainder = units % 8;
+    let from_bottom = rows.checked_sub(row + 1)?;
+    if remainder == 0 {
+        return (from_bottom < full).then(|| {
+            if from_bottom + 1 == full {
+                '█'
+            } else {
+                '▆'
+            }
+        });
+    }
+    if from_bottom < full {
+        Some('▆')
+    } else if from_bottom == full {
+        Some(PARTIAL[remainder - 1])
+    } else {
+        None
+    }
+}
+
+fn latency_row_rtt(row: usize, rows: usize, bounds: [f64; 2]) -> f64 {
+    let fraction = (row as f64 + 0.5) / rows as f64;
+    bounds[1] - fraction * (bounds[1] - bounds[0])
+}
+
+fn latency_bar_height(rtt: f64, bounds: [f64; 2], total_units: usize) -> usize {
+    if total_units == 0 {
+        return 0;
+    }
+    let value = rtt.clamp(bounds[0], bounds[1]);
+    let fraction = (value - bounds[0]) / (bounds[1] - bounds[0]);
+    (fraction * total_units as f64)
+        .round()
+        .clamp(1.0, total_units as f64) as usize
+}
+
+fn braille_bar_glyph(filled_rows: usize) -> Option<char> {
+    let bits = match filled_rows {
+        0 => return None,
+        1 => 0x40,
+        2 => 0x44,
+        3 => 0x46,
+        _ => 0x47,
+    };
+    char::from_u32(0x2800 | bits)
+}
+
+fn draw_latency_bars(
+    buffer: &mut Buffer,
+    plot: Rect,
+    series: &Series,
+    bounds: [f64; 2],
+    first: u64,
+    style: PingChartStyle,
+) {
+    let columns = usize::from(plot.width);
+    let rows = usize::from(plot.height);
+    if columns == 0 || rows == 0 {
+        return;
+    }
+    let mut heights = vec![None; columns];
+    let bar_count = latency_sample_count(plot.width, style) as usize;
+    let units_per_row = if style == PingChartStyle::Braille {
+        4
+    } else {
+        8
+    };
+    for (_, segments) in series {
+        for segment in segments {
+            for &(sequence, rtt) in segment {
+                let slot = (sequence - first as f64).round();
+                if slot < 0.0 || slot >= bar_count as f64 {
+                    continue;
+                }
+                let column = usize::from(latency_column(slot as usize, plot.width, style));
+                heights[column] = Some(latency_bar_height(rtt, bounds, rows * units_per_row));
+            }
+        }
+    }
+    let palette = theme().latency;
+    for row in 0..rows {
+        let color = latency_color(latency_row_rtt(row, rows, bounds), palette);
+        for column in 0..columns {
+            let Some(units) = heights[column] else {
+                continue;
+            };
+            let glyph = if style == PingChartStyle::Braille {
+                let from_bottom = rows - row - 1;
+                braille_bar_glyph(units.saturating_sub(from_bottom * 4).min(4))
+            } else {
+                latency_bar_glyph(units, row, rows)
+            };
+            let Some(glyph) = glyph else { continue };
+            let cell = &mut buffer[(plot.x + column as u16, plot.y + row as u16)];
+            cell.set_char(glyph);
+            cell.set_fg(color);
+        }
+    }
+}
+
+fn draw_builtin_latency_line(
+    frame: &mut Frame,
+    plot: Rect,
+    series: &Series,
+    bounds: [f64; 2],
+    first: u64,
+    last: u64,
+) {
+    let palette = theme().latency;
+    let mut lines = Vec::new();
+    for (_, segments) in series {
+        for segment in segments {
+            for pair in segment.windows(2) {
+                let columns = (pair[1].0 - pair[0].0).abs() / (last - first) as f64
+                    * (f64::from(plot.width) * 2.0 - 1.0);
+                let rows = (pair[1].1 - pair[0].1).abs() / (bounds[1] - bounds[0])
+                    * (f64::from(plot.height) * 4.0 - 1.0);
+                let subdivisions = columns.max(rows).ceil().max(1.0) as usize;
+                let point = |step: usize| {
+                    let fraction = step as f64 / subdivisions as f64;
+                    (
+                        pair[0].0 + (pair[1].0 - pair[0].0) * fraction,
+                        pair[0].1 + (pair[1].1 - pair[0].1) * fraction,
+                    )
+                };
+                for step in 0..subdivisions {
+                    lines.push([point(step), point(step + 1)]);
+                }
+            }
+        }
+    }
+    let mut datasets: Vec<_> = lines
+        .iter()
+        .map(|line| {
+            Dataset::default()
+                .marker(Marker::Braille)
+                .graph_type(GraphType::Line)
+                .style(Style::default().fg(latency_color((line[0].1 + line[1].1) / 2.0, palette)))
+                .data(line)
+        })
+        .collect();
+    for (_, segments) in series {
+        for segment in segments {
+            for point in segment {
+                datasets.push(
+                    Dataset::default()
+                        .marker(Marker::Braille)
+                        .graph_type(GraphType::Scatter)
+                        .style(Style::default().fg(latency_color(point.1, palette)))
+                        .data(std::slice::from_ref(point)),
+                );
+            }
+        }
+    }
+    let background = theme().background.unwrap_or(Color::Reset);
+    frame.render_widget(
+        Chart::new(datasets)
+            .x_axis(Axis::default().bounds([first as f64, last as f64]))
+            .y_axis(Axis::default().bounds(bounds))
+            .style(Style::default().bg(background))
+            .legend_position(None),
+        plot,
+    );
+}
+
+fn draw_chart(frame: &mut Frame, state: &PingState, area: Rect, chart_style: PingChartStyle) {
     let block = panel("Latency (ms)");
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let initial_count = sample_count(inner.width.saturating_sub(5));
-    let label_width =
-        (format!("{:.0}", y_bounds(&visible_series(state, initial_count))[1]).len() as u16 + 1)
-            .max(4);
     let location = selected_location(state);
     let location_rows = if location.is_some() { 2 } else { 0 };
-    let plot = chart_plot(inner, label_width, location_rows);
-    if plot.width < 4 || plot.height < 2 {
-        return;
-    }
-    let count = sample_count(plot.width);
-    let series = visible_series(state, count);
-    let bounds = y_bounds(&series);
+    let mut label_width = 4;
+    let (plot, count, series, bounds, ticks) = loop {
+        let plot = chart_plot(inner, label_width, location_rows);
+        if plot.width < 4 || plot.height < 2 {
+            return;
+        }
+        let count = if state.show_all {
+            sample_count(plot.width)
+        } else {
+            latency_sample_count(plot.width, chart_style)
+        };
+        let series = visible_series(state, count);
+        let bounds = y_bounds(&series);
+        let ticks = y_axis_ticks(bounds, plot.height);
+        let required_width = ticks
+            .iter()
+            .map(|(value, _)| y_axis_label(*value).len() as u16 + 1)
+            .max()
+            .unwrap_or(4);
+        if required_width <= label_width {
+            break (plot, count, series, bounds, ticks);
+        }
+        label_width = required_width;
+    };
     let (first, last) = window(state, count);
-    frame.render_widget(
-        Canvas::default()
-            .background_color(theme().background.unwrap_or(Color::Reset))
-            .marker(Marker::Braille)
-            .x_bounds([first as f64, last as f64])
-            .y_bounds(bounds)
-            .paint(|context| {
-                for (index, segments) in &series {
-                    for segment in segments {
-                        let points = pchip(
-                            segment,
-                            (usize::from(plot.width) * 2 / (count as usize - 1)).max(3),
-                        );
-                        if points.len() == 1 {
-                            context.draw(&Points {
-                                coords: &points,
-                                color: color(*index),
-                            });
-                        }
-                        for pair in points.windows(2) {
-                            context.draw(&CanvasLine {
-                                x1: pair[0].0,
-                                y1: pair[0].1,
-                                x2: pair[1].0,
-                                y2: pair[1].1,
-                                color: color(*index),
-                            });
+    if state.show_all {
+        frame.render_widget(
+            Canvas::default()
+                .background_color(theme().background.unwrap_or(Color::Reset))
+                .marker(Marker::Braille)
+                .x_bounds([first as f64, last as f64])
+                .y_bounds(bounds)
+                .paint(|context| {
+                    for (index, segments) in &series {
+                        for segment in segments {
+                            let points = pchip(
+                                segment,
+                                (usize::from(plot.width) * 2 / (count as usize - 1)).max(3),
+                            );
+                            if points.len() == 1 {
+                                context.draw(&Points {
+                                    coords: &points,
+                                    color: color(*index),
+                                });
+                            }
+                            for pair in points.windows(2) {
+                                context.draw(&CanvasLine {
+                                    x1: pair[0].0,
+                                    y1: pair[0].1,
+                                    x2: pair[1].0,
+                                    y2: pair[1].1,
+                                    color: color(*index),
+                                });
+                            }
                         }
                     }
-                }
-            }),
-        plot,
-    );
+                }),
+            plot,
+        );
+    } else {
+        match chart_style {
+            PingChartStyle::Line => {
+                draw_builtin_latency_line(frame, plot, &series, bounds, first, last);
+            }
+            PingChartStyle::Braille | PingChartStyle::Bar => {
+                draw_latency_bars(
+                    frame.buffer_mut(),
+                    plot,
+                    &series,
+                    bounds,
+                    first,
+                    chart_style,
+                );
+            }
+        }
+    }
     let buffer = frame.buffer_mut();
     let axis_style = Style::default().fg(theme().border);
     for row in plot.y..plot.bottom() {
@@ -408,23 +672,29 @@ fn draw_chart(frame: &mut Frame, state: &PingState, area: Rect) {
         buffer.set_string(column, plot.bottom(), "─", axis_style);
     }
     buffer.set_string(plot.x - 1, plot.bottom(), "└", axis_style);
-    let steps = ((bounds[1] - bounds[0]) / 10.0).round() as u64;
-    let stride = steps.div_ceil(u64::from((plot.height / 2).max(1))).max(1);
-    for step in (0..=steps).step_by(stride as usize) {
-        let value = bounds[0] + step as f64 * 10.0;
-        let row = plot.bottom()
-            - 1
-            - ((value - bounds[0]) / (bounds[1] - bounds[0]) * f64::from(plot.height - 1)).round()
-                as u16;
-        let label = format!("{value:>width$.0}", width = usize::from(label_width - 1));
-        buffer.set_string(inner.x, row, label, Style::default().fg(theme().secondary));
+    for (value, row) in ticks {
+        let label = format!(
+            "{:>width$}",
+            y_axis_label(value),
+            width = usize::from(label_width - 1)
+        );
+        buffer.set_string(
+            inner.x,
+            plot.y + row,
+            label,
+            Style::default().fg(theme().secondary),
+        );
     }
     let mut occupied_until = plot.x;
     for sequence in x_ticks(first, count) {
-        let column = plot.x
-            + ((sequence - first) as f64 / (count - 1) as f64
+        let offset = if !state.show_all && chart_style != PingChartStyle::Line {
+            latency_column((sequence - first) as usize, plot.width, chart_style)
+        } else {
+            ((sequence - first) as f64 / (count - 1) as f64
                 * f64::from(plot.width.saturating_sub(1)))
-            .round() as u16;
+            .round() as u16
+        };
+        let column = plot.x + offset;
         let label = sequence.to_string();
         if column >= occupied_until && column + label.len() as u16 <= inner.right() {
             buffer.set_string(
@@ -748,11 +1018,34 @@ mod tests {
             x_ticks(12, 30).collect::<Vec<_>>(),
             vec![12, 17, 22, 27, 32, 37]
         );
-        assert_eq!(y_bounds(&visible_series(&state, 30)), [10.0, 60.0]);
+        assert_eq!(y_bounds(&visible_series(&state, 30)), [0.0, 70.0]);
         state.show_all = false;
         state.selected = 1;
         assert_eq!(window(&state, 30), (1, 30));
-        assert_eq!(y_bounds(&visible_series(&state, 30)), [10.0, 30.0]);
+        assert_eq!(y_bounds(&visible_series(&state, 30)), [0.0, 40.0]);
+    }
+
+    #[test]
+    fn y_axis_labels_use_equal_visual_spacing() {
+        for bounds in [[0.0, 50.0], [0.0, 100.0], [140.0, 260.0], [0.0, 600.0]] {
+            for height in 2..=40 {
+                let ticks = y_axis_ticks(bounds, height);
+                assert_eq!(ticks[0], (bounds[0], height - 1));
+                let row_step = (height - 1).div_ceil(6).max(2);
+                for pair in ticks.windows(2) {
+                    assert_eq!(pair[0].1 - pair[1].1, row_step);
+                }
+                for (value, row) in ticks {
+                    let expected_row =
+                        (bounds[1] - value) / (bounds[1] - bounds[0]) * f64::from(height - 1);
+                    assert!((expected_row - f64::from(row)).abs() < 1e-10);
+                    let label_value: f64 = y_axis_label(value).parse().unwrap();
+                    assert!((label_value - value).abs() <= 0.05 + 1e-10);
+                }
+            }
+        }
+        assert!(y_axis_ticks([0.0, 10.0], 0).is_empty());
+        assert!(y_axis_ticks([0.0, 10.0], 1).is_empty());
     }
 
     #[test]
@@ -898,11 +1191,22 @@ mod tests {
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 100)).unwrap();
         terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
         let layout = ping_layout(Rect::new(0, 0, 80, 100), true, state.addresses.len());
-        let plot = chart_plot(panel("Latency (ms)").inner(layout.chart), 4, 0);
         let buffer = terminal.backend().buffer();
-        assert_eq!(buffer[(plot.x - 1, plot.bottom())].symbol(), "└");
-        let (x, y) = find_text(buffer, "510").unwrap();
-        assert_eq!((x, y), (plot.x - 4, plot.y));
+        let inner = panel("Latency (ms)").inner(layout.chart);
+        let (axis_x, axis_y) = find_text(buffer, "└").unwrap();
+        let plot = chart_plot(inner, axis_x + 1 - inner.x, 0);
+        assert_eq!(plot.bottom(), axis_y);
+        let bounds = y_bounds(&visible_series(&state, sample_count(plot.width)));
+        for (value, row) in y_axis_ticks(bounds, plot.height) {
+            let label = y_axis_label(value);
+            let column = axis_x - label.len() as u16;
+            for (offset, character) in label.chars().enumerate() {
+                assert_eq!(
+                    buffer[(column + offset as u16, plot.y + row)].symbol(),
+                    character.to_string()
+                );
+            }
+        }
         assert!((plot.y..plot.y + 4).any(|row| {
             (plot.x..plot.right())
                 .any(|x| buffer[(x, row)].fg == color(0) && buffer[(x, row)].symbol() != " ")
@@ -913,8 +1217,12 @@ mod tests {
         }
         terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
         let buffer = terminal.backend().buffer();
-        assert!(find_text(buffer, "510").is_none());
-        assert_eq!(find_text(buffer, "40").unwrap().1, plot.y);
+        assert!(find_text(buffer, "500").is_none());
+        assert!((plot.y..plot.y + 4).all(|row| {
+            (plot.x..plot.right()).all(|column| {
+                buffer[(column, row)].fg != color(0) || buffer[(column, row)].symbol() == " "
+            })
+        }));
     }
 
     #[test]
@@ -929,6 +1237,381 @@ mod tests {
         assert_eq!(
             y_bounds(&visible_series(&PingState::default(), 30)),
             [0.0, 10.0]
+        );
+    }
+
+    #[test]
+    fn latency_colors_anchor_and_interpolate_rtt() {
+        let palette = theme().latency;
+        for (rtt, expected) in [
+            (0.0, palette[0]),
+            (10.0, palette[0]),
+            (50.0, palette[1]),
+            (100.0, palette[2]),
+            (150.0, palette[3]),
+            (300.0, palette[4]),
+            (1000.0, palette[4]),
+        ] {
+            assert_eq!(latency_color(rtt, palette), expected, "rtt {rtt}");
+        }
+        for (rtt, start, end) in [
+            (30.0, palette[0], palette[1]),
+            (75.0, palette[1], palette[2]),
+            (125.0, palette[2], palette[3]),
+            (225.0, palette[3], palette[4]),
+        ] {
+            let expected = theme::mix_rgb(start, end, 0.5);
+            assert_eq!(latency_color(rtt, palette), expected, "rtt {rtt}");
+            assert_ne!(expected, start);
+            assert_ne!(expected, end);
+        }
+        assert_ne!(latency_color(49.0, palette), palette[1]);
+        assert_ne!(latency_color(51.0, palette), palette[1]);
+    }
+
+    #[test]
+    fn latency_bars_leave_missing_samples_empty() {
+        let plot = Rect::new(10, 10, 4, 1);
+        let mut buffer = Buffer::empty(plot);
+        let series = vec![(0, vec![vec![(2.0, 100.0)]])];
+        draw_latency_bars(
+            &mut buffer,
+            plot,
+            &series,
+            [0.0, 100.0],
+            1,
+            PingChartStyle::Bar,
+        );
+        assert_eq!(buffer[(plot.x, plot.y)].symbol(), " ");
+        assert_eq!(buffer[(plot.x + 2, plot.y)].symbol(), "█");
+        assert_eq!(buffer[(plot.x + 3, plot.y)].symbol(), " ");
+    }
+
+    #[test]
+    fn latency_bars_show_low_rtt_replies_and_leave_gaps_empty() {
+        let plot = Rect::new(10, 10, 8, 12);
+        let series = vec![(0, vec![vec![(1.0, 0.0), (2.0, 0.1)], vec![(4.0, 0.05)]])];
+        for style in [PingChartStyle::Braille, PingChartStyle::Bar] {
+            let mut buffer = Buffer::empty(plot);
+            draw_latency_bars(&mut buffer, plot, &series, [0.0, 30.0], 1, style);
+            let expected = if style == PingChartStyle::Braille {
+                "\u{2840}"
+            } else {
+                "▁"
+            };
+            for slot in 0..4 {
+                let column = plot.x + latency_column(slot, plot.width, style);
+                assert_eq!(
+                    buffer[(column, plot.bottom() - 1)].symbol(),
+                    if slot == 2 { " " } else { expected }
+                );
+            }
+        }
+        assert_eq!(latency_bar_height(0.1, [0.0, 30.0], 0), 0);
+    }
+
+    #[test]
+    fn latency_bars_and_ticks_share_columns_at_even_and_odd_widths() {
+        let mut state = state();
+        state.show_all = false;
+        for sequence in 1..=80 {
+            record_sample(&mut state, 0, sequence, Some(100.0));
+        }
+        for width in 70..=85 {
+            for style in [PingChartStyle::Braille, PingChartStyle::Bar] {
+                let mut terminal =
+                    Terminal::new(ratatui::backend::TestBackend::new(width, 24)).unwrap();
+                terminal
+                    .draw(|frame| draw_chart(frame, &state, frame.area(), style))
+                    .unwrap();
+                let buffer = terminal.backend().buffer();
+                let (axis_x, axis_y) = find_text(buffer, "└").unwrap();
+                let inner = panel("Latency (ms)").inner(buffer.area);
+                let plot = chart_plot(inner, axis_x + 1 - inner.x, 2);
+                let count = latency_sample_count(plot.width, style);
+                let (first, _) = window(&state, count);
+                for sequence in x_ticks(first, count) {
+                    let column =
+                        plot.x + latency_column((sequence - first) as usize, plot.width, style);
+                    assert_ne!(buffer[(column, axis_y - 1)].symbol(), " ");
+                    for (offset, character) in sequence.to_string().chars().enumerate() {
+                        assert_eq!(
+                            buffer[(column + offset as u16, axis_y + 1)].symbol(),
+                            character.to_string()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn latency_bars_clip_samples_and_handle_small_areas() {
+        for style in [PingChartStyle::Braille, PingChartStyle::Bar] {
+            for (width, height) in [(0, 0), (1, 0), (0, 1), (1, 1), (2, 2)] {
+                let plot = Rect::new(0, 0, width, height);
+                let mut buffer = Buffer::empty(plot);
+                let series = vec![(0, vec![vec![(0.0, 100.0), (1.0, 100.0), (100.0, 100.0)]])];
+                draw_latency_bars(&mut buffer, plot, &series, [0.0, 100.0], 1, style);
+                if width > 0 && height > 0 {
+                    assert_ne!(buffer[(0, height - 1)].symbol(), " ");
+                }
+            }
+        }
+        for count in 1..=6 {
+            assert!(x_ticks(10, count).all(|sequence| sequence < 10 + count));
+        }
+    }
+
+    #[test]
+    fn latency_bars_render_block_cells_with_row_gradients() {
+        let plot = Rect::new(10, 10, 4, 4);
+        let mut buffer = Buffer::empty(plot);
+        let series = vec![(0, vec![vec![(2.0, 50.0)]])];
+        let bounds = [0.0, 100.0];
+        draw_latency_bars(&mut buffer, plot, &series, bounds, 1, PingChartStyle::Bar);
+        for row in 0..4 {
+            assert_eq!(buffer[(plot.x, plot.y + row)].symbol(), " ");
+            let symbol = buffer[(plot.x + 2, plot.y + row)].symbol();
+            assert_eq!(
+                symbol,
+                match row {
+                    0 | 1 => " ",
+                    2 => "█",
+                    _ => "▆",
+                }
+            );
+            if row >= 2 {
+                let rtt = latency_row_rtt(usize::from(row), 4, bounds);
+                assert_eq!(
+                    buffer[(plot.x + 2, plot.y + row)].fg,
+                    latency_color(rtt, theme().latency)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn latency_bar_tops_use_scaled_eighth_remainders() {
+        assert_eq!(latency_bar_height(3.125, [0.0, 100.0], 32), 1);
+        assert_eq!(latency_bar_height(21.875, [0.0, 100.0], 32), 7);
+        assert_eq!(latency_bar_height(25.0, [0.0, 100.0], 32), 8);
+        assert_eq!(latency_bar_height(28.125, [0.0, 100.0], 32), 9);
+        assert_eq!(latency_bar_glyph(1, 3, 4), Some('▁'));
+        assert_eq!(latency_bar_glyph(7, 3, 4), Some('▇'));
+        assert_eq!(latency_bar_glyph(8, 3, 4), Some('█'));
+        assert_eq!(latency_bar_glyph(9, 3, 4), Some('▆'));
+        assert_eq!(latency_bar_glyph(9, 2, 4), Some('▁'));
+    }
+
+    #[test]
+    fn latency_bars_keep_even_horizontal_spacing() {
+        let plot = Rect::new(10, 10, 9, 1);
+        let mut buffer = Buffer::empty(plot);
+        let series = vec![(
+            0,
+            vec![(1..=5).map(|sequence| (sequence as f64, 100.0)).collect()],
+        )];
+        draw_latency_bars(
+            &mut buffer,
+            plot,
+            &series,
+            [0.0, 100.0],
+            1,
+            PingChartStyle::Bar,
+        );
+        for column in 0..9 {
+            let expected = if column % 2 == 0 { "█" } else { " " };
+            assert_eq!(
+                buffer[(plot.x + column, plot.y)].symbol(),
+                expected,
+                "column {column}"
+            );
+        }
+    }
+
+    #[test]
+    fn braille_bars_use_one_dot_column_and_adjacent_cells() {
+        let plot = Rect::new(10, 10, 9, 1);
+        let mut buffer = Buffer::empty(plot);
+        let series = vec![(
+            0,
+            vec![(1..=9).map(|sequence| (sequence as f64, 100.0)).collect()],
+        )];
+        draw_latency_bars(
+            &mut buffer,
+            plot,
+            &series,
+            [0.0, 100.0],
+            1,
+            PingChartStyle::Braille,
+        );
+        for column in 0..9 {
+            assert_eq!(
+                buffer[(plot.x + column, plot.y)].symbol(),
+                "\u{2847}",
+                "column {column}"
+            );
+        }
+    }
+
+    #[test]
+    fn braille_bar_tops_use_scaled_dot_rows() {
+        assert_eq!(latency_bar_height(6.25, [0.0, 100.0], 16), 1);
+        assert_eq!(latency_bar_height(12.5, [0.0, 100.0], 16), 2);
+        assert_eq!(latency_bar_height(18.75, [0.0, 100.0], 16), 3);
+        assert_eq!(latency_bar_height(25.0, [0.0, 100.0], 16), 4);
+        assert_eq!(braille_bar_glyph(0), None);
+        assert_eq!(braille_bar_glyph(1), Some('\u{2840}'));
+        assert_eq!(braille_bar_glyph(2), Some('\u{2844}'));
+        assert_eq!(braille_bar_glyph(3), Some('\u{2846}'));
+        assert_eq!(braille_bar_glyph(4), Some('\u{2847}'));
+    }
+
+    #[test]
+    fn selected_target_dispatches_configured_chart_style() {
+        let mut state = state();
+        state.show_all = false;
+        record_sample(&mut state, 0, 1, Some(300.0));
+        for (style, expected) in [
+            (PingChartStyle::Braille, "\u{2847}"),
+            (PingChartStyle::Bar, "▆"),
+        ] {
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 100)).unwrap();
+            terminal
+                .draw(|frame| draw_ping_with_style(frame, &state, style))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            assert!(
+                buffer
+                    .content()
+                    .iter()
+                    .any(|cell| cell.symbol() == expected),
+                "{style:?}"
+            );
+        }
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 100)).unwrap();
+        terminal
+            .draw(|frame| draw_ping_with_style(frame, &state, PingChartStyle::Line))
+            .unwrap();
+        assert!(
+            !terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .any(|cell| cell.symbol() == "▆")
+        );
+    }
+
+    #[test]
+    fn all_targets_render_identically_for_every_configured_chart_style() {
+        let mut state = state();
+        for sequence in 1..=40 {
+            record_sample(&mut state, 0, sequence, Some(20.0 + sequence as f64));
+            record_sample(&mut state, 1, sequence, Some(100.0 - sequence as f64));
+        }
+        let mut expected = None;
+        for style in [
+            PingChartStyle::Line,
+            PingChartStyle::Braille,
+            PingChartStyle::Bar,
+        ] {
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+            terminal
+                .draw(|frame| draw_chart(frame, &state, frame.area(), style))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            if let Some(expected) = &expected {
+                assert_eq!(buffer, expected);
+            } else {
+                expected = Some(buffer.clone());
+            }
+        }
+    }
+
+    #[test]
+    fn selected_target_uses_rtt_gradient_line() {
+        let mut state = state();
+        state.show_all = false;
+        for sequence in 1..=29 {
+            record_sample(&mut state, 0, sequence, Some(5.0));
+        }
+        record_sample(&mut state, 0, 30, Some(350.0));
+        record_sample(&mut state, 0, 31, Some(5.0));
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 100)).unwrap();
+        terminal
+            .draw(|frame| draw_ping_with_style(frame, &state, PingChartStyle::Line))
+            .unwrap();
+        let layout = ping_layout(Rect::new(0, 0, 80, 100), false, state.addresses.len());
+        let plot = chart_plot(panel("Latency (ms)").inner(layout.chart), 4, 2);
+        let palette = theme().latency;
+        let buffer = terminal.backend().buffer();
+        assert!((plot.y..plot.bottom()).any(|row| {
+            (plot.x..plot.right()).any(|column| {
+                buffer[(column, row)].fg == palette[4] && buffer[(column, row)].symbol() != " "
+            })
+        }));
+        assert!((plot.y..plot.bottom()).any(|row| {
+            (plot.x..plot.right()).any(|column| {
+                buffer[(column, row)].fg == palette[0] && buffer[(column, row)].symbol() != " "
+            })
+        }));
+    }
+
+    #[test]
+    fn latency_line_colors_interpolate_between_samples_and_preserve_endpoints() {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(21, 40)).unwrap();
+        let series = vec![(0, vec![vec![(1.0, 5.0), (2.0, 350.0), (3.0, 5.0)]])];
+        terminal
+            .draw(|frame| {
+                draw_builtin_latency_line(frame, frame.area(), &series, [0.0, 370.0], 1, 3)
+            })
+            .unwrap();
+        let palette = theme().latency;
+        let cells: Vec<_> = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .filter(|cell| cell.symbol() != " ")
+            .collect();
+        assert!(cells.iter().any(|cell| cell.fg == palette[0]));
+        assert!(cells.iter().any(|cell| cell.fg == palette[4]));
+        let colors: std::collections::HashSet<_> = cells.iter().map(|cell| cell.fg).collect();
+        assert!(colors.len() > palette.len());
+        for row in 0..10 {
+            for column in 0..21 {
+                let cell = &terminal.backend().buffer()[(column, row)];
+                if cell.symbol() != " " {
+                    assert_ne!(cell.fg, palette[0]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn latency_line_keeps_missing_samples_disconnected() {
+        let mut state = state();
+        state.show_all = false;
+        record_sample(&mut state, 0, 1, Some(10.0));
+        record_sample(&mut state, 0, 2, None);
+        record_sample(&mut state, 0, 3, Some(10.0));
+        let series = visible_series(&state, 3);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(9, 10)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_builtin_latency_line(frame, frame.area(), &series, [0.0, 30.0], 1, 3)
+            })
+            .unwrap();
+        assert!((0..10).all(|row| terminal.backend().buffer()[(4, row)].symbol() == " "));
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .any(|cell| cell.symbol() != " ")
         );
     }
 

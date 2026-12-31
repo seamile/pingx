@@ -32,7 +32,7 @@ mod trace;
 
 use geoip::draw_geoip;
 use notification::Notifications;
-use ping::draw_ping;
+use ping::draw_ping_with_style;
 use trace::draw_trace;
 
 fn theme() -> theme::Theme {
@@ -779,6 +779,35 @@ mod tests {
             AppMode::Ping,
             crate::config::Config::default(),
         )
+    }
+
+    #[test]
+    fn configured_ping_chart_style_reaches_draw_path() {
+        let mut app = switching_app();
+        app.base.config.ping.chart_style = Some(crate::config::PingChartStyle::Bar);
+        update_ping(
+            &mut app.ping,
+            TuiEvent::PingSetup {
+                target: "example.com".into(),
+                protocol: "ICMP".into(),
+                addresses: vec!["example.com (1.2.3.4)".into()],
+                interval_secs: 1.0,
+                sort_mode: crate::cli::SortMode::Default,
+                locations: vec![None],
+                target_refs: vec![],
+            },
+        );
+        record_sample(&mut app.ping, 0, 1, Some(300.0));
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 30)).unwrap();
+        terminal.draw(|frame| draw_app(frame, &app)).unwrap();
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .any(|cell| cell.symbol() == "▆")
+        );
     }
 
     #[test]
@@ -1904,7 +1933,11 @@ fn draw_app(frame: &mut Frame, app: &PingGeoIpApp) {
         );
     }
     match app.mode {
-        AppMode::Ping => draw_ping(frame, &app.ping),
+        AppMode::Ping => draw_ping_with_style(
+            frame,
+            &app.ping,
+            app.base.config.ping.chart_style.unwrap_or_default(),
+        ),
         AppMode::Trace => draw_trace(frame, &app.trace),
         AppMode::GeoIp => draw_geoip(frame, &app.geoip),
     }

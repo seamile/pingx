@@ -5,6 +5,15 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum PingChartStyle {
+    Line,
+    #[default]
+    Braille,
+    Bar,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -26,6 +35,7 @@ pub struct PingConfig {
     pub timestamp: Option<bool>,
     pub timestamp_format: Option<TimestampFormat>,
     pub sort: Option<SortMode>,
+    pub chart_style: Option<PingChartStyle>,
     pub header: Option<Vec<String>>,
     pub size: Option<usize>,
     pub timeout: Option<f64>,
@@ -138,6 +148,7 @@ fn migrate_legacy(value: toml::Value) -> Option<Config> {
     config.ping.timestamp = take_valid(&mut ping, "timestamp");
     config.ping.timestamp_format = take_valid(&mut ping, "timestamp_format");
     config.ping.sort = take_valid(&mut ping, "sort");
+    config.ping.chart_style = take_valid(&mut ping, "chart_style");
     if let Some(headers) = take_valid::<Vec<String>>(&mut ping, "header")
         && crate::utils::parse_headers(&headers).is_ok()
     {
@@ -333,6 +344,9 @@ impl ConfigManager {
                 self.config.ping.timestamp_format = Some(parse_value_enum(value, key)?)
             }
             "ping.sort" => self.config.ping.sort = Some(parse_value_enum(value, key)?),
+            "ping.chart_style" => {
+                self.config.ping.chart_style = Some(parse_value_enum(value, key)?)
+            }
             "ping.header" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -381,6 +395,7 @@ impl ConfigManager {
             "ping.timestamp" => self.config.ping.timestamp.take().is_some(),
             "ping.timestamp_format" => self.config.ping.timestamp_format.take().is_some(),
             "ping.sort" => self.config.ping.sort.take().is_some(),
+            "ping.chart_style" => self.config.ping.chart_style.take().is_some(),
             "ping.header" => self.config.ping.header.take().is_some(),
             "ping.size" => self.config.ping.size.take().is_some(),
             "ping.timeout" => self.config.ping.timeout.take().is_some(),
@@ -422,7 +437,7 @@ impl ConfigManager {
         ));
         output.push_str("[ping]\n");
         output.push_str(&format!(
-            "count = {} [{}]\ninterval = {} [{}]\ndeadline = {} [{}]\nttl = {} [{}]\ntimestamp = {} [{}]\ntimestamp_format = {} [{}]\nsort = {} [{}]\nheader = {} [{}]\nsize = {} [{}]\ntimeout = {} [{}]\n\n",
+            "count = {} [{}]\ninterval = {} [{}]\ndeadline = {} [{}]\nttl = {} [{}]\ntimestamp = {} [{}]\ntimestamp_format = {} [{}]\nsort = {} [{}]\nchart_style = {} [{}]\nheader = {} [{}]\nsize = {} [{}]\ntimeout = {} [{}]\n\n",
             optional_display(self.config.ping.count, "unset"), source(self.config.ping.count.is_some()),
             optional_display(self.config.ping.interval, "1.0"), source(self.config.ping.interval.is_some()),
             optional_display(self.config.ping.deadline, "unset"), source(self.config.ping.deadline.is_some()),
@@ -430,6 +445,7 @@ impl ConfigManager {
             self.config.ping.timestamp.unwrap_or(false), source(self.config.ping.timestamp.is_some()),
             quoted(self.config.ping.timestamp_format.unwrap_or_default().to_possible_value().unwrap().get_name()), source(self.config.ping.timestamp_format.is_some()),
             quoted(self.config.ping.sort.unwrap_or_default().to_possible_value().unwrap().get_name()), source(self.config.ping.sort.is_some()),
+            quoted(self.config.ping.chart_style.unwrap_or_default().to_possible_value().unwrap().get_name()), source(self.config.ping.chart_style.is_some()),
             display_headers(self.config.ping.header.as_deref().unwrap_or_default()), source(self.config.ping.header.is_some()),
             self.config.ping.size.unwrap_or(56), source(self.config.ping.size.is_some()),
             optional_display(self.config.ping.timeout, "1.0"), source(self.config.ping.timeout.is_some()),
@@ -669,6 +685,20 @@ fn render_config(config: &Config) -> String {
         )),
     ));
     output.push_str(&render_field(
+        "# Single-target Ping chart style: \"line\", \"braille\", or \"bar\".\n",
+        "chart_style",
+        config
+            .ping
+            .chart_style
+            .map(|v| quoted(v.to_possible_value().unwrap().get_name())),
+        Some(&quoted(
+            PingChartStyle::default()
+                .to_possible_value()
+                .unwrap()
+                .get_name(),
+        )),
+    ));
+    output.push_str(&render_field(
         "# HTTP headers. Add one string per header.\n",
         "header",
         config.ping.header.as_ref().map(|v| {
@@ -762,6 +792,7 @@ mod tests {
 [ping]
 interval = 0.5
 timestamp = true
+chart_style = "bar"
 [traceroute]
 max_hops = 48
 [geo]
@@ -771,6 +802,7 @@ ipv4_db = "v4.bin""#,
         assert_eq!(config.output, Some(OutputMode::Json));
         assert_eq!(config.ping.interval, Some(0.5));
         assert_eq!(config.ping.timestamp, Some(true));
+        assert_eq!(config.ping.chart_style, Some(PingChartStyle::Bar));
         assert_eq!(config.traceroute.max_hops, Some(48));
         assert_eq!(config.geo.ipv4_db.as_deref(), Some("v4.bin"));
     }
@@ -824,6 +856,7 @@ tui = true
             r#"token = "legacy-token"
 [ping]
 interval = 0.5
+chart_style = "braille"
 [geo]
 ipv4_db = "v4.bin"
 "#,
@@ -832,6 +865,10 @@ ipv4_db = "v4.bin"
 
         let manager = ConfigManager::from_path(path).unwrap();
         assert_eq!(manager.config.ping.interval, Some(0.5));
+        assert_eq!(
+            manager.config.ping.chart_style,
+            Some(PingChartStyle::Braille)
+        );
         assert_eq!(manager.config.geo.token.as_deref(), Some("legacy-token"));
         assert_eq!(manager.config.geo.ipv4_db.as_deref(), Some("v4.bin"));
     }
@@ -935,6 +972,7 @@ unknown_geo = true
         assert!(template.contains("# count = 4"));
         assert!(template.contains("# deadline = 30.0"));
         assert!(template.contains("# size = 40"));
+        assert!(template.contains("# chart_style = \"braille\""));
     }
     #[test]
     fn missing_file_is_read_only_and_lists_defaults() {
@@ -945,6 +983,10 @@ unknown_geo = true
         assert_eq!(
             manager.display_one("ping.timeout").unwrap(),
             "ping.timeout = 1.0 [default]"
+        );
+        assert_eq!(
+            manager.display_one("ping.chart_style").unwrap(),
+            "ping.chart_style = \"braille\" [default]"
         );
         assert_eq!(
             manager.display_one("traceroute.size").unwrap(),
@@ -972,6 +1014,7 @@ unknown_geo = true
             ("ping.timestamp", "true"),
             ("ping.timestamp_format", "iso"),
             ("ping.sort", "mdev"),
+            ("ping.chart_style", "braille"),
             ("ping.header", r#"["User-Agent: pingx", "Accept: */*"]"#),
             ("ping.size", "72"),
             ("ping.timeout", "2"),
@@ -1040,6 +1083,7 @@ unknown_geo = true
             ("output", "yaml"),
             ("theme", "unknown"),
             ("ping.sort", "unknown"),
+            ("ping.chart_style", "sparkline"),
             ("background", "yes"),
             ("geo.token", " "),
             ("geo.ipv4_db", ""),
@@ -1068,6 +1112,7 @@ unknown_geo = true
             "[traceroute]\nmax_hops = 0",
             "[geo]\ntoken = \"\"",
             "[ping]\nheader = [\"invalid\"]",
+            "[ping]\nchart_style = \"sparkline\"",
         ] {
             std::fs::write(&path, content).unwrap();
             assert!(ConfigManager::from_path(path.clone()).is_err(), "{content}");

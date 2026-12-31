@@ -37,6 +37,7 @@ pub(super) struct Theme {
     pub route: Color,
     pub flow: Color,
     pub error_background: Color,
+    pub latency: [Color; 5],
     pub chart: [Color; 8],
     pub chart_count: usize,
     pub indexed_chart: bool,
@@ -44,6 +45,23 @@ pub(super) struct Theme {
 
 fn rgb(value: u32) -> Color {
     Color::Rgb((value >> 16) as u8, (value >> 8) as u8, value as u8)
+}
+
+pub(super) fn mix_rgb(from: Color, to: Color, amount: f64) -> Color {
+    let amount = amount.clamp(0.0, 1.0);
+    let (Color::Rgb(from_red, from_green, from_blue), Color::Rgb(to_red, to_green, to_blue)) =
+        (from, to)
+    else {
+        return if amount < 0.5 { from } else { to };
+    };
+    let mix = |from: u8, to: u8| {
+        (f64::from(from) + (f64::from(to) - f64::from(from)) * amount).round() as u8
+    };
+    Color::Rgb(
+        mix(from_red, to_red),
+        mix(from_green, to_green),
+        mix(from_blue, to_blue),
+    )
 }
 
 macro_rules! palette {
@@ -74,9 +92,9 @@ impl Theme {
             red,
             green,
             yellow,
-            _blue,
+            blue,
             purple,
-            _aqua,
+            aqua,
             orange,
             chart,
         ) = match name {
@@ -666,6 +684,7 @@ impl Theme {
             route: orange,
             flow,
             error_background: background.unwrap_or(rgb(0x401818)),
+            latency: [blue, aqua, green, yellow, red],
             chart,
             chart_count,
             indexed_chart: name == ThemeName::Default,
@@ -703,6 +722,29 @@ mod tests {
     fn all_themes_have_background() {
         for &name in ThemeName::value_variants() {
             assert!(Theme::from_name(name).background.is_some());
+        }
+    }
+
+    #[test]
+    fn latency_palette_uses_semantic_colors_and_ignores_background_state() {
+        let expected = [
+            rgb(0x7fa6c9),
+            rgb(0x8ec07c),
+            rgb(0x34d399),
+            rgb(0xfacc15),
+            rgb(0xf87171),
+        ];
+        assert_eq!(Theme::from_name(ThemeName::Default).latency, expected);
+        for &name in ThemeName::value_variants() {
+            let theme = Theme::from_name(name);
+            assert!(
+                theme
+                    .latency
+                    .iter()
+                    .all(|color| matches!(color, Color::Rgb(..))),
+                "{name:?} latency palette contains a non-RGB color"
+            );
+            assert_eq!(theme.with_background(false).latency, theme.latency);
         }
     }
 
