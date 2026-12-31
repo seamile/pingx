@@ -220,6 +220,7 @@ fn is_exit_key(key: KeyEvent) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     use crossterm::event::KeyModifiers;
