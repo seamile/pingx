@@ -37,7 +37,15 @@ impl Invocation {
         T: Into<std::ffi::OsString> + Clone,
     {
         let invocation = <Self as Parser>::try_parse_from(args)?;
-        if invocation.command.is_some() && invocation.ping != PingArgs::default() {
+        let config_output_only = matches!(invocation.command, Some(Command::Config(_))) && {
+            let mut ping = invocation.ping.clone();
+            ping.output = None;
+            ping == PingArgs::default()
+        };
+        if invocation.command.is_some()
+            && invocation.ping != PingArgs::default()
+            && !config_output_only
+        {
             return Err(clap::Error::raw(
                 clap::error::ErrorKind::ArgumentConflict,
                 "Ping options and targets cannot precede a subcommand. Place its options after the subcommand.",
@@ -75,7 +83,7 @@ pub enum Command {
         subcommand_precedence_over_arg = true
     )]
     Geo(GeoArgs),
-    /// Read and edit configuration without starting probes.
+    /// Open settings or read and edit configuration without starting probes.
     Config(ConfigCommand),
     #[cfg(target_os = "macos")]
     /// Manage the macOS privileged helper.
@@ -275,9 +283,15 @@ pub struct GeoFetchArgs {
 }
 
 #[derive(Args, Debug, Clone)]
+#[command(
+    after_help = "Run 'pingx config' or 'pingx -o tui config' to open settings. In the TUI, F2 opens settings, F10 saves, and Esc discards changes."
+)]
 pub struct ConfigCommand {
+    /// Output mode for the configuration interface.
+    #[arg(short = 'o', long = "output", value_enum)]
+    pub output: Option<OutputMode>,
     #[command(subcommand)]
-    pub action: ConfigAction,
+    pub action: Option<ConfigAction>,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -428,6 +442,26 @@ pub struct Cli {
     pub background: Option<bool>,
     pub traceroute: bool,
     pub max_hops: u8,
+    pub overrides: CliOverrides,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CliOverrides {
+    pub output: bool,
+    pub theme: bool,
+    pub ping_count: bool,
+    pub ping_interval: bool,
+    pub ping_timeout: bool,
+    pub ping_deadline: bool,
+    pub ping_ttl: bool,
+    pub ping_size: bool,
+    pub ping_sort: bool,
+    pub ping_timestamp: bool,
+    pub ping_timestamp_format: bool,
+    pub ping_headers: bool,
+    pub trace_max_hops: bool,
+    pub trace_size: bool,
+    pub trace_timeout: bool,
 }
 
 impl Cli {
@@ -490,6 +524,61 @@ impl Cli {
     pub fn ping_size(&self) -> usize {
         self.size.unwrap_or(DEFAULT_PING_SIZE)
     }
+
+    pub fn with_config(&self, config: &crate::config::Config) -> Self {
+        let mut cli = self.clone();
+        let overrides = cli.overrides;
+        if !overrides.theme {
+            cli.theme = Some(config.theme.unwrap_or_default());
+        }
+        cli.background = Some(config.background.unwrap_or(true));
+
+        if cli.traceroute {
+            let defaults = TracerouteArgs::default().to_cli(config);
+            if !overrides.trace_max_hops {
+                cli.max_hops = defaults.max_hops;
+            }
+            if !overrides.trace_size {
+                cli.size = defaults.size;
+            }
+            if !overrides.trace_timeout {
+                cli.timeout = defaults.timeout;
+            }
+        } else if !cli.geo {
+            let defaults = PingArgs::default().to_cli(config);
+            if !overrides.ping_count {
+                cli.count = defaults.count;
+            }
+            if !overrides.ping_interval {
+                cli.interval = defaults.interval;
+            }
+            if !overrides.ping_timeout {
+                cli.timeout = defaults.timeout;
+            }
+            if !overrides.ping_deadline {
+                cli.deadline = defaults.deadline;
+            }
+            if !overrides.ping_ttl {
+                cli.ttl = defaults.ttl;
+            }
+            if !overrides.ping_size {
+                cli.size = defaults.size;
+            }
+            if !overrides.ping_sort {
+                cli.sort = defaults.sort;
+            }
+            if !overrides.ping_timestamp {
+                cli.timestamp = defaults.timestamp;
+            }
+            if !overrides.ping_timestamp_format {
+                cli.timestamp_format = defaults.timestamp_format;
+            }
+            if !overrides.ping_headers {
+                cli.headers = defaults.headers;
+            }
+        }
+        cli
+    }
 }
 
 impl PingArgs {
@@ -543,6 +632,21 @@ impl PingArgs {
             background: Some(config.background.unwrap_or(true)),
             traceroute: false,
             max_hops: DEFAULT_TRACEROUTE_MAX_HOPS,
+            overrides: CliOverrides {
+                output: self.output.is_some(),
+                theme: self.theme.is_some(),
+                ping_count: self.count.is_some(),
+                ping_interval: self.interval.is_some(),
+                ping_timeout: self.timeout.is_some(),
+                ping_deadline: self.deadline.is_some(),
+                ping_ttl: self.ttl.is_some(),
+                ping_size: self.size.is_some(),
+                ping_sort: self.sort.is_some(),
+                ping_timestamp: self.timestamp || self.no_timestamp,
+                ping_timestamp_format: self.timestamp_format.is_some(),
+                ping_headers: self.headers.is_some(),
+                ..Default::default()
+            },
         }
     }
 }
@@ -585,6 +689,14 @@ impl TracerouteArgs {
                 .max_hops
                 .or(trace.max_hops)
                 .unwrap_or(DEFAULT_TRACEROUTE_MAX_HOPS),
+            overrides: CliOverrides {
+                output: self.output.is_some(),
+                theme: self.theme.is_some(),
+                trace_max_hops: self.max_hops.is_some(),
+                trace_size: self.size.is_some(),
+                trace_timeout: self.timeout.is_some(),
+                ..Default::default()
+            },
         }
     }
 }
@@ -620,6 +732,11 @@ impl GeoArgs {
             background: Some(config.background.unwrap_or(true)),
             traceroute: false,
             max_hops: DEFAULT_TRACEROUTE_MAX_HOPS,
+            overrides: CliOverrides {
+                output: self.output.is_some(),
+                theme: self.theme.is_some(),
+                ..Default::default()
+            },
         }
     }
 }
@@ -933,7 +1050,8 @@ mod tests {
                 .unwrap()
                 .command,
             Some(Command::Config(ConfigCommand {
-                action: ConfigAction::Set { .. }
+                action: Some(ConfigAction::Set { .. }),
+                ..
             }))
         ));
         assert!(matches!(
@@ -941,7 +1059,8 @@ mod tests {
                 .unwrap()
                 .command,
             Some(Command::Config(ConfigCommand {
-                action: ConfigAction::Get { .. }
+                action: Some(ConfigAction::Get { .. }),
+                ..
             }))
         ));
         assert!(matches!(
@@ -952,6 +1071,24 @@ mod tests {
             }))
         ));
         assert!(parse_invocation(&["geo", "fetch", "1.1.1.1"]).is_err());
+    }
+
+    #[test]
+    fn config_accepts_output_before_or_after_the_subcommand() {
+        for (args, expected) in [
+            (&["config"][..], None),
+            (&["-o", "tui", "config"][..], Some(OutputMode::Tui)),
+            (&["config", "--output=text"][..], Some(OutputMode::Text)),
+        ] {
+            let invocation = parse_invocation(args).unwrap();
+            let Some(Command::Config(command)) = invocation.command else {
+                panic!("expected config command");
+            };
+            assert!(command.action.is_none());
+            assert_eq!(command.output.or(invocation.ping.output), expected);
+        }
+        assert!(parse_invocation(&["-W", "2", "config"]).is_err());
+        assert!(parse_invocation(&["-o", "tui", "geo", "1.1.1.1"]).is_err());
     }
 
     #[test]

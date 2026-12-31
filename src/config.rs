@@ -220,8 +220,25 @@ pub struct ConfigManager {
 
 impl ConfigManager {
     pub fn new() -> Result<Self> {
+        Self::from_path(Self::default_path()?)
+    }
+
+    fn default_path() -> Result<PathBuf> {
         let home = dirs::home_dir().ok_or_else(|| anyhow!("Could not find home directory"))?;
-        Self::from_path(home.join(".config").join("pingx").join("config.toml"))
+        Ok(home.join(".config").join("pingx").join("config.toml"))
+    }
+
+    pub fn open_editor() -> Result<Self> {
+        let config_path = Self::default_path()?;
+        let (config, _) = load_config(&config_path)?;
+        Ok(Self {
+            config_path,
+            config,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.config_path
     }
 
     pub fn from_path(config_path: PathBuf) -> Result<Self> {
@@ -284,23 +301,27 @@ impl ConfigManager {
     }
 
     pub fn update_value(&mut self, key: &str, value: Option<&str>) -> Result<bool> {
+        self.update_values(&[(key, value)])
+    }
+
+    pub fn update_values(&mut self, changes: &[(&str, Option<&str>)]) -> Result<bool> {
         // Validate before creating a directory or acquiring the write lock.
         let mut candidate = self.clone();
-        match value {
-            Some(value) => {
-                candidate.set_value(key, value)?;
-            }
-            None => {
-                candidate.delete_value(key)?;
+        candidate.apply_values(changes)?;
+        self.update_with(|latest| latest.apply_values(changes))
+    }
+
+    fn apply_values(&mut self, changes: &[(&str, Option<&str>)]) -> Result<bool> {
+        let mut changed = false;
+        for &(key, value) in changes {
+            if let Some(value) = value {
+                self.set_value(key, value)?;
+                changed = true;
+            } else {
+                changed |= self.delete_value(key)?;
             }
         }
-        self.update_with(|manager| match value {
-            Some(value) => {
-                manager.set_value(key, value)?;
-                Ok(true)
-            }
-            None => manager.delete_value(key),
-        })
+        Ok(changed)
     }
 
     pub fn save_theme(theme: ThemeName, background: bool) -> Result<()> {
@@ -552,20 +573,7 @@ fn display_headers(headers: &[String]) -> String {
     let values = headers
         .iter()
         .map(|header| {
-            let name = header
-                .split_once(':')
-                .map(|(name, _)| name.trim().to_ascii_lowercase());
-            if matches!(
-                name.as_deref(),
-                Some(
-                    "authorization"
-                        | "proxy-authorization"
-                        | "cookie"
-                        | "set-cookie"
-                        | "x-api-key"
-                        | "api-key"
-                )
-            ) {
+            if sensitive_header(header) {
                 quoted("<redacted>")
             } else {
                 quoted(header)
@@ -574,6 +582,23 @@ fn display_headers(headers: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!("[{values}]")
+}
+
+pub(crate) fn sensitive_header(header: &str) -> bool {
+    let name = header
+        .split_once(':')
+        .map(|(name, _)| name.trim().to_ascii_lowercase());
+    matches!(
+        name.as_deref(),
+        Some(
+            "authorization"
+                | "proxy-authorization"
+                | "cookie"
+                | "set-cookie"
+                | "x-api-key"
+                | "api-key"
+        )
+    )
 }
 
 fn render_unknown(output: &mut String, fields: &toml::Table) {

@@ -50,7 +50,16 @@ async fn main() {
         }
         return;
     }
-    let mut manager = match config::ConfigManager::new() {
+    let bare_config = matches!(
+        invocation.command,
+        Some(Command::Config(cli::ConfigCommand { action: None, .. }))
+    );
+    let config = if bare_config {
+        config::ConfigManager::open_editor()
+    } else {
+        config::ConfigManager::new()
+    };
+    let mut manager = match config {
         Ok(manager) => manager,
         Err(error) => {
             eprintln!("pingx: Failed to read configuration: {error:#}");
@@ -86,12 +95,27 @@ async fn main() {
                 run_probe(args.to_cli(&manager.config)).await;
             }
         },
-        Some(Command::Config(command)) => {
-            if let Err(error) = run_config_command(&mut manager, command.action) {
-                eprintln!("pingx: {error:#}");
-                std::process::exit(2);
+        Some(Command::Config(command)) => match command.action {
+            Some(action) => {
+                if let Err(error) = run_config_command(&mut manager, action) {
+                    eprintln!("pingx: {error:#}");
+                    std::process::exit(2);
+                }
             }
-        }
+            None => {
+                let override_output = command.output.or(invocation.ping.output);
+                let output = override_output
+                    .or(manager.config.output)
+                    .unwrap_or_default();
+                let tui_available = interactive_terminal()
+                    && std::env::var_os("TERM").is_none_or(|term| term != "dumb");
+                if output == cli::OutputMode::Tui && tui_available {
+                    finish_tui(tui::run_config(manager, override_output).await);
+                } else {
+                    print!("{}", manager.display_all());
+                }
+            }
+        },
         #[cfg(target_os = "macos")]
         Some(Command::Helper(_)) => {
             unreachable!("helper commands are handled before configuration")
@@ -142,14 +166,12 @@ fn configure_interface(interface: Option<&str>) {
 }
 
 async fn run_probe(mut args: cli::Cli) {
-    let interactive_terminal = std::io::IsTerminal::is_terminal(&std::io::stdin())
-        && std::io::IsTerminal::is_terminal(&std::io::stdout());
     let (output_mode, fallback_reason) = resolve_output_mode(
         args.output.unwrap_or_default(),
         OutputContext {
             fetch_geo: args.fetch_geo,
             quiet_ping: args.quiet && !args.traceroute && !args.geo,
-            interactive_terminal,
+            interactive_terminal: interactive_terminal(),
         },
     );
     if let Some(reason) = fallback_reason {
@@ -294,6 +316,12 @@ struct OutputContext {
     fetch_geo: bool,
     quiet_ping: bool,
     interactive_terminal: bool,
+}
+
+fn interactive_terminal() -> bool {
+    use std::io::IsTerminal;
+
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
 fn finish_tui(result: anyhow::Result<bool>) {

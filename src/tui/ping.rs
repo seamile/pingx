@@ -152,15 +152,17 @@ pub(super) fn draw_ping_with_style(
     };
     let settled = state.settled.get(state.selected).copied().unwrap_or(0);
     draw_statistics(frame, stats, settled, layout.statistics, state.show_all);
-    let mut shortcuts = vec![("↑/↓", "select target")];
+    let compact = layout.footer.width < 120;
+    let mut shortcuts = vec![("↑/↓", if compact { "target" } else { "select target" })];
     if state.addresses.len() > 1 {
-        shortcuts.push(("a", "toggle all"));
-        shortcuts.push(("s", "cycle sort"));
+        shortcuts.push(("a", if compact { "all" } else { "toggle all" }));
+        shortcuts.push(("s", if compact { "sort" } else { "cycle sort" }));
     }
     if !state.show_all && state.target_refs.get(state.selected).is_some() {
-        shortcuts.push(("r", "traceroute"));
+        shortcuts.push(("r", if compact { "trace" } else { "traceroute" }));
     }
     shortcuts.push(("g", "geoip"));
+    shortcuts.push(("F2", "config"));
     shortcuts.push(("q", "quit"));
     draw_footer(frame, layout.footer, &shortcuts);
     state.notifications.draw(frame);

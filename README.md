@@ -238,6 +238,10 @@ Use each command's `-h` for its own options. Subcommand options belong after the
 
 Configuration is stored in `~/.config/pingx/config.toml`. Values are resolved in the order program defaults, configuration file, and explicitly supplied command-line options. The file uses top-level theme, output, and background values with [ping], [traceroute], and [geo] sections. Use the configuration subcommand to edit it without starting a probe.
 
+Run `pingx config` to open the settings TUI when the configured output is `tui` (the default). Use `pingx -o tui config` or `pingx config -o tui` to override the output setting. With text or JSON output, or without an interactive terminal, `pingx config` lists the configuration like `config ls`. The bare `config` command and settings interface defer legacy migration writes until edited values are saved.
+
+Press F2 from Ping, Traceroute, or GeoIP to open settings while the current session runs. Use Up/Down or click a key to select it. Tab and Shift+Tab cycle values, and you can click any displayed option. Enter or a click opens a text field or header row, and Delete restores the selected key's default. F10 saves and Esc discards. Both return to the previous view, or exit PingX when launched with `config`. Theme and background changes preview in settings. Saving a change to an active probe parameter restarts that probe and resets its statistics. Output mode takes effect on the next invocation.
+
     pingx config set output text
     pingx config set ping.interval 0.5
     pingx config set ping.chart_style braille
@@ -589,6 +593,10 @@ pingx config del ping.timeout
 ```
 
 配置文件为 `~/.config/pingx/config.toml`。显式命令行参数覆盖配置文件，未配置的字段使用程序默认值。顶层配置影响所有模式，`[ping]`、`[traceroute]`、`[geo]` 分别管理对应功能。`quiet`、地址族和协议通过命令行指定。3.0 的 GeoIP token 和数据库路径放入 `[geo]`。
+
+当 `output` 为 `tui`（默认）时，运行 `pingx config` 打开设置界面。也可用 `pingx -o tui config` 或 `pingx config -o tui` 覆盖输出设置。文本、JSON 或非交互终端下，`pingx config` 与 `config ls` 一样列出配置。裸 `config` 命令及设置界面会将旧配置迁移暂存在内存，待保存修改时再写入文件。
+
+在 Ping、Traceroute 或 GeoIP 界面按 F2 打开设置，当前会话在后台继续运行。用上下方向键或鼠标点击选择配置项，用 Tab、Shift+Tab 或鼠标点击选择候选值。按 Enter 或点击输入区可编辑文本或 HTTP Header，按 Delete 恢复当前配置项的默认值。F10 保存，Esc 丢弃，两者均返回原界面。从命令行直接进入时，退出设置即退出 PingX。主题和背景会在设置页预览。保存当前探测实际使用的参数后会重启探测并重置统计，输出模式在下次启动时生效。
 
 `config ls` 显示完整配置路径、所有字段的有效值和来源，`config get KEY` 显示一个字段的有效值和来源。token 与敏感 HTTP header 值脱敏显示。未知配置项会给出提示并忽略；PingX 写回配置时会保留它们。`config del` 删除显式值，使该项恢复默认值。
 

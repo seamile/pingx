@@ -304,6 +304,7 @@ pub(super) fn draw_trace(frame: &mut Frame, state: &TraceState) {
             ("↑/↓", "select hop"),
             ("p", "ping"),
             ("g", "geoip"),
+            ("F2", "config"),
             ("q", "quit"),
         ],
     );

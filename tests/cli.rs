@@ -14,6 +14,33 @@ static TEST_DIR_ID: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(unix)]
 #[test]
+fn bare_config_lists_values_without_a_terminal_and_defers_legacy_migration() {
+    let home = tempfile::tempdir().unwrap();
+    let directory = home.path().join(".config/pingx");
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("config.toml");
+    let original = "ipv4_db = 'old.bin'\noutput = 'json'\n";
+    std::fs::write(&path, original).unwrap();
+    for args in [
+        vec!["config"],
+        vec!["-o", "tui", "config"],
+        vec!["config", "-o", "tui"],
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_pingx"))
+            .env("HOME", home.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("Config file:"));
+        assert!(stdout.contains("ipv4_db = \"old.bin\" [config]"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn config_ls_warns_about_unknown_keys_without_printing_values() {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join(".config/pingx");

@@ -520,6 +520,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 }),
                 traceroute: false,
                 max_hops: crate::cli::DEFAULT_TRACEROUTE_MAX_HOPS,
+                overrides: Default::default(),
             }
         }
     }
@@ -558,6 +559,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 }),
                 traceroute: true,
                 max_hops: self.max_hops,
+                overrides: Default::default(),
             }
         }
     }
@@ -1961,6 +1963,7 @@ trap '/bin/rm -rf "$work"' EXIT HUP INT TERM
                 background: None,
                 traceroute: false,
                 max_hops: crate::cli::DEFAULT_TRACEROUTE_MAX_HOPS,
+                overrides: Default::default(),
             }
         }
 

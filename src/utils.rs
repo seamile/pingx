@@ -836,6 +836,7 @@ mod tests {
             traceroute: false,
             udp: false,
             max_hops: crate::cli::DEFAULT_TRACEROUTE_MAX_HOPS,
+            overrides: Default::default(),
         };
 
         // 1. Basic ICMP (Domain)

@@ -112,7 +112,7 @@ impl Notifications {
     }
 }
 
-fn wrap_words(message: &str, max_width: u16) -> Vec<String> {
+pub(super) fn wrap_words(message: &str, max_width: u16) -> Vec<String> {
     let max_width = usize::from(max_width.max(1));
     let mut lines = Vec::new();
     let mut line = String::new();

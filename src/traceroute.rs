@@ -4,9 +4,9 @@ use anyhow::Context;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-pub(crate) fn validate_trace_target(cli: &Cli, target: std::net::IpAddr) -> Result<()> {
+pub(crate) fn validate_trace_target(cli: &Cli, target: std::net::IpAddr) -> Result<usize> {
     #[cfg(any(unix, windows))]
-    return platform::validate_trace_target(cli, target).map(|_| ());
+    return platform::validate_trace_target(cli, target);
     #[cfg(not(any(unix, windows)))]
     anyhow::bail!("traceroute is unsupported on this platform: {}", target);
 }

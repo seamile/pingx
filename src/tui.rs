@@ -20,6 +20,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+mod config;
 mod geoip;
 mod location;
 mod map;
@@ -30,6 +31,7 @@ mod targets;
 pub(crate) mod theme;
 mod trace;
 
+use config::ConfigEditor;
 use geoip::draw_geoip;
 use notification::Notifications;
 use ping::draw_ping_with_style;
@@ -765,12 +767,15 @@ mod tests {
             trace: TraceState::default(),
             geoip: GeoIpState::default(),
             session: None,
+            active_probe: None,
             session_error: None,
             pending_view: None,
             trace_origin: None,
             geoip_loader: Default::default(),
             prompt: None,
             theme_picker: None,
+            config_editor: None,
+            config_only: false,
         }
     }
 
@@ -1199,9 +1204,9 @@ mod tests {
         start_trace_session(
             &mut app,
             session,
-            TraceOrigin {
+            Some(TraceOrigin {
                 target: target_ref("example.com", "a"),
-            },
+            }),
         )
         .await;
         assert!(receiver.await.is_err());
@@ -1213,6 +1218,110 @@ mod tests {
             app.trace_origin.as_ref().unwrap().target,
             target_ref("example.com", "a")
         );
+    }
+
+    #[test]
+    fn restart_only_depends_on_effective_probe_parameters() {
+        let config: crate::config::Config = toml::from_str(
+            "[ping]\nsize = 96\ntimeout = 3.0\ncount = 4\ndeadline = 30.0\n[traceroute]\nsize = 40\ntimeout = 2.0\nmax_hops = 20\n",
+        ).unwrap();
+        let tcp = crate::cli::Cli::parse_from(["pingx", "-T", "-W", "1", "example.com"]);
+        assert!(!probe_config_changed(&tcp, &tcp.with_config(&config), None));
+        let icmp = crate::cli::Cli::parse_from(["pingx", "-W", "1", "example.com"]);
+        assert!(probe_config_changed(
+            &icmp,
+            &icmp.with_config(&config),
+            None
+        ));
+
+        let trace = crate::cli::Cli::parse_from([
+            "pingx",
+            "traceroute",
+            "-T",
+            "-W",
+            "1",
+            "--max-hops",
+            "32",
+            "192.0.2.1",
+        ]);
+        let next = trace.with_config(&config);
+        assert_eq!(next.max_hops, 32);
+        assert!(!probe_config_changed(
+            &trace,
+            &next,
+            Some("192.0.2.1".parse().unwrap())
+        ));
+    }
+
+    #[tokio::test]
+    async fn settings_return_to_the_previous_mode_and_preserve_the_session_on_discard() {
+        for mode in [AppMode::Ping, AppMode::Trace, AppMode::GeoIp] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("config.toml");
+            let mut app = switching_app();
+            app.mode = mode;
+            app.session = Some(PingSession::spawn(|_, _| std::future::pending()));
+            let task_id = app.session.as_ref().unwrap().task.id();
+            app.config_editor = Some(ConfigEditor::new(
+                crate::config::ConfigManager::from_path(path.clone()).unwrap(),
+                (app.base.theme, app.base.background_enabled),
+                app.base.cli.overrides,
+            ));
+            let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+            assert!(!handle_config_input(&mut app, key(KeyCode::Tab)).await);
+            assert!(!handle_config_input(&mut app, key(KeyCode::Esc)).await);
+            assert!(app.config_editor.is_none());
+            assert_eq!(app.mode, mode);
+            assert_eq!(app.session.as_ref().unwrap().task.id(), task_id);
+            assert!(!path.exists());
+
+            app.config_editor = Some(ConfigEditor::new(
+                crate::config::ConfigManager::from_path(path.clone()).unwrap(),
+                (app.base.theme, app.base.background_enabled),
+                app.base.cli.overrides,
+            ));
+            assert!(!handle_config_input(&mut app, key(KeyCode::Down)).await);
+            assert!(!handle_config_input(&mut app, key(KeyCode::Tab)).await);
+            assert!(!handle_config_input(&mut app, key(KeyCode::F(10))).await);
+            assert!(app.config_editor.is_none());
+            assert_eq!(app.mode, mode);
+            assert_eq!(app.session.as_ref().unwrap().task.id(), task_id);
+            let saved = crate::config::ConfigManager::from_path(path).unwrap();
+            assert_eq!(saved.config.output, Some(crate::cli::OutputMode::Text));
+        }
+    }
+
+    #[tokio::test]
+    async fn saving_visual_settings_preserves_statistics_and_probe_changes_restart() {
+        let mut app = switching_app();
+        app.active_probe = Some(app.base.cli.clone());
+        app.session = Some(PingSession::spawn(|_, _| std::future::pending()));
+        let task_id = app.session.as_ref().unwrap().task.id();
+        apply_event(&mut app, ping_setup(&["192.0.2.1"]));
+        record_sample(&mut app.ping, 0, 1, Some(3.0));
+
+        let mut config: crate::config::Config =
+            toml::from_str("theme = 'nord'\n[ping]\nsort = 'loss'\nchart_style = 'bar'\n").unwrap();
+        apply_saved_config(&mut app, config.clone(), None).await;
+        assert_eq!(app.base.theme, crate::cli::ThemeName::Nord);
+        assert_eq!(app.ping.sort_mode, crate::cli::SortMode::Loss);
+        assert_eq!(app.ping.samples[0].get(&1), Some(&Some(3.0)));
+        assert_eq!(app.session.as_ref().unwrap().task.id(), task_id);
+
+        apply_event(&mut app, ping_setup(&["192.0.2.1"]));
+        assert_eq!(app.ping.sort_mode, crate::cli::SortMode::Loss);
+
+        config.ping.interval = Some(0.5);
+        app.active_probe.as_mut().unwrap().targets = vec!["127.0.0.1".to_owned()];
+        apply_saved_config(&mut app, config, None).await;
+        assert_eq!(app.mode, AppMode::Ping);
+        assert!(app.ping.samples.is_empty());
+        assert_ne!(app.session.as_ref().unwrap().task.id(), task_id);
+        assert_eq!(
+            app.active_probe.as_ref().unwrap().interval,
+            Duration::from_millis(500)
+        );
+        app.stop_session().await;
     }
 }
 
@@ -1717,12 +1826,15 @@ struct PingGeoIpApp {
     trace: TraceState,
     geoip: GeoIpState,
     session: Option<PingSession>,
+    active_probe: Option<crate::cli::Cli>,
     session_error: Option<anyhow::Error>,
     pending_view: Option<PendingView>,
     trace_origin: Option<TraceOrigin>,
     geoip_loader: tokio::task::JoinSet<GeoLookup>,
     prompt: Option<StartPrompt>,
     theme_picker: Option<ThemePicker>,
+    config_editor: Option<ConfigEditor>,
+    config_only: bool,
 }
 
 struct ThemePicker {
@@ -1777,11 +1889,49 @@ pub async fn run_ping(
         AppMode::Ping,
         crate::config::ConfigManager::new()?.config,
     );
-    run_ping_selected(base, session, pending).await
+    let active = base.cli.clone();
+    run_ping_selected(base, active, session, pending).await
+}
+
+pub async fn run_config(
+    manager: crate::config::ConfigManager,
+    output: Option<crate::cli::OutputMode>,
+) -> Result<bool> {
+    let (_guard, mut terminal) = TerminalGuard::enter()?;
+    let cli = crate::cli::PingArgs {
+        output,
+        ..Default::default()
+    }
+    .to_cli(&manager.config);
+    let base = AppBase::new(cli, AppMode::Ping, manager.config.clone());
+    let config_editor = ConfigEditor::new(
+        manager,
+        (base.theme, base.background_enabled),
+        base.cli.overrides,
+    );
+    let mut app = PingGeoIpApp {
+        base,
+        mode: AppMode::Ping,
+        ping: PingState::default(),
+        trace: TraceState::default(),
+        geoip: GeoIpState::default(),
+        session: None,
+        active_probe: None,
+        session_error: None,
+        pending_view: None,
+        trace_origin: None,
+        geoip_loader: Default::default(),
+        prompt: None,
+        theme_picker: None,
+        config_editor: Some(config_editor),
+        config_only: true,
+    };
+    run_app_loop(&mut terminal, &mut app).await
 }
 
 async fn run_ping_selected(
     base: AppBase,
+    active: crate::cli::Cli,
     session: PingSession,
     pending: Option<PendingView>,
 ) -> Result<bool> {
@@ -1793,12 +1943,15 @@ async fn run_ping_selected(
         trace: TraceState::default(),
         geoip: GeoIpState::default(),
         session: Some(session),
+        active_probe: Some(active),
         session_error: None,
         pending_view: pending,
         trace_origin: None,
         geoip_loader: Default::default(),
         prompt: None,
         theme_picker: None,
+        config_editor: None,
+        config_only: false,
     };
     run_app_loop(&mut terminal, &mut app).await
 }
@@ -1817,12 +1970,15 @@ pub async fn run_geoip(cli: crate::cli::Cli, targets: Vec<TuiGeoIpTarget>) -> Re
         trace: TraceState::default(),
         geoip: geoip_state(targets),
         session: None,
+        active_probe: None,
         session_error: None,
         pending_view: None,
         trace_origin: None,
         geoip_loader: Default::default(),
         prompt: None,
         theme_picker: None,
+        config_editor: None,
+        config_only: false,
     };
     run_app_loop(&mut terminal, &mut app).await
 }
@@ -1833,11 +1989,13 @@ pub async fn run_trace(cli: crate::cli::Cli, session: PingSession) -> Result<boo
         AppMode::Trace,
         crate::config::ConfigManager::new()?.config,
     );
-    run_trace_selected(base, session, None).await
+    let active = base.cli.clone();
+    run_trace_selected(base, active, session, None).await
 }
 
 async fn run_trace_selected(
     base: AppBase,
+    active: crate::cli::Cli,
     session: PingSession,
     origin: Option<TraceOrigin>,
 ) -> Result<bool> {
@@ -1852,12 +2010,15 @@ async fn run_trace_selected(
         },
         geoip: GeoIpState::default(),
         session: Some(session),
+        active_probe: Some(active),
         session_error: None,
         pending_view: None,
         trace_origin: origin,
         geoip_loader: Default::default(),
         prompt: None,
         theme_picker: None,
+        config_editor: None,
+        config_only: false,
     };
     run_app_loop(&mut terminal, &mut app).await
 }
@@ -1884,7 +2045,7 @@ pub async fn resume_ping(cli: crate::cli::Cli, value: &str) -> Result<bool> {
         "Raw socket privileges are still unavailable after restart"
     );
     let session = launcher.spawn()?;
-    run_ping_selected(base, session, resume.view).await
+    run_ping_selected(base, launcher.cli().clone(), session, resume.view).await
 }
 
 #[cfg(target_os = "linux")]
@@ -1903,7 +2064,7 @@ pub async fn resume_trace(cli: crate::cli::Cli, value: &str) -> Result<bool> {
     let mode = initial_mode(&cli);
     let base = AppBase::new(cli, mode, crate::config::ConfigManager::new()?.config);
     let trace_cli = trace_cli(&base, resume.source_mode, &resume.target)?;
-    let launcher = crate::traceroute::TraceLauncher::new(trace_cli).with_target(target_ip);
+    let launcher = crate::traceroute::TraceLauncher::new(trace_cli.clone()).with_target(target_ip);
     anyhow::ensure!(
         launcher.authorization_needed().await?.is_none(),
         "Raw socket privileges are still unavailable after restart"
@@ -1911,6 +2072,7 @@ pub async fn resume_trace(cli: crate::cli::Cli, value: &str) -> Result<bool> {
     let session = launcher.spawn()?;
     run_trace_selected(
         base,
+        trace_cli,
         session,
         Some(TraceOrigin {
             target: resume.target,
@@ -1927,13 +2089,7 @@ fn mode_frame_interval(mode: AppMode) -> Duration {
 }
 
 fn draw_app(frame: &mut Frame, app: &PingGeoIpApp) {
-    theme::set_active(app.base.theme, app.base.background_enabled);
-    if let Some(background) = theme().background {
-        frame.render_widget(
-            Block::default().style(Style::default().bg(background)),
-            frame.area(),
-        );
-    }
+    paint_background(frame, app.base.theme, app.base.background_enabled);
     match app.mode {
         AppMode::Ping => draw_ping_with_style(
             frame,
@@ -1948,6 +2104,16 @@ fn draw_app(frame: &mut Frame, app: &PingGeoIpApp) {
     }
     if let Some(picker) = &app.theme_picker {
         draw_theme_picker(frame, picker);
+    }
+}
+
+fn paint_background(frame: &mut Frame, name: crate::cli::ThemeName, background: bool) {
+    theme::set_active(name, background);
+    if let Some(background) = theme().background {
+        frame.render_widget(
+            Block::default().style(Style::default().bg(background)),
+            frame.area(),
+        );
     }
 }
 
@@ -2279,6 +2445,19 @@ async fn run_app_loop(terminal: &mut TuiTerminal, app: &mut PingGeoIpApp) -> Res
             }
             while event::poll(Duration::ZERO).context("poll terminal input")? {
                 let input = event::read().context("read terminal input")?;
+                if app.config_editor.is_some() {
+                    if handle_config_input(app, input).await {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                if let Event::Key(key) = &input
+                    && key.kind == KeyEventKind::Press
+                    && key.code == KeyCode::F(2)
+                {
+                    open_config_editor(app);
+                    continue;
+                }
                 if app.theme_picker.is_some()
                     && let Event::Mouse(mouse) = &input
                 {
@@ -2350,8 +2529,28 @@ async fn run_app_loop(terminal: &mut TuiTerminal, app: &mut PingGeoIpApp) -> Res
                 }
             }
             advance_trace_animation(&mut app.trace, Instant::now());
+            let config_notice = app
+                .config_editor
+                .as_ref()
+                .filter(|editor| editor.has_changes())
+                .and_then(|editor| {
+                    app.active_probe.as_ref().and_then(|active| {
+                        let next = active.with_config(editor.config());
+                        probe_config_changed(active, &next, trace_target_ip(app)).then_some(
+                            "Saving will restart the current probe and reset its statistics.",
+                        )
+                    })
+                });
             terminal
-                .draw(|frame| draw_app(frame, app))
+                .draw(|frame| {
+                    if let Some(editor) = &mut app.config_editor {
+                        let (name, background) = editor.preview();
+                        paint_background(frame, name, background);
+                        editor.draw(frame, config_notice);
+                    } else {
+                        draw_app(frame, app);
+                    }
+                })
                 .context("draw terminal UI")?;
         }
         let interval = mode_frame_interval(app.mode);
@@ -2364,11 +2563,212 @@ async fn run_app_loop(terminal: &mut TuiTerminal, app: &mut PingGeoIpApp) -> Res
     finish_tui_loop(app.session_error.take())
 }
 
+fn open_config_editor(app: &mut PingGeoIpApp) {
+    match crate::config::ConfigManager::open_editor() {
+        Ok(manager) => {
+            let appearance = (app.base.theme, app.base.background_enabled);
+            app.config_editor = Some(ConfigEditor::new(
+                manager,
+                appearance,
+                app.base.cli.overrides,
+            ));
+        }
+        Err(error) => notify_error(app, error),
+    }
+}
+
+async fn handle_config_input(app: &mut PingGeoIpApp, input: Event) -> bool {
+    use config::Action;
+
+    let target_ip = trace_target_ip(app);
+    let editor = app
+        .config_editor
+        .as_mut()
+        .expect("configuration editor is open");
+    let action = match input {
+        Event::Key(key) if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat => {
+            editor.handle_key(key)
+        }
+        Event::Mouse(mouse) => {
+            editor.handle_mouse(mouse);
+            Action::None
+        }
+        _ => Action::None,
+    };
+    match action {
+        Action::None => return false,
+        Action::Discard => {}
+        Action::Save => {
+            if !editor.has_changes() {
+                app.config_editor = None;
+                return app.config_only;
+            }
+            if let Some(active) = &app.active_probe
+                && active.traceroute
+                && let Some(ip) = target_ip
+            {
+                let next = active.with_config(editor.config());
+                if probe_config_changed(active, &next, Some(ip))
+                    && let Err(error) = crate::traceroute::validate_trace_target(&next, ip)
+                {
+                    editor.failed(format!("{error:#}"));
+                    return false;
+                }
+            }
+            match editor.save() {
+                Ok(Some(config)) if !app.config_only => {
+                    apply_saved_config(app, config, target_ip).await
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    editor.failed(format!("{error:#}"));
+                    return false;
+                }
+            }
+        }
+    }
+    app.config_editor = None;
+    app.config_only
+}
+
+fn trace_target_ip(app: &PingGeoIpApp) -> Option<std::net::IpAddr> {
+    app.trace.target_ip.parse().ok().or_else(|| {
+        app.trace_origin
+            .as_ref()
+            .and_then(|origin| origin.target.address.parse().ok())
+    })
+}
+
+fn probe_config_changed(
+    current: &crate::cli::Cli,
+    next: &crate::cli::Cli,
+    trace_ip: Option<std::net::IpAddr>,
+) -> bool {
+    use crate::cli::Protocol;
+
+    if current.traceroute {
+        let size_changed = current.size != next.size
+            && trace_ip.is_none_or(|ip| {
+                let before = crate::traceroute::validate_trace_target(current, ip);
+                let after = crate::traceroute::validate_trace_target(next, ip);
+                !matches!((before, after), (Ok(before), Ok(after)) if before == after)
+            });
+        return current.max_hops != next.max_hops
+            || current.timeout != next.timeout
+            || size_changed;
+    }
+
+    if current.interval != next.interval || current.timeout != next.timeout {
+        return true;
+    }
+    current.targets.iter().any(|target| {
+        current
+            .target_spec(target)
+            .is_ok_and(|spec| match spec.protocol {
+                Protocol::Http(_) => current.headers != next.headers,
+                Protocol::Tcp(_) => current.ttl != next.ttl,
+                Protocol::Icmp | Protocol::Udp(_) => {
+                    current.ttl != next.ttl || current.ping_size() != next.ping_size()
+                }
+            })
+    })
+}
+
+async fn apply_saved_config(
+    app: &mut PingGeoIpApp,
+    config: crate::config::Config,
+    trace_ip: Option<std::net::IpAddr>,
+) {
+    let previous = &app.base.config;
+    let geo_changed =
+        previous.geo.ipv4_db != config.geo.ipv4_db || previous.geo.ipv6_db != config.geo.ipv6_db;
+    let sort_changed =
+        previous.ping.sort.unwrap_or_default() != config.ping.sort.unwrap_or_default();
+    let theme_changed = previous.theme != config.theme;
+    let background_changed = previous.background != config.background;
+    if (theme_changed || background_changed) && app.theme_picker.is_some() {
+        cancel_theme_picker(app);
+    }
+    app.base.cli = app.base.cli.with_config(&config);
+    if theme_changed && !app.base.cli.overrides.theme {
+        app.base.theme = config.theme.unwrap_or_default();
+    }
+    if background_changed {
+        app.base.background_enabled = config.background.unwrap_or(true);
+    }
+    app.base.config = config;
+    if let Some(prompt) = &mut app.prompt {
+        let cli = match &mut prompt.start {
+            PendingStart::Ping { cli, .. } | PendingStart::Trace { cli, .. } => cli,
+        };
+        *cli = cli.with_config(&app.base.config);
+    }
+
+    if app.mode == AppMode::GeoIp
+        && geo_changed
+        && let Err(error) = switch_to_geoip(app).await
+    {
+        notify_error(app, error);
+    }
+    let Some(active) = &app.active_probe else {
+        return;
+    };
+    let mut next = active.with_config(&app.base.config);
+    let restart = probe_config_changed(active, &next, trace_ip);
+    if app.mode == AppMode::Ping {
+        if sort_changed && !next.overrides.ping_sort {
+            app.ping.sort_mode = next.sort;
+            refresh_ping_order(&mut app.ping);
+            ping::sync_scroll(&mut app.ping);
+        } else if app.ping.started_at.is_some() {
+            next.sort = app.ping.sort_mode;
+        }
+    }
+    if !restart {
+        if let Some(active) = &mut app.active_probe {
+            active.sort = next.sort;
+        }
+        return;
+    }
+    if app.mode == AppMode::Trace {
+        let mut launcher = crate::traceroute::TraceLauncher::new(next.clone());
+        if let Some(ip) = trace_ip {
+            if let Err(error) = crate::traceroute::validate_trace_target(&next, ip) {
+                notify_error(app, error);
+                return;
+            }
+            launcher = launcher.with_target(ip);
+        }
+        match launcher.spawn() {
+            Ok(session) => {
+                start_trace_session(app, session, app.trace_origin.clone()).await;
+                app.active_probe = Some(next);
+            }
+            Err(error) => notify_error(app, error),
+        }
+    } else {
+        let view = pending_view(app);
+        let launcher = crate::session::PingLauncher::new(next.clone());
+        match launcher.spawn() {
+            Ok(session) => {
+                start_ping(app, session, view).await;
+                app.active_probe = Some(next);
+            }
+            Err(error) => notify_error(app, error),
+        }
+    }
+}
+
 fn finish_tui_loop(session_error: Option<anyhow::Error>) -> Result<bool> {
     session_error.map_or(Ok(false), Err)
 }
 
-fn apply_event(app: &mut PingGeoIpApp, event: TuiEvent) {
+fn apply_event(app: &mut PingGeoIpApp, mut event: TuiEvent) {
+    if let TuiEvent::PingSetup { sort_mode, .. } = &mut event
+        && let Some(active) = &app.active_probe
+    {
+        *sort_mode = active.sort;
+    }
     let ping_setup = matches!(event, TuiEvent::PingSetup { .. });
     match app.mode {
         AppMode::Ping => update_ping(&mut app.ping, event),
@@ -2607,7 +3007,10 @@ async fn start_requested_ping(
         return launcher.run_text().await.map(Some);
     }
     match launcher.spawn() {
-        Ok(session) => start_ping(app, session, view).await,
+        Ok(session) => {
+            start_ping(app, session, view).await;
+            app.active_probe = Some(launcher.cli().clone());
+        }
         Err(error) => notify_error(app, error),
     }
     Ok(None)
@@ -2805,15 +3208,20 @@ async fn start_trace(
     target_ip: std::net::IpAddr,
     origin: TraceOrigin,
 ) {
-    let launcher = crate::traceroute::TraceLauncher::new(cli).with_target(target_ip);
+    let launcher = crate::traceroute::TraceLauncher::new(cli.clone()).with_target(target_ip);
     let session = match launcher.spawn() {
         Ok(session) => session,
         Err(error) => return notify_error(app, error),
     };
-    start_trace_session(app, session, origin).await;
+    start_trace_session(app, session, Some(origin)).await;
+    app.active_probe = Some(cli);
 }
 
-async fn start_trace_session(app: &mut PingGeoIpApp, session: PingSession, origin: TraceOrigin) {
+async fn start_trace_session(
+    app: &mut PingGeoIpApp,
+    session: PingSession,
+    origin: Option<TraceOrigin>,
+) {
     app.stop_session().await;
     app.session = Some(session);
     app.session_error = None;
@@ -2826,7 +3234,7 @@ async fn start_trace_session(app: &mut PingGeoIpApp, session: PingSession, origi
     app.geoip = GeoIpState::default();
     app.geoip_loader = Default::default();
     app.pending_view = None;
-    app.trace_origin = Some(origin);
+    app.trace_origin = origin;
     app.prompt = None;
 }
 
@@ -2849,6 +3257,7 @@ async fn switch_to_geoip(app: &mut PingGeoIpApp) -> Result<()> {
     }
     let pending = pending_view(app);
     app.stop_session().await;
+    app.active_probe = None;
     app.ping = PingState::default();
     app.trace = TraceState::default();
     app.pending_view = pending;
@@ -2858,6 +3267,7 @@ async fn switch_to_geoip(app: &mut PingGeoIpApp) -> Result<()> {
     };
     app.trace_origin = None;
     app.mode = AppMode::GeoIp;
+    app.geoip_loader = Default::default();
     let hosts = geo_targets(&app.base.cli);
     app.geoip_loader
         .spawn(resolve_geoip_targets(manager, hosts));
