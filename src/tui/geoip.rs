@@ -35,16 +35,19 @@ fn geoip_layout(area: Rect, target_count: usize) -> GeoIpLayout {
         Constraint::Length(3),
     ])
     .split(area);
-    let portrait = is_portrait(area);
-    let [map, targets] = if portrait {
-        Layout::vertical([
-            Constraint::Min(0),
-            Constraint::Length(targets::height(target_count)),
-        ])
-        .areas(sections[1])
-    } else {
+    let [horizontal_map, horizontal_targets] =
         Layout::horizontal([Constraint::Min(0), Constraint::Percentage(LIST_PANEL_WIDTH)])
-            .areas(sections[1])
+            .areas(sections[1]);
+    let portrait = is_portrait(horizontal_map);
+    let (map, targets) = if portrait {
+        let [targets, map] = Layout::vertical([
+            Constraint::Length(targets::height(target_count)),
+            Constraint::Min(0),
+        ])
+        .areas(sections[1]);
+        (map, targets)
+    } else {
+        (horizontal_map, horizontal_targets)
     };
     GeoIpLayout {
         portrait,
@@ -611,7 +614,20 @@ mod tests {
     }
 
     #[test]
-    fn portrait_targets_draw_below_the_map_and_use_the_same_cells_for_clicks() {
+    fn vertical_layout_uses_the_horizontal_map_aspect() {
+        let horizontal = geoip_layout(Rect::new(0, 0, 80, 35), 2);
+        assert!(!horizontal.portrait);
+        assert_eq!(horizontal.map.height * 2, horizontal.map.width);
+        assert_eq!(horizontal.map.right(), horizontal.targets.x);
+
+        let vertical = geoip_layout(Rect::new(0, 0, 80, 36), 2);
+        assert!(vertical.portrait);
+        assert_eq!(vertical.targets.y, vertical.header.bottom());
+        assert_eq!(vertical.targets.bottom(), vertical.map.y);
+    }
+
+    #[test]
+    fn portrait_targets_draw_above_the_map_and_use_the_same_cells_for_clicks() {
         let mut state = geoip_state(vec![
             target("first", None, None, Some((151.2, -33.9))),
             target("second", None, None, Some((-122.1, 37.4))),
@@ -629,9 +645,10 @@ mod tests {
         assert_eq!(first, (2, layout.targets.y + 1));
         assert_eq!(second, (2, layout.targets.y + 2));
         assert_eq!(third, (42, layout.targets.y + 1));
+        assert_eq!(layout.targets.y, layout.header.bottom());
+        assert_eq!(layout.targets.bottom(), layout.map.y);
         assert_eq!(layout.map.width, area.width);
-        assert_eq!(layout.map.bottom(), layout.targets.y);
-        assert_eq!(layout.targets.bottom(), layout.footer.y);
+        assert_eq!(layout.map.bottom(), layout.footer.y);
         assert_eq!(hit_test(&state, area, first.0, first.1), Some(0));
         assert_eq!(hit_test(&state, area, second.0, second.1), Some(1));
         assert_eq!(hit_test(&state, area, third.0, third.1), Some(2));

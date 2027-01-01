@@ -40,27 +40,27 @@ fn ping_layout(area: Rect, show_all: bool, target_count: usize) -> PingLayout {
         Constraint::Length(3),
     ])
     .split(area);
-    let portrait = is_portrait(area);
+    let [content, horizontal_targets] =
+        Layout::horizontal([Constraint::Min(0), Constraint::Percentage(LIST_PANEL_WIDTH)])
+            .areas(sections[1]);
+    let rows = statistics_rows(content.width, show_all);
+    let [horizontal_chart, horizontal_statistics] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(STAT_PANEL_HEIGHT * rows),
+    ])
+    .areas(content);
+    let portrait = is_portrait(horizontal_chart);
     let (chart, targets, statistics) = if portrait {
         let rows = if show_all { 1 } else { 2 };
-        let [chart, targets, statistics] = Layout::vertical([
-            Constraint::Min(0),
+        let [targets, chart, statistics] = Layout::vertical([
             Constraint::Length(targets::height(target_count)),
+            Constraint::Min(0),
             Constraint::Length(STAT_PANEL_HEIGHT * rows),
         ])
         .areas(sections[1]);
         (chart, targets, statistics)
     } else {
-        let [content, targets] =
-            Layout::horizontal([Constraint::Min(0), Constraint::Percentage(LIST_PANEL_WIDTH)])
-                .areas(sections[1]);
-        let rows = statistics_rows(content.width, show_all);
-        let [chart, statistics] = Layout::vertical([
-            Constraint::Min(0),
-            Constraint::Length(STAT_PANEL_HEIGHT * rows),
-        ])
-        .areas(content);
-        (chart, targets, statistics)
+        (horizontal_chart, horizontal_targets, horizontal_statistics)
     };
     PingLayout {
         portrait,
@@ -1134,6 +1134,19 @@ mod tests {
     }
 
     #[test]
+    fn vertical_layout_uses_the_horizontal_chart_aspect() {
+        let horizontal = ping_layout(Rect::new(0, 0, 80, 43), false, 2);
+        assert!(!horizontal.portrait);
+        assert_eq!(horizontal.chart.height * 2, horizontal.chart.width);
+        assert_eq!(horizontal.chart.right(), horizontal.targets.x);
+
+        let vertical = ping_layout(Rect::new(0, 0, 80, 44), false, 2);
+        assert!(vertical.portrait);
+        assert_eq!(vertical.targets.y, vertical.header.bottom());
+        assert_eq!(vertical.targets.bottom(), vertical.chart.y);
+    }
+
+    #[test]
     fn portrait_targets_align_with_statistics_and_follow_selection() {
         let mut state = state();
         state.addresses = (0..6).map(|index| format!("host-{index}")).collect();
@@ -1150,14 +1163,15 @@ mod tests {
             let titles = ["Packets", "Rtt"].map(|title| find_text(buffer, title).unwrap());
             let first = "host-5";
             let second = "host-2";
-            for (label, (stat_x, stat_y)) in [first, second].into_iter().zip(titles) {
+            for (label, (stat_x, _)) in [first, second].into_iter().zip(titles) {
                 let (x, y) = find_text(buffer, label).unwrap();
                 assert_eq!(x, stat_x);
                 assert_eq!(y, layout.targets.y + 1);
-                assert_eq!(stat_y, layout.targets.bottom());
             }
+            assert_eq!(layout.targets.y, layout.header.bottom());
+            assert_eq!(layout.targets.bottom(), layout.chart.y);
             assert_eq!(layout.chart.width, area.width);
-            assert_eq!(layout.chart.bottom(), layout.targets.y);
+            assert_eq!(layout.chart.bottom(), layout.statistics.y);
             assert_eq!(layout.statistics.bottom(), layout.footer.y);
             assert_eq!(layout.targets.height, 5);
             let selected = if show_all { "host-2" } else { "host-0" };

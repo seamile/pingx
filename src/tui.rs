@@ -276,14 +276,14 @@ mod tests {
     #[test]
     fn all_views_fill_wide_and_tall_terminal_areas() {
         let mut app = switching_app();
-        for (width, height, portrait) in [
-            (240, 24, false),
-            (80, 90, true),
-            (80, 68, true),
-            (76, 59, true),
-            (80, 41, true),
-            (80, 40, false),
-            (76, 24, false),
+        for (width, height, vertical) in [
+            (240, 24, [false, false, false]),
+            (80, 90, [true, true, true]),
+            (80, 68, [true, true, true]),
+            (76, 59, [true, true, true]),
+            (80, 41, [false, true, true]),
+            (80, 40, [false, true, true]),
+            (76, 24, [false, false, false]),
         ] {
             let mut terminal =
                 Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
@@ -298,7 +298,10 @@ mod tests {
                     .areas(body);
             let expected_list_width = (width * LIST_PANEL_WIDTH + 50) / 100;
             assert!(list.width.abs_diff(expected_list_width) <= 1);
-            for mode in [AppMode::Ping, AppMode::Trace, AppMode::GeoIp] {
+            for (mode, portrait) in [AppMode::Ping, AppMode::Trace, AppMode::GeoIp]
+                .into_iter()
+                .zip(vertical)
+            {
                 app.mode = mode;
                 terminal.draw(|frame| draw_app(frame, &app)).unwrap();
                 let buffer = terminal.backend().buffer();
@@ -314,11 +317,8 @@ mod tests {
                     } else {
                         "╭ Targets"
                     };
-                    assert!((4..height - 3).any(|row| {
-                        let prefix: String =
-                            (0..12).map(|col| buffer[(col, row)].symbol()).collect();
-                        prefix.starts_with(title)
-                    }));
+                    let prefix: String = (0..12).map(|col| buffer[(col, 3)].symbol()).collect();
+                    assert!(prefix.starts_with(title));
                 } else {
                     assert_eq!(buffer[(list.x, 3)].symbol(), "╭");
                 }

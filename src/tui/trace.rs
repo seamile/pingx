@@ -102,29 +102,32 @@ fn trace_layout(area: Rect, live: bool, pane_rows: [usize; 2]) -> TraceLayout {
         Constraint::Length(3),
     ])
     .areas(area);
-    let portrait = is_portrait(area);
+    let [content, horizontal_hops] =
+        Layout::horizontal([Constraint::Min(0), Constraint::Percentage(LIST_PANEL_WIDTH)])
+            .areas(body);
+    let horizontal_stats_height = if live {
+        ping::STAT_PANEL_HEIGHT * ping::statistics_rows(content.width, false)
+    } else {
+        0
+    };
+    let [horizontal_map, horizontal_statistics] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(horizontal_stats_height),
+    ])
+    .areas(content);
+    let portrait = is_portrait(horizontal_map);
     let (map, hops, statistics) = if portrait {
         let stats_height = if live { 2 * ping::STAT_PANEL_HEIGHT } else { 0 };
         let max_rows = pane_rows.into_iter().max().unwrap_or(0);
-        let [map, hops, statistics] = Layout::vertical([
-            Constraint::Min(0),
+        let [hops, map, statistics] = Layout::vertical([
             Constraint::Length(targets::height_for_rows(max_rows)),
+            Constraint::Min(0),
             Constraint::Length(stats_height),
         ])
         .areas(body);
         (map, hops, statistics)
     } else {
-        let [content, hops] =
-            Layout::horizontal([Constraint::Min(0), Constraint::Percentage(LIST_PANEL_WIDTH)])
-                .areas(body);
-        let stats_height = if live {
-            ping::STAT_PANEL_HEIGHT * ping::statistics_rows(content.width, false)
-        } else {
-            0
-        };
-        let [map, statistics] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(stats_height)]).areas(content);
-        (map, hops, statistics)
+        (horizontal_map, horizontal_hops, horizontal_statistics)
     };
     TraceLayout {
         portrait,
@@ -1693,7 +1696,20 @@ mod tests {
     }
 
     #[test]
-    fn portrait_hops_scroll_and_select_between_map_and_statistics() {
+    fn vertical_layout_uses_the_horizontal_map_aspect() {
+        let horizontal = trace_layout(Rect::new(0, 0, 80, 43), true, [1, 1]);
+        assert!(!horizontal.portrait);
+        assert_eq!(horizontal.map.height * 2, horizontal.map.width);
+        assert_eq!(horizontal.map.right(), horizontal.hops.x);
+
+        let vertical = trace_layout(Rect::new(0, 0, 80, 44), true, [1, 1]);
+        assert!(vertical.portrait);
+        assert_eq!(vertical.hops.y, vertical.header.bottom());
+        assert_eq!(vertical.hops.bottom(), vertical.map.y);
+    }
+
+    #[test]
+    fn portrait_hops_scroll_and_select_above_the_map() {
         let area = Rect::new(0, 0, 76, 59);
         let mut state = TraceState {
             live: true,
@@ -1712,8 +1728,9 @@ mod tests {
                 .areas(layout.hops);
         assert_eq!(layout.hops.height, 8);
         assert_eq!(layout.hops.width, area.width);
-        assert_eq!(layout.map.bottom(), layout.hops.y);
-        assert_eq!(layout.hops.bottom(), stats.y);
+        assert_eq!(layout.hops.y, layout.header.bottom());
+        assert_eq!(layout.hops.bottom(), layout.map.y);
+        assert_eq!(layout.map.bottom(), stats.y);
         assert_eq!(stats.bottom(), layout.footer.y);
         let mut terminal =
             Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
