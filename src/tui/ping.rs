@@ -15,6 +15,8 @@ const BASE_SAMPLE_COUNT: u64 = 30;
 const BASE_PLOT_WIDTH: u16 = 79;
 pub(super) const MAX_STORED_SAMPLES: u64 = 1024;
 const STAT_MIN_PANEL_WIDTH: u16 = 16;
+const MIN_CHART_HEIGHT: u16 = 6;
+const CHART_LOCATION_ROWS: u16 = 2;
 
 struct StatPanel {
     title: &'static str,
@@ -67,14 +69,20 @@ fn ping_layout(area: Rect, state: &PingState) -> PingLayout {
         Constraint::Length(STAT_PANEL_HEIGHT * rows),
     ])
     .areas(content);
-    let portrait = is_portrait(horizontal_chart);
+    let portrait = horizontal_targets.width < MIN_LIST_PANEL_WIDTH || is_portrait(horizontal_chart);
     let (chart, targets, statistics) = if portrait {
         let rows = if state.show_all { 1 } else { 2 };
         let target_count = state.display_order.len();
+        let statistics_height = STAT_PANEL_HEIGHT * rows;
+        let target_height = targets::height(target_count).min(
+            sections[1]
+                .height
+                .saturating_sub(statistics_height + MIN_CHART_HEIGHT),
+        );
         let [targets, chart, statistics] = Layout::vertical([
-            Constraint::Length(targets::height(target_count)),
+            Constraint::Length(target_height),
             Constraint::Min(0),
-            Constraint::Length(STAT_PANEL_HEIGHT * rows),
+            Constraint::Length(statistics_height),
         ])
         .areas(sections[1]);
         (chart, targets, statistics)
@@ -617,8 +625,13 @@ fn draw_chart(frame: &mut Frame, state: &PingState, area: Rect, chart_style: Pin
     let block = panel("Latency (ms)");
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let location = selected_location(state);
-    let location_rows = if location.is_some() { 2 } else { 0 };
+    let location =
+        selected_location(state).filter(|_| area.height >= MIN_CHART_HEIGHT + CHART_LOCATION_ROWS);
+    let location_rows = if location.is_some() {
+        CHART_LOCATION_ROWS
+    } else {
+        0
+    };
     let mut label_width = 4;
     let (plot, count, (first, last), series, bounds, ticks) = loop {
         let plot = chart_plot(inner, label_width, location_rows);
@@ -1155,6 +1168,20 @@ mod tests {
         assert!(vertical.portrait);
         assert_eq!(vertical.targets.y, vertical.header.bottom());
         assert_eq!(vertical.targets.bottom(), vertical.chart.y);
+    }
+
+    #[test]
+    fn minimum_terminal_keeps_the_plot_and_targets_visible() {
+        let mut state = state();
+        state.show_all = false;
+        state.addresses = (0..12).map(|index| format!("host-{index}")).collect();
+        state.display_order = (0..state.addresses.len()).collect();
+        let area = Rect::new(0, 0, MIN_TERMINAL_WIDTH, MIN_TERMINAL_HEIGHT);
+        let layout = ping_layout(area, &state);
+        let plot = chart_plot(panel("Latency (ms)").inner(layout.chart), 4, 0);
+        assert!(layout.portrait);
+        assert!(layout.targets.height >= 3);
+        assert!(plot.height >= 2);
     }
 
     #[test]

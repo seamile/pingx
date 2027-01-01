@@ -54,7 +54,7 @@ fn geoip_layout(area: Rect, state: &GeoIpState) -> GeoIpLayout {
     let [horizontal_map, horizontal_targets] =
         Layout::horizontal([Constraint::Min(0), Constraint::Percentage(LIST_PANEL_WIDTH)])
             .areas(sections[1]);
-    let portrait = is_portrait(horizontal_map);
+    let portrait = horizontal_targets.width < MIN_LIST_PANEL_WIDTH || is_portrait(horizontal_map);
     let (map, targets) = if portrait {
         let [targets, map] = Layout::vertical([
             Constraint::Length(targets::height(state.targets.len())),

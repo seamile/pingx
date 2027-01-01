@@ -123,12 +123,14 @@ fn trace_layout(area: Rect, live: bool, pane_rows: [usize; 2]) -> TraceLayout {
         Constraint::Length(horizontal_stats_height),
     ])
     .areas(content);
-    let portrait = is_portrait(horizontal_map);
+    let portrait = horizontal_hops.width < MIN_LIST_PANEL_WIDTH || is_portrait(horizontal_map);
     let (map, hops, statistics) = if portrait {
         let stats_height = if live { 2 * ping::STAT_PANEL_HEIGHT } else { 0 };
         let max_rows = pane_rows.into_iter().max().unwrap_or(0);
+        let hops_height =
+            targets::height_for_rows(max_rows).min(body.height.saturating_sub(stats_height + 4));
         let [hops, map, statistics] = Layout::vertical([
-            Constraint::Length(targets::height_for_rows(max_rows)),
+            Constraint::Length(hops_height),
             Constraint::Min(0),
             Constraint::Length(stats_height),
         ])

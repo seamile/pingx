@@ -41,9 +41,10 @@ fn theme() -> theme::Theme {
     theme::active()
 }
 const PING_FRAME_INTERVAL: Duration = Duration::from_millis(100);
-const MIN_TERMINAL_WIDTH: u16 = 76;
+const MIN_TERMINAL_WIDTH: u16 = 60;
 const MIN_TERMINAL_HEIGHT: u16 = 24;
 const LIST_PANEL_WIDTH: u16 = 27;
+const MIN_LIST_PANEL_WIDTH: u16 = 20;
 const CONFIG_RESTART_NOTICE: &str =
     "Saving restarts probes and resets statistics. Press F10 to save.";
 
@@ -284,22 +285,22 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(text.contains("Terminal too small"));
-        assert!(text.contains("Resize to at least 76x24"));
+        assert!(text.contains("Resize to at least 60x24"));
         assert!(text.contains("Current size: 60x18"));
 
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(75, 24)).unwrap();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(59, 24)).unwrap();
         terminal
             .draw(|frame| assert!(draw_minimum_size_notice(frame)))
             .unwrap();
 
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(76, 24)).unwrap();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(60, 24)).unwrap();
         terminal
             .draw(|frame| assert!(!draw_minimum_size_notice(frame)))
             .unwrap();
 
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(79, 24)).unwrap();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(60, 23)).unwrap();
         terminal
-            .draw(|frame| assert!(!draw_minimum_size_notice(frame)))
+            .draw(|frame| assert!(draw_minimum_size_notice(frame)))
             .unwrap();
     }
 
@@ -314,6 +315,8 @@ mod tests {
             (80, 41, [false, true, true]),
             (80, 40, [false, true, true]),
             (76, 24, [false, false, false]),
+            (60, 24, [true, true, true]),
+            (60, 40, [true, true, true]),
         ] {
             let mut terminal =
                 Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
