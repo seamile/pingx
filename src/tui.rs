@@ -238,10 +238,29 @@ fn draw_footer(frame: &mut Frame, area: Rect, shortcuts: &[(&str, &str)]) {
     frame.render_widget(Paragraph::new(lines).block(bar_panel()), area);
 }
 
+fn is_ctrl_c_exit_key(key: KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C'))
+}
+
 fn is_exit_key(key: KeyEvent) -> bool {
-    key.code == KeyCode::Char('q')
-        || (key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('c' | 'C')))
+    key.code == KeyCode::Char('q') || is_ctrl_c_exit_key(key)
+}
+
+fn request_quit(app: &mut PingGeoIpApp) {
+    if let Some(session) = app.session.as_ref() {
+        let _ = session.cancel.send(true);
+    }
+}
+
+fn quit_on_ctrl_c(input: &Event, app: &mut PingGeoIpApp) -> bool {
+    let Event::Key(key) = input else {
+        return false;
+    };
+    if key.kind != KeyEventKind::Press || !is_ctrl_c_exit_key(*key) {
+        return false;
+    }
+    request_quit(app);
+    true
 }
 
 fn cycle_index(current: usize, count: usize, delta: i8) -> usize {
@@ -495,6 +514,58 @@ mod tests {
             KeyCode::Char('c'),
             KeyModifiers::NONE
         )));
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_cancels_the_session_before_overlay_handling() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        let mut app = switching_app();
+        app.session = Some(PingSession::spawn(|_, _| std::future::pending()));
+        let cli = app.base.cli.clone();
+        app.config_editor = Some(ConfigEditor::new(
+            crate::config::ConfigManager::from_path(path).unwrap(),
+            (app.base.theme, app.base.background_enabled),
+            app.base.cli.overrides,
+        ));
+        open_theme_picker(&mut app);
+        app.prompt = Some(StartPrompt {
+            reason: "test".to_owned(),
+            start: PendingStart::Ping {
+                cli,
+                view: None,
+                reset_sort: false,
+            },
+        });
+        let cancel = app.session.as_ref().unwrap().cancel.subscribe();
+        let key =
+            |code, modifiers, kind| Event::Key(KeyEvent::new_with_kind(code, modifiers, kind));
+        assert!(!quit_on_ctrl_c(
+            &key(KeyCode::Char('q'), KeyModifiers::NONE, KeyEventKind::Press),
+            &mut app
+        ));
+        assert!(!quit_on_ctrl_c(
+            &key(KeyCode::Char('c'), KeyModifiers::NONE, KeyEventKind::Press),
+            &mut app
+        ));
+        assert!(!quit_on_ctrl_c(
+            &key(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+                KeyEventKind::Release
+            ),
+            &mut app
+        ));
+        assert!(!*cancel.borrow());
+        assert!(quit_on_ctrl_c(
+            &key(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+                KeyEventKind::Press
+            ),
+            &mut app
+        ));
+        assert!(*cancel.borrow());
     }
 
     #[test]
@@ -2670,6 +2741,10 @@ async fn run_app_loop(terminal: &mut TuiTerminal, app: &mut PingGeoIpApp) -> Res
             }
             while event::poll(Duration::ZERO).context("poll terminal input")? {
                 let input = event::read().context("read terminal input")?;
+                if quit_on_ctrl_c(&input, app) {
+                    quit = true;
+                    break;
+                }
                 if app.config_editor.is_some() {
                     if handle_config_input(app, input).await {
                         return Ok(false);
@@ -2727,9 +2802,7 @@ async fn run_app_loop(terminal: &mut TuiTerminal, app: &mut PingGeoIpApp) -> Res
                     }
                     if is_exit_key(key) {
                         quit = true;
-                        if let Some(session) = app.session.as_ref() {
-                            let _ = session.cancel.send(true);
-                        }
+                        request_quit(app);
                         break;
                     }
                     match key.code {
