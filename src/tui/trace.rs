@@ -16,6 +16,13 @@ const DRAW_MIN_SECS: f64 = 0.1;
 const DRAW_MAX_SECS: f64 = 0.3;
 const DRAW_DISTANCE_CAP_KM: f64 = 18_000.0;
 const EARTH_RADIUS_KM: f64 = 6_371.008_8;
+const TRACE_SHORTCUTS: &[(&str, &str)] = &[
+    ("↑/↓", "select hop"),
+    ("p", "ping"),
+    ("g", "geoip"),
+    ("F2", "config"),
+    ("q", "quit"),
+];
 
 #[derive(Clone, Copy)]
 struct MapMarker {
@@ -96,10 +103,11 @@ impl TracePanes {
 
 fn trace_layout(area: Rect, live: bool, pane_rows: [usize; 2]) -> TraceLayout {
     let area = viewport(area);
+    let footer_height = footer_height(TRACE_SHORTCUTS, area.width);
     let [header, body, footer] = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(0),
-        Constraint::Length(3),
+        Constraint::Length(footer_height),
     ])
     .areas(area);
     let [content, horizontal_hops] =
@@ -300,17 +308,7 @@ pub(super) fn draw_trace(frame: &mut Frame, state: &TraceState) {
     } else {
         draw_hops(frame, state, layout.hops);
     }
-    draw_footer(
-        frame,
-        layout.footer,
-        &[
-            ("↑/↓", "select hop"),
-            ("p", "ping"),
-            ("g", "geoip"),
-            ("F2", "config"),
-            ("q", "quit"),
-        ],
-    );
+    draw_footer(frame, layout.footer, TRACE_SHORTCUTS);
     state.notifications.draw(frame);
 }
 

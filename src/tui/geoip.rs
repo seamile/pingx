@@ -27,12 +27,28 @@ struct GeoIpLayout {
     footer: Rect,
 }
 
-fn geoip_layout(area: Rect, target_count: usize) -> GeoIpLayout {
+fn geoip_shortcuts(state: &GeoIpState) -> Vec<(&'static str, &'static str)> {
+    let mut shortcuts = vec![("↑/↓", "select target")];
+    if state.targets.len() > 1 {
+        shortcuts.push(("a", "toggle all"));
+    }
+    if !state.show_all && !state.targets.is_empty() {
+        shortcuts.push(("r", "traceroute"));
+    }
+    shortcuts.push(("p", "ping"));
+    shortcuts.push(("F2", "config"));
+    shortcuts.push(("q", "quit"));
+    shortcuts
+}
+
+fn geoip_layout(area: Rect, state: &GeoIpState) -> GeoIpLayout {
     let area = viewport(area);
+    let shortcuts = geoip_shortcuts(state);
+    let footer_height = footer_height(&shortcuts, area.width);
     let sections = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(0),
-        Constraint::Length(3),
+        Constraint::Length(footer_height),
     ])
     .split(area);
     let [horizontal_map, horizontal_targets] =
@@ -41,7 +57,7 @@ fn geoip_layout(area: Rect, target_count: usize) -> GeoIpLayout {
     let portrait = is_portrait(horizontal_map);
     let (map, targets) = if portrait {
         let [targets, map] = Layout::vertical([
-            Constraint::Length(targets::height(target_count)),
+            Constraint::Length(targets::height(state.targets.len())),
             Constraint::Min(0),
         ])
         .areas(sections[1]);
@@ -64,7 +80,7 @@ pub(super) fn draw_geoip(frame: &mut Frame, state: &GeoIpState) {
     }
     let target_count = state.targets.len();
     let area = frame.area();
-    let layout = geoip_layout(area, target_count);
+    let layout = geoip_layout(area, state);
     draw_header(
         frame,
         layout.header,
@@ -82,16 +98,7 @@ pub(super) fn draw_geoip(frame: &mut Frame, state: &GeoIpState) {
     );
     draw_map(frame, state, layout.map);
     draw_targets(frame, state, layout.targets, layout.portrait);
-    let mut shortcuts = vec![("↑/↓", "select target")];
-    if target_count > 1 {
-        shortcuts.push(("a", "toggle all"));
-    }
-    if !state.show_all && target_count > 0 {
-        shortcuts.push(("r", "traceroute"));
-    }
-    shortcuts.push(("p", "ping"));
-    shortcuts.push(("F2", "config"));
-    shortcuts.push(("q", "quit"));
+    let shortcuts = geoip_shortcuts(state);
     draw_footer(frame, layout.footer, &shortcuts);
     state.notifications.draw(frame);
 }
@@ -298,7 +305,7 @@ fn local_target(state: &GeoIpState) -> Option<&TuiGeoIpTarget> {
 }
 
 pub(super) fn hit_test(state: &GeoIpState, area: Rect, column: u16, row: u16) -> Option<usize> {
-    let layout = geoip_layout(area, state.targets.len());
+    let layout = geoip_layout(area, state);
     let targets = panel("Targets").inner(layout.targets);
     if targets.contains((column, row).into()) {
         if layout.portrait {
@@ -351,7 +358,7 @@ pub(super) fn hit_test(state: &GeoIpState, area: Rect, column: u16, row: u16) ->
 }
 
 pub(super) fn contains_targets(state: &GeoIpState, area: Rect, column: u16, row: u16) -> bool {
-    let targets = geoip_layout(area, state.targets.len()).targets;
+    let targets = geoip_layout(area, state).targets;
     targets.contains((column, row).into())
 }
 
@@ -411,7 +418,7 @@ mod tests {
     }
 
     fn marker_position(state: &GeoIpState, index: usize) -> ((u16, u16), map::View, Rect) {
-        let layout = geoip_layout(Rect::new(0, 0, 120, 30), state.targets.len());
+        let layout = geoip_layout(Rect::new(0, 0, 120, 30), state);
         let map = panel("Map").inner(layout.map);
         let cell = cell_dimensions();
         let view = geoip_view(state, map, cell.0 / cell.1);
@@ -477,7 +484,7 @@ mod tests {
         assert!(find_text(buffer, "Map · All").is_some());
         assert!(find_text(buffer, "toggle all").is_some());
         assert!(find_text(buffer, "Sydney, New South Wales, Australia").is_none());
-        let layout = geoip_layout(Rect::new(0, 0, 120, 30), state.targets.len());
+        let layout = geoip_layout(Rect::new(0, 0, 120, 30), &state);
         let map = panel("Map").inner(layout.map);
         let cell = cell_dimensions();
         let view = geoip_view(&state, map, cell.0 / cell.1);
@@ -505,7 +512,7 @@ mod tests {
         assert!(find_text(buffer, "Map · Local").is_some());
         assert!(find_text(buffer, "Guangzhou, Guangdong, China").is_some());
         assert!(find_text(buffer, "toggle all").is_none());
-        let layout = geoip_layout(Rect::new(0, 0, 120, 30), state.targets.len());
+        let layout = geoip_layout(Rect::new(0, 0, 120, 30), &state);
         let map = panel("Map").inner(layout.map);
         let cell = cell_dimensions();
         let view = geoip_view(&state, map, cell.0 / cell.1);
@@ -560,7 +567,7 @@ mod tests {
             target("8.8.8.8", None, Some("US"), Some((-122.1, 37.4))),
         ]);
         let area = Rect::new(0, 0, 120, 30);
-        let targets = geoip_layout(area, state.targets.len()).targets;
+        let targets = geoip_layout(area, &state).targets;
         update_geoip(
             &mut state,
             TuiEvent::Scroll {
@@ -603,7 +610,7 @@ mod tests {
             target("2.2.2.2", None, None, Some((10.0, 20.0))),
         ]);
         let area = Rect::new(0, 0, 120, 30);
-        let layout = geoip_layout(area, state.targets.len());
+        let layout = geoip_layout(area, &state);
 
         let targets = panel("Targets").inner(layout.targets);
         assert_eq!(hit_test(&state, area, targets.x, targets.y + 1), Some(1));
@@ -633,12 +640,17 @@ mod tests {
 
     #[test]
     fn vertical_layout_uses_the_horizontal_map_aspect() {
-        let horizontal = geoip_layout(Rect::new(0, 0, 80, 35), 2);
+        let mut state = geoip_state(vec![
+            target("1.1.1.1", None, Some("AU"), Some((151.2, -33.9))),
+            target("8.8.8.8", None, Some("US"), Some((-122.1, 37.4))),
+        ]);
+        state.show_all = false;
+        let horizontal = geoip_layout(Rect::new(0, 0, 80, 36), &state);
         assert!(!horizontal.portrait);
         assert_eq!(horizontal.map.height * 2, horizontal.map.width);
         assert_eq!(horizontal.map.right(), horizontal.targets.x);
 
-        let vertical = geoip_layout(Rect::new(0, 0, 80, 36), 2);
+        let vertical = geoip_layout(Rect::new(0, 0, 80, 37), &state);
         assert!(vertical.portrait);
         assert_eq!(vertical.targets.y, vertical.header.bottom());
         assert_eq!(vertical.targets.bottom(), vertical.map.y);
@@ -652,7 +664,7 @@ mod tests {
             target("third", None, None, None),
         ]);
         let area = Rect::new(0, 0, 80, 68);
-        let layout = geoip_layout(area, state.targets.len());
+        let layout = geoip_layout(area, &state);
         let mut terminal =
             Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
         terminal.draw(|frame| draw_geoip(frame, &state)).unwrap();
@@ -697,7 +709,7 @@ mod tests {
         let mut state = geoip_state(targets);
         state.show_all = false;
         let area = Rect::new(0, 0, 76, 59);
-        let layout = geoip_layout(area, state.targets.len());
+        let layout = geoip_layout(area, &state);
         let target_area = panel("Targets").inner(layout.targets);
         let mut terminal =
             Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
@@ -911,6 +923,38 @@ mod tests {
             buffer_text(terminal.backend().buffer()).contains("traceroute"),
             "selected view should offer traceroute"
         );
+    }
+
+    #[test]
+    fn footer_wraps_and_remains_visible_when_narrow() {
+        let mut state = geoip_state(vec![
+            target("1.1.1.1", None, Some("AU"), Some((151.2, -33.9))),
+            target("8.8.8.8", None, Some("US"), Some((-122.1, 37.4))),
+        ]);
+        state.show_all = false;
+        let area = Rect::new(0, 0, 76, 24);
+        let layout = geoip_layout(area, &state);
+        assert!(layout.footer.height > 3);
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
+        terminal.draw(|frame| draw_geoip(frame, &state)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let footer: String = (layout.footer.y..layout.footer.bottom())
+            .flat_map(|row| {
+                (layout.footer.x..layout.footer.right())
+                    .map(move |column| buffer[(column, row)].symbol())
+            })
+            .collect();
+        for action in [
+            "select target",
+            "toggle all",
+            "traceroute",
+            "ping",
+            "config",
+            "quit",
+        ] {
+            assert!(footer.contains(action), "{action} missing: {footer}");
+        }
     }
 
     fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {

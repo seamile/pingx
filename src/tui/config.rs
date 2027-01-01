@@ -1,5 +1,5 @@
 use super::{
-    notification::wrap_words, panel, shortcut_line, targets, theme, theme_names, truncate,
+    notification::wrap_words, panel, shortcut_lines, targets, theme, theme_names, truncate,
 };
 use crate::cli::{CliOverrides, ThemeName};
 use crate::config::{Config, ConfigManager, encode_headers, sensitive_header};
@@ -507,10 +507,28 @@ F10 Save   Esc Discard"
             .map(|text| wrap_words(text, area.width - 4))
             .unwrap_or_default();
         let status_height = status_lines.len().min(3) as u16;
+        let mut shortcuts = if self.input.is_some() {
+            vec![("Enter", "apply"), ("Ctrl+U", "clear")]
+        } else if matches!(FIELDS[self.selected].kind, Kind::Headers) {
+            vec![("Tab", "row"), ("Enter", "edit"), ("Backspace", "remove")]
+        } else {
+            vec![
+                ("↑↓", "key"),
+                ("←→", "group"),
+                ("Tab", "value"),
+                ("Enter", "edit"),
+            ]
+        };
+        shortcuts.extend([("F10", "save"), ("Esc", "discard"), ("Del", "reset")]);
+        let mut lines = shortcut_lines(&shortcuts, area.width.saturating_sub(4));
+        let shortcut_height = u16::try_from(lines.len().max(1)).unwrap_or(u16::MAX);
+        let footer_height = shortcut_height
+            .saturating_add(2)
+            .saturating_add(status_height);
         let [header, body, footer] = Layout::vertical([
             Constraint::Length(3),
             Constraint::Min(2),
-            Constraint::Length(4 + status_height),
+            Constraint::Length(footer_height),
         ])
         .areas(area);
         let modified = FIELDS.iter().filter(|field| self.modified(field)).count();
@@ -564,22 +582,6 @@ F10 Save   Esc Discard"
             &mut self.hits,
         );
 
-        let shortcuts = if self.input.is_some() {
-            shortcut_line(&[("Enter", "apply"), ("Ctrl+U", "clear")])
-        } else if matches!(FIELDS[self.selected].kind, Kind::Headers) {
-            shortcut_line(&[("Tab", "row"), ("Enter", "edit"), ("Backspace", "remove")])
-        } else {
-            shortcut_line(&[
-                ("↑↓", "key"),
-                ("←→", "group"),
-                ("Tab", "value"),
-                ("Enter", "edit"),
-            ])
-        };
-        let mut lines = vec![
-            shortcuts,
-            shortcut_line(&[("F10", "save"), ("Esc", "discard"), ("Del", "reset")]),
-        ];
         let color = if self.error.is_some() {
             theme().destination
         } else {
@@ -1770,5 +1772,50 @@ timeout = 2.0
         assert!(editor.save().is_err());
         assert!(editor.has_changes());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn footer_uses_one_line_when_wide_and_wraps_when_narrow() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut editor = editor(&temp.path().join("config.toml"));
+        let expected = [
+            "↑↓ key",
+            "←→ group",
+            "Tab value",
+            "Enter edit",
+            "F10 save",
+            "Esc discard",
+            "Del reset",
+        ];
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| editor.draw(frame, None)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let row: String = (0..buffer.area.width)
+            .map(|column| buffer[(column, 28)].symbol())
+            .collect();
+        for item in expected {
+            assert!(row.contains(item), "{item} missing: {row}");
+        }
+
+        let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+        terminal.draw(|frame| editor.draw(frame, None)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let find = |text: &str| -> Option<(u16, u16)> {
+            let width = text.chars().count();
+            (0..buffer.area.height).find_map(|row| {
+                let row_text: Vec<_> = (0..buffer.area.width)
+                    .map(|column| buffer[(column, row)].symbol())
+                    .collect();
+                row_text
+                    .windows(width)
+                    .position(|window| window.concat() == text)
+                    .map(|column| (column as u16, row))
+            })
+        };
+        for item in expected {
+            assert!(find(item).is_some(), "{item} missing");
+        }
+        assert_ne!(find("↑↓ key").unwrap().1, find("Del reset").unwrap().1);
     }
 }

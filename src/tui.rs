@@ -195,11 +195,20 @@ fn draw_header(
     }
 }
 
-fn shortcut_line(shortcuts: &[(&str, &str)]) -> Line<'static> {
-    let mut spans = Vec::new();
-    for (index, (key, action)) in shortcuts.iter().enumerate() {
-        if index > 0 {
+fn shortcut_lines(shortcuts: &[(&str, &str)], width: u16) -> Vec<Line<'static>> {
+    let width = usize::from(width);
+    let mut lines = Vec::new();
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut used = 0usize;
+    for (key, action) in shortcuts {
+        let item_width = key.width() + 1 + action.width();
+        if !spans.is_empty() && used + 3 + item_width > width {
+            lines.push(Line::from(std::mem::take(&mut spans)));
+            used = 0;
+        }
+        if !spans.is_empty() {
             spans.push(Span::raw("   "));
+            used += 3;
         }
         spans.push(Span::styled(
             (*key).to_string(),
@@ -208,15 +217,24 @@ fn shortcut_line(shortcuts: &[(&str, &str)]) -> Line<'static> {
                 .add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::raw(format!(" {action}")));
+        used += item_width;
     }
-    Line::from(spans)
+    if !spans.is_empty() {
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
+fn footer_height(shortcuts: &[(&str, &str)], width: u16) -> u16 {
+    let rows = shortcut_lines(shortcuts, width.saturating_sub(4))
+        .len()
+        .max(1);
+    u16::try_from(rows).unwrap_or(u16::MAX).saturating_add(2)
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, shortcuts: &[(&str, &str)]) {
-    frame.render_widget(
-        Paragraph::new(shortcut_line(shortcuts)).block(bar_panel()),
-        area,
-    );
+    let lines = shortcut_lines(shortcuts, area.width.saturating_sub(4));
+    frame.render_widget(Paragraph::new(lines).block(bar_panel()), area);
 }
 
 fn is_exit_key(key: KeyEvent) -> bool {
@@ -403,6 +421,34 @@ mod tests {
     }
 
     #[test]
+    fn footer_wraps_shortcuts_when_width_is_insufficient() {
+        let shortcuts = [
+            ("↑/↓", "select target"),
+            ("a", "toggle all"),
+            ("r", "traceroute"),
+            ("p", "ping"),
+            ("F2", "config"),
+            ("q", "quit"),
+        ];
+        assert_eq!(footer_height(&shortcuts, 120), 3);
+        let height = footer_height(&shortcuts, 40);
+        assert!(height > 3);
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(40, height)).unwrap();
+        terminal
+            .draw(|frame| draw_footer(frame, Rect::new(0, 0, 40, height), &shortcuts))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let text: String = (1..height - 1)
+            .flat_map(|row| (2..38).map(move |column| (column, row)))
+            .map(|(column, row)| buffer[(column, row)].symbol())
+            .collect();
+        for (_, action) in shortcuts {
+            assert!(text.contains(action), "{action} missing: {text}");
+        }
+    }
+
+    #[test]
     fn each_view_paints_each_preset_background() {
         use clap::ValueEnum;
 
@@ -547,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn theme_picker_shortcuts_use_two_aligned_highlighted_columns() {
+    fn theme_picker_shortcuts_use_one_line_when_width_allows() {
         let mut app = switching_app();
         open_theme_picker(&mut app);
         let picker = app.theme_picker.as_ref().unwrap();
@@ -562,8 +608,10 @@ mod tests {
                 .trim_end()
                 .to_string()
         };
-        assert_eq!(row_text(layout.footer.y), "↑/↓ select   b background: on");
-        assert_eq!(row_text(layout.footer.y + 1), "Enter save   Esc cancel");
+        assert_eq!(
+            row_text(layout.footer.y),
+            "↑/↓ select   b background: on   Enter save   Esc cancel"
+        );
 
         let background_key = (layout.footer.x..layout.footer.right())
             .find(|&column| buffer[(column, layout.footer.y)].symbol() == "b")
@@ -573,14 +621,40 @@ mod tests {
         assert_eq!(background_key.fg, theme().primary);
 
         let enter_keys: Vec<_> = (layout.footer.x..layout.footer.right())
-            .filter(|&column| buffer[(column, layout.footer.y + 1)].symbol() == "E")
-            .map(|column| &buffer[(column, layout.footer.y + 1)])
+            .filter(|&column| buffer[(column, layout.footer.y)].symbol() == "E")
+            .map(|column| &buffer[(column, layout.footer.y)])
             .collect();
         assert_eq!(enter_keys.len(), 2);
         for key in enter_keys {
             assert!(key.modifier.contains(Modifier::BOLD));
             assert_eq!(key.fg, theme().primary);
         }
+    }
+
+    #[test]
+    fn theme_picker_footer_wraps_when_narrow() {
+        let mut app = switching_app();
+        open_theme_picker(&mut app);
+        let picker = app.theme_picker.as_ref().unwrap();
+        let area = Rect::new(0, 0, 60, 30);
+        let layout = theme_picker_layout(area, picker).unwrap();
+        assert_eq!(layout.footer.height, 2);
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
+        terminal.draw(|frame| draw_app(frame, &app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let row_text = |row: u16| {
+            (layout.footer.x..layout.footer.right())
+                .map(|column| buffer[(column, row)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        };
+        assert_eq!(
+            row_text(layout.footer.y),
+            "↑/↓ select   b background: on   Enter save"
+        );
+        assert_eq!(row_text(layout.footer.y + 1), "Esc cancel");
     }
 
     #[test]
@@ -2246,18 +2320,43 @@ fn theme_names() -> Vec<crate::cli::ThemeName> {
     names
 }
 
+fn theme_picker_footer(picker: &ThemePicker, width: u16) -> Vec<Line<'static>> {
+    let background_action = format!(
+        "background: {}",
+        if picker.background_enabled {
+            "on"
+        } else {
+            "off"
+        }
+    );
+    shortcut_lines(
+        &[
+            ("↑/↓", "select"),
+            ("b", background_action.as_str()),
+            ("Enter", "save"),
+            ("Esc", "cancel"),
+        ],
+        width,
+    )
+}
+
 fn theme_picker_layout(area: Rect, picker: &ThemePicker) -> Option<ThemePickerLayout> {
     let area = viewport(area);
     let names_count = theme_names().len();
     let error_rows = u16::from(picker.error.is_some());
-    let footer_rows = 2;
+    let width = area.width.saturating_sub(8).clamp(30, 60);
+    let footer_rows = u16::try_from(
+        theme_picker_footer(picker, width.saturating_sub(4))
+            .len()
+            .max(1),
+    )
+    .unwrap_or(u16::MAX);
     let desired_height = u16::try_from(names_count)
         .unwrap_or(u16::MAX)
         .saturating_add(error_rows)
         .saturating_add(footer_rows)
         .saturating_add(2);
     let height = desired_height.min(area.height.saturating_sub(2));
-    let width = area.width.saturating_sub(8).clamp(30, 52);
     if area.width < width || height < 7 {
         return None;
     }
@@ -2337,18 +2436,7 @@ fn draw_theme_picker(frame: &mut Frame, picker: &ThemePicker) {
             area,
         );
     }
-    let background_action = format!(
-        "background: {}",
-        if picker.background_enabled {
-            "on"
-        } else {
-            "off"
-        }
-    );
-    let footer = vec![
-        shortcut_line(&[("↑/↓", "select"), ("b", background_action.as_str())]),
-        shortcut_line(&[("Enter", "save"), ("Esc", "cancel")]),
-    ];
+    let footer = theme_picker_footer(picker, layout.footer.width);
     frame.render_widget(Paragraph::new(footer), layout.footer);
 }
 

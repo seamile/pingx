@@ -32,18 +32,36 @@ struct PingLayout {
     footer: Rect,
 }
 
-fn ping_layout(area: Rect, show_all: bool, target_count: usize) -> PingLayout {
+fn ping_shortcuts(state: &PingState, width: u16) -> Vec<(&'static str, &'static str)> {
+    let compact = width < 120;
+    let mut shortcuts = vec![("↑/↓", if compact { "target" } else { "select target" })];
+    if state.addresses.len() > 1 {
+        shortcuts.push(("a", if compact { "all" } else { "toggle all" }));
+        shortcuts.push(("s", if compact { "sort" } else { "cycle sort" }));
+    }
+    if !state.show_all && state.target_refs.get(state.selected).is_some() {
+        shortcuts.push(("r", if compact { "trace" } else { "traceroute" }));
+    }
+    shortcuts.push(("g", "geoip"));
+    shortcuts.push(("F2", "config"));
+    shortcuts.push(("q", "quit"));
+    shortcuts
+}
+
+fn ping_layout(area: Rect, state: &PingState) -> PingLayout {
     let area = viewport(area);
+    let shortcuts = ping_shortcuts(state, area.width);
+    let footer_height = footer_height(&shortcuts, area.width);
     let sections = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(0),
-        Constraint::Length(3),
+        Constraint::Length(footer_height),
     ])
     .split(area);
     let [content, horizontal_targets] =
         Layout::horizontal([Constraint::Min(0), Constraint::Percentage(LIST_PANEL_WIDTH)])
             .areas(sections[1]);
-    let rows = statistics_rows(content.width, show_all);
+    let rows = statistics_rows(content.width, state.show_all);
     let [horizontal_chart, horizontal_statistics] = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(STAT_PANEL_HEIGHT * rows),
@@ -51,7 +69,8 @@ fn ping_layout(area: Rect, show_all: bool, target_count: usize) -> PingLayout {
     .areas(content);
     let portrait = is_portrait(horizontal_chart);
     let (chart, targets, statistics) = if portrait {
-        let rows = if show_all { 1 } else { 2 };
+        let rows = if state.show_all { 1 } else { 2 };
+        let target_count = state.display_order.len();
         let [targets, chart, statistics] = Layout::vertical([
             Constraint::Length(targets::height(target_count)),
             Constraint::Min(0),
@@ -127,7 +146,7 @@ pub(super) fn draw_ping_with_style(
     if draw_minimum_size_notice(frame) {
         return;
     }
-    let layout = ping_layout(frame.area(), state.show_all, state.display_order.len());
+    let layout = ping_layout(frame.area(), state);
     let elapsed = state
         .started_at
         .filter(|_| state.status == "Probing")
@@ -152,18 +171,7 @@ pub(super) fn draw_ping_with_style(
     };
     let settled = state.settled.get(state.selected).copied().unwrap_or(0);
     draw_statistics(frame, stats, settled, layout.statistics, state.show_all);
-    let compact = layout.footer.width < 120;
-    let mut shortcuts = vec![("↑/↓", if compact { "target" } else { "select target" })];
-    if state.addresses.len() > 1 {
-        shortcuts.push(("a", if compact { "all" } else { "toggle all" }));
-        shortcuts.push(("s", if compact { "sort" } else { "cycle sort" }));
-    }
-    if !state.show_all && state.target_refs.get(state.selected).is_some() {
-        shortcuts.push(("r", if compact { "trace" } else { "traceroute" }));
-    }
-    shortcuts.push(("g", "geoip"));
-    shortcuts.push(("F2", "config"));
-    shortcuts.push(("q", "quit"));
+    let shortcuts = ping_shortcuts(state, layout.footer.width);
     draw_footer(frame, layout.footer, &shortcuts);
     state.notifications.draw(frame);
 }
@@ -228,7 +236,7 @@ pub(super) fn hit_test_target(
     column: u16,
     row: u16,
 ) -> Option<usize> {
-    let layout = ping_layout(area, state.show_all, state.display_order.len());
+    let layout = ping_layout(area, state);
     let selected = (!state.show_all)
         .then(|| selected_position(state))
         .flatten();
@@ -263,7 +271,7 @@ pub(super) fn hit_test_target(
 }
 
 pub(super) fn contains_targets(state: &PingState, area: Rect, column: u16, row: u16) -> bool {
-    let targets = ping_layout(area, state.show_all, state.display_order.len()).targets;
+    let targets = ping_layout(area, state).targets;
     targets.contains((column, row).into())
 }
 
@@ -1118,7 +1126,8 @@ mod tests {
 
     #[test]
     fn plot_fills_available_space_and_history_depends_on_width() {
-        let standard = ping_layout(Rect::new(0, 0, 120, 30), true, 2);
+        let state = state();
+        let standard = ping_layout(Rect::new(0, 0, 120, 30), &state);
         let inner = panel("Latency (ms)").inner(standard.chart);
         assert_eq!(sample_count(chart_plot(inner, 4, 0).width), 30);
         for location_rows in [0, 2] {
@@ -1135,12 +1144,14 @@ mod tests {
 
     #[test]
     fn vertical_layout_uses_the_horizontal_chart_aspect() {
-        let horizontal = ping_layout(Rect::new(0, 0, 80, 43), false, 2);
+        let mut state = state();
+        state.show_all = false;
+        let horizontal = ping_layout(Rect::new(0, 0, 80, 43), &state);
         assert!(!horizontal.portrait);
         assert_eq!(horizontal.chart.height * 2, horizontal.chart.width);
         assert_eq!(horizontal.chart.right(), horizontal.targets.x);
 
-        let vertical = ping_layout(Rect::new(0, 0, 80, 44), false, 2);
+        let vertical = ping_layout(Rect::new(0, 0, 80, 44), &state);
         assert!(vertical.portrait);
         assert_eq!(vertical.targets.y, vertical.header.bottom());
         assert_eq!(vertical.targets.bottom(), vertical.chart.y);
@@ -1158,7 +1169,7 @@ mod tests {
             state.show_all = show_all;
             state.selected = 0;
             terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
-            let layout = ping_layout(area, show_all, state.addresses.len());
+            let layout = ping_layout(area, &state);
             let buffer = terminal.backend().buffer();
             let titles = ["Packets", "Rtt"].map(|title| find_text(buffer, title).unwrap());
             let first = "host-5";
@@ -1210,7 +1221,7 @@ mod tests {
         state.display_order = (0..14).collect();
         state.show_all = false;
         let area = Rect::new(0, 0, 76, 59);
-        let layout = ping_layout(area, false, 14);
+        let layout = ping_layout(area, &state);
         let mut terminal =
             Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
         let target_area = panel("Targets").inner(layout.targets);
@@ -1260,7 +1271,7 @@ mod tests {
         record_sample(&mut state, 0, 30, Some(500.0));
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 100)).unwrap();
         terminal.draw(|frame| draw_ping(frame, &state)).unwrap();
-        let layout = ping_layout(Rect::new(0, 0, 80, 100), true, state.addresses.len());
+        let layout = ping_layout(Rect::new(0, 0, 80, 100), &state);
         let buffer = terminal.backend().buffer();
         let inner = panel("Latency (ms)").inner(layout.chart);
         let (axis_x, axis_y) = find_text(buffer, "└").unwrap();
@@ -1669,7 +1680,7 @@ mod tests {
         terminal
             .draw(|frame| draw_ping_with_style(frame, &state, PingChartStyle::Line))
             .unwrap();
-        let layout = ping_layout(Rect::new(0, 0, 80, 100), false, state.addresses.len());
+        let layout = ping_layout(Rect::new(0, 0, 80, 100), &state);
         let plot = chart_plot(panel("Latency (ms)").inner(layout.chart), 4, 2);
         let palette = theme().latency;
         let buffer = terminal.backend().buffer();
@@ -2018,7 +2029,7 @@ mod tests {
     fn mouse_target_hit_test_and_selection_work() {
         let mut state = state();
         let area = Rect::new(0, 0, 120, 30);
-        let inner = panel("Targets").inner(ping_layout(area, true, 2).targets);
+        let inner = panel("Targets").inner(ping_layout(area, &state).targets);
         assert_eq!(hit_test_target(&state, area, inner.x, inner.y), Some(0));
         assert_eq!(hit_test_target(&state, area, inner.x, inner.y + 1), Some(1));
         update_ping(
@@ -2038,7 +2049,7 @@ mod tests {
     fn wheel_navigates_only_while_over_the_targets_panel() {
         let mut state = state();
         let area = Rect::new(0, 0, 120, 30);
-        let targets = ping_layout(area, true, 2).targets;
+        let targets = ping_layout(area, &state).targets;
         update_ping(
             &mut state,
             TuiEvent::Scroll {
@@ -2147,7 +2158,7 @@ mod tests {
         state.show_all = false;
         state.selected = 0;
         let area = Rect::new(0, 0, 120, 30);
-        let chart_area = ping_layout(area, false, 2).chart;
+        let chart_area = ping_layout(area, &state).chart;
         let mut terminal =
             Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height)).unwrap();
 
