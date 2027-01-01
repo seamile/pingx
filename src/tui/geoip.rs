@@ -536,6 +536,24 @@ mod tests {
     }
 
     #[test]
+    fn target_navigation_wraps_at_both_ends() {
+        let mut state = geoip_state(vec![
+            target("1.1.1.1", None, Some("AU"), Some((151.2, -33.9))),
+            target("8.8.8.8", None, Some("US"), Some((-122.1, 37.4))),
+            target("203.0.113.1", None, None, None),
+        ]);
+        state.show_all = false;
+        state.selected = 0;
+
+        update_geoip(&mut state, TuiEvent::Navigate(-1));
+        assert_eq!(state.selected, 2);
+        update_geoip(&mut state, TuiEvent::Navigate(1));
+        assert_eq!(state.selected, 0);
+        update_geoip(&mut state, TuiEvent::Navigate(1));
+        assert_eq!(state.selected, 1);
+    }
+
+    #[test]
     fn wheel_navigates_only_while_over_the_targets_panel() {
         let mut state = geoip_state(vec![
             target("1.1.1.1", None, Some("AU"), Some((151.2, -33.9))),

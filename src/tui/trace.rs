@@ -2179,7 +2179,7 @@ mod tests {
                 endpoint: Some(node("203.0.113.99", 52.8, None, None, true)),
             },
         );
-        for _ in 0..35 {
+        for _ in 0..30 {
             update_trace(&mut state, TuiEvent::Navigate(1));
         }
         assert_eq!(state.selected, 30);
@@ -3092,6 +3092,27 @@ mod tests {
                 .ripple_started_at
                 .is_some_and(|started_at| started_at > old_start)
         );
+    }
+
+    #[test]
+    fn hop_navigation_wraps_at_both_ends() {
+        let mut state = TraceState {
+            hops: (1..=3)
+                .map(|ttl| TuiTraceHop {
+                    ttl,
+                    nodes: vec![node(&format!("192.0.2.{ttl}"), 1.0, None, None, false)],
+                })
+                .collect(),
+            ..Default::default()
+        };
+        state.selected = 0;
+
+        update_trace(&mut state, TuiEvent::Navigate(-1));
+        assert_eq!(state.selected, 2);
+        update_trace(&mut state, TuiEvent::Navigate(1));
+        assert_eq!(state.selected, 0);
+        update_trace(&mut state, TuiEvent::Navigate(1));
+        assert_eq!(state.selected, 1);
     }
 
     #[test]

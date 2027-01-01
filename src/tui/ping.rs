@@ -1867,6 +1867,8 @@ mod tests {
         update_ping(&mut state, TuiEvent::Navigate(1));
         assert_eq!(state.selected, 1);
         update_ping(&mut state, TuiEvent::Navigate(1));
+        assert_eq!(state.selected, 0);
+        update_ping(&mut state, TuiEvent::Navigate(-1));
         assert_eq!(state.selected, 1);
         update_ping(&mut state, TuiEvent::ToggleAll);
         assert!(state.show_all);

@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use clap::ValueEnum;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    MouseButton, MouseEvent, MouseEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -220,14 +220,26 @@ fn draw_footer(frame: &mut Frame, area: Rect, shortcuts: &[(&str, &str)]) {
 }
 
 fn is_exit_key(key: KeyEvent) -> bool {
-    matches!(key.code, KeyCode::Char('q'))
+    key.code == KeyCode::Char('q')
+        || (key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c' | 'C')))
+}
+
+fn cycle_index(current: usize, count: usize, delta: i8) -> usize {
+    debug_assert!(count > 0);
+    let current = current % count;
+    let step = usize::from(delta.unsigned_abs()) % count;
+    if delta < 0 {
+        (current + count - step) % count
+    } else {
+        (current + step) % count
+    }
 }
 
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
-    use crossterm::event::KeyModifiers;
 
     #[test]
     fn viewport_uses_the_entire_terminal() {
@@ -417,7 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn only_q_is_an_exit_key() {
+    fn q_and_ctrl_c_are_exit_keys() {
         assert!(!is_exit_key(KeyEvent::new(
             KeyCode::Esc,
             KeyModifiers::NONE
@@ -426,10 +438,48 @@ mod tests {
             KeyCode::Char('q'),
             KeyModifiers::NONE
         )));
-        assert!(!is_exit_key(KeyEvent::new(
+        assert!(is_exit_key(KeyEvent::new(
             KeyCode::Char('c'),
             KeyModifiers::CONTROL
         )));
+        assert!(!is_exit_key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::NONE
+        )));
+    }
+
+    #[test]
+    fn common_keys_cycle_with_tab_and_ignore_left_and_right() {
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        assert!(matches!(
+            common_key(&key(KeyCode::Tab, KeyModifiers::NONE)),
+            Some(TuiEvent::Navigate(1))
+        ));
+        assert!(matches!(
+            common_key(&key(KeyCode::BackTab, KeyModifiers::SHIFT)),
+            Some(TuiEvent::Navigate(-1))
+        ));
+        assert!(matches!(
+            common_key(&key(KeyCode::Tab, KeyModifiers::SHIFT)),
+            Some(TuiEvent::Navigate(-1))
+        ));
+        assert!(matches!(
+            common_key(&key(KeyCode::Up, KeyModifiers::NONE)),
+            Some(TuiEvent::Navigate(-1))
+        ));
+        assert!(matches!(
+            common_key(&key(KeyCode::Down, KeyModifiers::NONE)),
+            Some(TuiEvent::Navigate(1))
+        ));
+        assert!(common_key(&key(KeyCode::Left, KeyModifiers::NONE)).is_none());
+        assert!(common_key(&key(KeyCode::Right, KeyModifiers::NONE)).is_none());
+    }
+
+    #[test]
+    fn cycle_index_wraps_in_both_directions() {
+        assert_eq!(cycle_index(2, 3, 1), 0);
+        assert_eq!(cycle_index(0, 3, -1), 2);
+        assert_eq!(cycle_index(0, 1, 1), 0);
     }
 
     #[test]
@@ -2457,15 +2507,27 @@ fn draw_authorization_prompt(frame: &mut Frame, reason: &str) {
     );
 }
 
+fn common_key(key: &KeyEvent) -> Option<TuiEvent> {
+    if key.kind != KeyEventKind::Press {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char('a') => Some(TuiEvent::ToggleAll),
+        KeyCode::Char('s') => Some(TuiEvent::ToggleSort),
+        KeyCode::Up => Some(TuiEvent::Navigate(-1)),
+        KeyCode::Down => Some(TuiEvent::Navigate(1)),
+        KeyCode::Tab | KeyCode::BackTab => {
+            let backwards =
+                key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
+            Some(TuiEvent::Navigate(if backwards { -1 } else { 1 }))
+        }
+        _ => None,
+    }
+}
+
 fn common_input(terminal: &TuiTerminal, event: &Event) -> Result<Option<TuiEvent>> {
     Ok(match event {
-        Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
-            KeyCode::Char('a') => Some(TuiEvent::ToggleAll),
-            KeyCode::Char('s') => Some(TuiEvent::ToggleSort),
-            KeyCode::Left | KeyCode::Up => Some(TuiEvent::Navigate(-1)),
-            KeyCode::Right | KeyCode::Down => Some(TuiEvent::Navigate(1)),
-            _ => None,
-        },
+        Event::Key(key) => common_key(key),
         Event::Mouse(mouse) => match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let size = terminal.size().context("read terminal size")?;
@@ -3428,6 +3490,27 @@ pub(crate) async fn resolve_geoip_targets(
     GeoLookup { targets, errors }
 }
 
+fn navigate_ping(state: &mut PingState, delta: i8, wrap: bool) {
+    let count = state.display_order.len();
+    if count == 0 {
+        return;
+    }
+    if state.show_all {
+        let position = if delta < 0 { count - 1 } else { 0 };
+        state.selected = state.display_order[position];
+        state.show_all = false;
+    } else {
+        let current = ping::selected_position(state).unwrap_or(0);
+        let position = if wrap {
+            cycle_index(current, count, delta)
+        } else {
+            current.saturating_add_signed(delta as isize).min(count - 1)
+        };
+        state.selected = state.display_order[position];
+    }
+    ping::sync_scroll(state);
+}
+
 fn update_ping(state: &mut PingState, event: TuiEvent) {
     match event {
         TuiEvent::PingSetup {
@@ -3518,29 +3601,9 @@ fn update_ping(state: &mut PingState, event: TuiEvent) {
             && height >= MIN_TERMINAL_HEIGHT
             && ping::contains_targets(state, Rect::new(0, 0, width, height), column, row) =>
         {
-            update_ping(state, TuiEvent::Navigate(delta));
+            navigate_ping(state, delta, false);
         }
-        TuiEvent::Navigate(delta) => {
-            if state.addresses.is_empty() {
-                return;
-            }
-            if state.show_all {
-                let position = if delta < 0 {
-                    state.display_order.len() - 1
-                } else {
-                    0
-                };
-                state.selected = state.display_order[position];
-                state.show_all = false;
-            } else {
-                let position = ping::selected_position(state)
-                    .unwrap_or(0)
-                    .saturating_add_signed(delta as isize)
-                    .min(state.display_order.len() - 1);
-                state.selected = state.display_order[position];
-            }
-            ping::sync_scroll(state);
-        }
+        TuiEvent::Navigate(delta) => navigate_ping(state, delta, true),
         TuiEvent::ToggleAll => {
             if state.addresses.len() > 1 {
                 state.show_all = !state.show_all;
@@ -3608,6 +3671,23 @@ fn geoip_state(targets: Vec<TuiGeoIpTarget>) -> GeoIpState {
     };
     refresh_geoip_ripple(&mut state);
     state
+}
+
+fn navigate_trace(state: &mut TraceState, delta: i8, wrap: bool) {
+    let node_count = trace::row_count(state);
+    if node_count == 0 {
+        return;
+    }
+    state.selected = if wrap {
+        cycle_index(state.selected, node_count, delta)
+    } else {
+        state
+            .selected
+            .saturating_add_signed(delta as isize)
+            .min(node_count - 1)
+    };
+    trace::sync_scroll(state);
+    refresh_trace_ripple(state);
 }
 
 fn update_trace(state: &mut TraceState, event: TuiEvent) {
@@ -3775,17 +3855,9 @@ fn update_trace(state: &mut TraceState, event: TuiEvent) {
             && height >= MIN_TERMINAL_HEIGHT
             && trace::contains_hops(state, Rect::new(0, 0, width, height), column, row) =>
         {
-            update_trace(state, TuiEvent::Navigate(delta));
+            navigate_trace(state, delta, false);
         }
-        TuiEvent::Navigate(delta) => {
-            let node_count = trace::row_count(state);
-            state.selected = state
-                .selected
-                .saturating_add_signed(delta as isize)
-                .min(node_count.saturating_sub(1));
-            trace::sync_scroll(state);
-            refresh_trace_ripple(state);
-        }
+        TuiEvent::Navigate(delta) => navigate_trace(state, delta, true),
         TuiEvent::Tick => state.pulse = !state.pulse,
         TuiEvent::Finished(error) => {
             if let Some(error) = error {
@@ -3828,6 +3900,28 @@ fn annotate_trace_node(
     }
 }
 
+fn navigate_geoip(state: &mut GeoIpState, delta: i8, wrap: bool) {
+    let count = state.targets.len();
+    if count == 0 {
+        return;
+    }
+    if state.show_all {
+        state.selected = if delta < 0 { count - 1 } else { 0 };
+        state.show_all = false;
+    } else {
+        state.selected = if wrap {
+            cycle_index(state.selected, count, delta)
+        } else {
+            state
+                .selected
+                .saturating_add_signed(delta as isize)
+                .min(count - 1)
+        };
+    }
+    geoip::sync_scroll(state);
+    refresh_geoip_ripple(state);
+}
+
 fn update_geoip(state: &mut GeoIpState, event: TuiEvent) {
     match event {
         TuiEvent::Mouse {
@@ -3854,28 +3948,9 @@ fn update_geoip(state: &mut GeoIpState, event: TuiEvent) {
             && height >= MIN_TERMINAL_HEIGHT
             && geoip::contains_targets(state, Rect::new(0, 0, width, height), column, row) =>
         {
-            update_geoip(state, TuiEvent::Navigate(delta));
+            navigate_geoip(state, delta, false);
         }
-        TuiEvent::Navigate(delta) => {
-            if state.targets.is_empty() {
-                return;
-            }
-            if state.show_all {
-                state.selected = if delta < 0 {
-                    state.targets.len() - 1
-                } else {
-                    0
-                };
-                state.show_all = false;
-            } else {
-                state.selected = state
-                    .selected
-                    .saturating_add_signed(delta as isize)
-                    .min(state.targets.len() - 1);
-            }
-            geoip::sync_scroll(state);
-            refresh_geoip_ripple(state);
-        }
+        TuiEvent::Navigate(delta) => navigate_geoip(state, delta, true),
         TuiEvent::ToggleAll => {
             if state.targets.len() > 1 {
                 state.show_all = !state.show_all;
